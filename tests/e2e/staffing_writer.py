@@ -1,4 +1,4 @@
-"""Exercise the 59 to 60 or 60 to 61 writer fence with disposable state."""
+"""Exercise the writer fences from 59 through 62 with disposable state."""
 import argparse
 import os
 from pathlib import Path
@@ -64,9 +64,11 @@ if __name__ == "__main__":
     writers = parser.add_mutually_exclusive_group(required=True)
     writers.add_argument("--writer-59", type=Path)
     writers.add_argument("--writer-60", type=Path)
+    writers.add_argument("--writer-61", type=Path)
     parser.add_argument("--candidate", type=Path, required=True)
     options = parser.parse_args()
     if not __debug__:
         parser.error("run with assertions enabled")
-    old = options.writer_59 or options.writer_60
-    rehearse(old.resolve(strict=True), options.candidate.resolve(strict=True), 59 if options.writer_59 else 60)
+    source, old = next((n, p) for n, p in enumerate(
+        [options.writer_59, options.writer_60, options.writer_61], 59) if p)
+    rehearse(old.resolve(strict=True), options.candidate.resolve(strict=True), source)

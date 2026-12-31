@@ -1,7 +1,7 @@
 //! Protocol tests use opaque goals and persisted host lifecycle evidence.
 use super::*;
 
-fn online(s: &mut Store, enabled: bool) {
+pub(super) fn online(s: &mut Store, enabled: bool) {
     let version = secretary::Service::load(&s.db).unwrap().version();
     let profile = enabled.then(|| json!({"harness":"pi","model":"fixture/lead"}));
     s.secretary(&json!({"action":"profile","role":"manager","profile":profile,"version":version}))
@@ -47,7 +47,7 @@ fn empty(path: &Path, enabled: bool) -> (Store, Value, Value) {
     (s, turn, receipt["assignment_ref"].clone())
 }
 
-fn drain(s: &mut Store) {
+pub(super) fn drain(s: &mut Store) {
     for _ in 0..20 {
         let reply = s
             .execute_control(ControlCommand::AdvanceAssignment)
@@ -66,7 +66,7 @@ fn call(s: &mut Store, phase: &str, job: &Value) -> Result<Value> {
         "process":{"pid":9287,"start":17,"boot":"fixture"},"actor":t["manager"],
         "args":{"assignment_ref":t["assignment_ref"],"revision":t["revision"],"decision":"accept"}})).map(|o|o.value)
 }
-fn claim(s: &mut Store) -> Value {
+pub(super) fn claim(s: &mut Store) -> Value {
     drain(s);
     let job = call(s, "claim", &Value::Null).unwrap();
     assert!(job["ticket"].is_object(), "{job}");
@@ -80,7 +80,7 @@ fn starts(s: &mut Store, job: &Value) {
         assert_eq!(call(s, phase, job).unwrap(), true, "{phase}");
     }
 }
-fn no_work(s: &Store) {
+pub(super) fn no_work(s: &Store) {
     for table in [
         "dispatch_items",
         "dispatch_actions",

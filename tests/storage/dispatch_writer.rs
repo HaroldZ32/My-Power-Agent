@@ -613,7 +613,7 @@ fn writer_61_preserves_old_evidence_and_rolls_back_the_entire_rebuild() {
     open().execute("DROP TRIGGER stop", []).unwrap();
     assert_eq!(
         f.report("storage-migrate")["databases"][0]["min_writer"],
-        61
+        CURRENT_WRITER
     );
     assert_eq!(before, mappings(&open()));
     let fresh = Fixture::new();
@@ -645,7 +645,7 @@ fn writer_61_keeps_legacy_v2_turns_and_questions_without_granting_intake() {
     assert_eq!(before.len(), 8);
     assert_eq!(f.report("storage-check")["databases"][0]["min_writer"], 60);
     let migrated = f.report("storage-migrate");
-    assert_eq!(migrated["databases"][0]["min_writer"], 61);
+    assert_eq!(migrated["databases"][0]["min_writer"], CURRENT_WRITER);
     assert_eq!(migrated["counts"]["assignments"], 0);
     let db = Connection::open(&f.mailbox).unwrap();
     assert_eq!(history(&db), before);
@@ -848,4 +848,53 @@ fn writer_61_separates_node_authority_from_process_release_and_outbox_leases() {
         .exists([])
         .unwrap());
     f.report("storage-check");
+}
+
+#[test]
+fn writer_62_upgrades_a_61_ledger_once_and_rejects_torn_creation_guards() {
+    use rusqlite::OptionalExtension;
+    let f = Fixture::new();
+    let open = || Connection::open(&f.mailbox).unwrap();
+    let marker = |mode| f.report(mode)["databases"][0]["min_writer"].clone();
+    assert_eq!(marker("storage-migrate"), CURRENT_WRITER);
+    let schema = || {
+        open()
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name='assignment_creation'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .unwrap()
+    };
+    let expected = schema().unwrap();
+    previous_writer(&open(), 61);
+    let old = schema().unwrap();
+    assert_ne!(expected, old);
+    open()
+        .execute_batch(
+            "CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=62
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        )
+        .unwrap();
+    assert_eq!(marker("storage-check"), 61);
+    assert!(!f.run("storage-migrate").status.success());
+    assert_eq!(schema().as_ref(), Some(&old));
+    assert_eq!(marker("storage-check"), 61);
+    open().execute("DROP TRIGGER stop", []).unwrap();
+    for _ in 0..2 {
+        assert_eq!(marker("storage-migrate"), CURRENT_WRITER);
+        assert_eq!(schema().as_ref(), Some(&expected));
+    }
+    open()
+        .execute("DROP INDEX assignment_creation", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+    open()
+        .execute(
+            "CREATE INDEX assignment_creation ON assignments(creation_operation)",
+            [],
+        )
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
 }

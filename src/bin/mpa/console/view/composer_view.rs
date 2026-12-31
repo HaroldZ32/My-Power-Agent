@@ -638,6 +638,44 @@ impl App {
                             .message(format!("#{seq} {}", tr("Reply", "答复"))),
                     );
                 }
+                for created in items(&turn["assignment_projects"]) {
+                    let state = if created["changed"] == true {
+                        format!(
+                            "{} {}",
+                            tr(
+                                "Target changed. Check the original receipt. Current request",
+                                "目标已变，请核对原回执。当前申请"
+                            ),
+                            visible(text(&created["requested"]))
+                        )
+                    } else if created["verified"] != true {
+                        tr(
+                            "Creation stopped. No automatic retry.",
+                            "建项已停止，不会自动重建。",
+                        )
+                        .to_owned()
+                    } else if created["gap"] == "board_approval_required" {
+                        tr(
+                            "Created. Enable this project's board to continue staffing.",
+                            "已建项。配队前需另行启用此项目看板。",
+                        )
+                        .to_owned()
+                    } else {
+                        tr("Project created", "已建项").to_owned()
+                    };
+                    sections.push(Section::new(
+                        format!("{id}/project/{}", text(&created["assignment_ref"])),
+                        format!(
+                            "{} {} · {} {} · {}",
+                            tr("Item", "分项"),
+                            created["item"],
+                            visible(text(&created["project"])),
+                            visible(text(&created["project_ref"])),
+                            state
+                        ),
+                        accent,
+                    ));
+                }
                 for handoff in items(&turn["assignment_handoffs"]) {
                     let gap = if handoff["gap"] == "missing_leader" {
                         tr("Leader needed", "尚缺负责人")

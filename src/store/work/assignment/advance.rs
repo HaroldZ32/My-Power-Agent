@@ -3,13 +3,20 @@
 use super::*;
 
 fn advance(db: &Connection, id: &str) -> Result<Value> {
-    let current = facts::load(db, id)?;
+    let mut current = facts::load(db, id)?;
     if !supported(&current.ceiling["capability"]) {
         return conflict("assignment_consumer_upgrade_required");
     }
-    let facts = current.facts(db)?;
+    let mut facts = current.facts(db)?;
+    if decide::decide(&facts) == Step::BindProject && current.ceiling["capability"] == CAPABILITY {
+        creation::bind(db, &current)?;
+        current = facts::load(db, id)?;
+        facts = current.facts(db)?;
+    }
     if current.ceiling["capability"] != "intake" {
-        if current.ceiling["capability"] == CAPABILITY && issuance::advance(db, &current, &facts)? {
+        if dispatch_capable(&current.ceiling["capability"])
+            && issuance::advance(db, &current, &facts)?
+        {
             return Ok(json!({"revision":current.revision,"checked":true,"manager_queue":true}));
         }
         planning::advance(db, &current, &facts)?;
@@ -82,7 +89,7 @@ pub(in crate::store) fn consume(db: &mut Connection, time: i64) -> Result<Value>
     if signal.is_some() {
         tx.commit()?;
     } else {
-        let item=tx.query_row("SELECT dedup,version FROM assignment_outbox WHERE kind='advance' AND state='pending' AND target->>'consumer' IN ('intake','manager_plan','manager_dispatch') AND due_ms<=?
+        let item=tx.query_row("SELECT dedup,version FROM assignment_outbox WHERE kind='advance' AND state='pending' AND target->>'consumer' IN ('intake','manager_plan','manager_dispatch','manager_projects') AND due_ms<=?
         ORDER BY due_ms,dedup LIMIT 1",[time],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).optional()?;
         if let Some((key, version)) = item {
             match apply(&tx, &key, version).and_then(|wake| {

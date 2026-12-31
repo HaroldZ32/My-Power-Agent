@@ -7,6 +7,12 @@ mod v26;
 pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
     let mut approve = json!({"action":"personal.decide","decision":"approve",
         "id":r["id"],"revision":r["revision"],"review_id":r["review_id"]});
+    if r["tool"] == "chat_project" && r["assignment_ref"].is_string() {
+        approve["presented_format"] = json!(crate::secretary::ASSIGNMENT_PROJECT_FORMAT);
+        if r["effect"]["board_mode"] == "optional" {
+            approve["enable_board"] = json!(true);
+        }
+    }
     if r["effect"]["share_project"] == true {
         approve["share_project"] = json!(true);
     }

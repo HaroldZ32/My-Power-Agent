@@ -283,6 +283,12 @@ pub(super) fn propose(
                     params![field(&result,"root_question_id")?,operation])?;
             }
         }
+        if call.tool == "chat_project"
+            && args["assignment_ref"].is_string()
+            && result["state"] == "needs_review"
+        {
+            assignment::creation::attach(db, field(&result, "request")?)?;
+        }
         let marker = result.as_object_mut().unwrap().remove("_card_commit");
         if marker.is_none() {
             result["item"] = json!(item);

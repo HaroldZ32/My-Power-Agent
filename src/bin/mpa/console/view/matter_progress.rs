@@ -257,6 +257,11 @@ pub(super) fn reason(code: &str) -> &str {
             "Check the original receipt. Reply unknown, request not resent.",
             "待核对 · 答复未知。请核对原始回执，未重发。",
         ),
+        "assignment_board_approval_required" | "board_approval_required" => tr(
+            "Enable this project's board before staffing.",
+            "配队前需另行启用此项目看板。",
+        ),
+        "creation_stopped" => tr("Project creation stopped.", "建项已停止。"),
         "manager_offline" => tr(
             "Manager offline. The reservation remains queued.",
             "总经理离线，原预约保留。",

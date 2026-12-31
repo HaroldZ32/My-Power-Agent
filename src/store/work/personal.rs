@@ -500,7 +500,9 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         if selected["origin"] == "secretary" {
             body["origin_node"] = json!(assignment::origin(db)?);
             body["assignment_capability"] = json!(assignment::CAPABILITY);
-            body["assignment_office"] = json!({"agent":office["agent"],"epoch":office["epoch"]});
+            body["assignment_office"] = json!({"agent":office["agent"],"epoch":office["epoch"],
+                "future_projects":office["policy"]["scope"]=="organization"
+                    && office["policy"]["level"]==2 && director::authority::in_term(&office["policy"],time)});
         }
         let refs = requests::v2::goal_snapshot(db, &body)?;
         let (extra, regular): (Vec<_>, Vec<_>) = refs

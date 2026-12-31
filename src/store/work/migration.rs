@@ -325,7 +325,7 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> Result<()> {
         }
     } else if !matches!(
         writer,
-        database::AUTONOMY_WRITER | database::STAFFING_SEATS_WRITER
+        database::AUTONOMY_WRITER | database::STAFFING_SEATS_WRITER | database::ASSIGNMENT_WRITER
     ) {
         return conflict("unexpected_mailbox_writer");
     }
@@ -339,11 +339,21 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> Result<()> {
             return conflict("unexpected_mailbox_writer");
         }
     }
-    database::assignments::install(&tx)?;
-    database::dispatch::upgrade_mappings(&tx)?;
+    if writer < database::ASSIGNMENT_WRITER {
+        database::assignments::install(&tx)?;
+        database::dispatch::upgrade_mappings(&tx)?;
+        if tx.execute(
+            "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer=?",
+            params![database::ASSIGNMENT_WRITER, database::STAFFING_SEATS_WRITER],
+        )? != 1
+        {
+            return conflict("unexpected_mailbox_writer");
+        }
+    }
+    database::assignments::install_creation(&tx)?;
     if tx.execute(
         "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer=?",
-        params![database::ASSIGNMENT_WRITER, database::STAFFING_SEATS_WRITER],
+        params![database::PROJECT_WRITER, database::ASSIGNMENT_WRITER],
     )? != 1
     {
         return conflict("unexpected_mailbox_writer");

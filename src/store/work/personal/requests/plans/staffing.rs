@@ -8,6 +8,7 @@ use super::*;
 mod picker;
 pub(in crate::store::work::personal) mod seats;
 use crate::orchestrator::{environment, HarnessKind};
+use crate::store::work::assignment::creation::board as assignment_board;
 
 // Group long, scrollable appointment lists for review. This is only a
 // display unit. It never determines how many people the human can approve.
@@ -666,6 +667,9 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
             )
             .optional()?
         {
+            Some(uid) if assignment_board::linked(db, &uid)? => {
+                return Ok(Err(Preview::Unavailable("project_reference_required")))
+            }
             Some(uid) => vec![json!({"project": cont_proj, "instance": uid})],
             None => Vec::new(),
         }
@@ -697,6 +701,7 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
         )));
     }
     let b = Board::load(db, &p)?;
+    assignment_board::require_enabled(db, field(&target, "instance")?, b.enabled)?;
     let closing: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM work_runs WHERE project=? AND ended_ms IS NULL)",
         [&name],
@@ -1854,6 +1859,9 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
     let id = field(r, "id")?;
     let e = &r["effect"];
     let target = &e["target"];
+    if target.is_object() {
+        assignment_board::check_team(tx, field(target, "project")?, field(target, "instance")?)?;
+    }
     let mut created_profiles = vec![];
     for entry in entries(&e["create_profiles"]) {
         let profile_id = field(entry, "profile_id")?;

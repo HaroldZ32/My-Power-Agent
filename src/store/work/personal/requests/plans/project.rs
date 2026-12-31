@@ -191,10 +191,17 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             "target_revision",
             "note",
             "staffing",
+            "assignment_ref",
+            "expected_revision",
         ],
     )?;
     let action = field(a, "action")?;
     let db = call.db;
+    if action != "create"
+        && (a.get("assignment_ref").is_some() || a.get("expected_revision").is_some())
+    {
+        return invalid("unexpected_project_create_field");
+    }
     if action != "create" && !a["versioned"].is_null() {
         return invalid("unexpected_project_create_field");
     }
@@ -947,6 +954,18 @@ pub(in crate::store) fn record_project_plan_step(
     req_id: &str,
     body: &Value,
 ) -> Result<()> {
+    if body["action"] == "create"
+        && database::has_table(tx, "chat_requests")?
+        && tx
+            .prepare(
+                "SELECT 1 FROM chat_requests WHERE id=? AND body->>'assignment_ref' IS NOT NULL",
+            )?
+            .exists([req_id])?
+    {
+        // The native transaction is the only writer of linked creation proof.
+        register(tx, req_id, "project", body)?;
+        return crate::store::work::assignment::creation::recorded(tx, req_id, body);
+    }
     record_chat_plan_step(tx, req_id, "project", body)
 }
 
@@ -1023,6 +1042,9 @@ pub(super) fn finish(
     let action = field(e, "action")?;
 
     if let Some(saved) = step(tx, id, "project")? {
+        if action == "create" && r["assignment_ref"].is_string() {
+            crate::store::work::assignment::creation::attach(tx, id)?;
+        }
         if action == "delete" {
             let project = field(&e["target"], "project")?;
             let uid = field(&e["target"], "instance")?;
@@ -1127,6 +1149,9 @@ pub(super) fn finish(
         return conflict("project_receipt_mismatch");
     }
 
+    if action == "create" && r["assignment_ref"].is_string() {
+        return conflict("creation_receipt_required");
+    }
     let mut result_val = done["result"].clone();
     if action == "delete" {
         let project = field(&e["target"], "project")?;

@@ -78,7 +78,7 @@ pub(in crate::store::work::assignment) fn project(
 ) -> Result<()> {
     if !matches!(
         r.ceiling["capability"].as_str(),
-        Some("manager_plan" | CAPABILITY)
+        Some("manager_plan" | DISPATCH_V1 | CAPABILITY)
     ) {
         return Ok(());
     }

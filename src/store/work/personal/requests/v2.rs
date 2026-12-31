@@ -878,7 +878,10 @@ pub(super) fn tool_inner(
     if args.to_string().len() > 8192 {
         return invalid("invalid_tool_arguments");
     }
-    if !assignment_action && assignment::consumed_answer(tx, t)? {
+    if !assignment_action
+        && assignment::consumed_answer(tx, t)?
+        && !assignment::creation::answering(tx, t, field(req, "tool")?, args)?
+    {
         return conflict("resume_already_consumed");
     }
     if !assignment_action

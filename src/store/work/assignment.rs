@@ -6,6 +6,7 @@ use decide::{Binding, Block, Facts, InFlight, Intent, Route, Step};
 use rusqlite::Transaction;
 mod advance;
 mod command;
+pub(super) mod creation;
 mod decide;
 mod facts;
 pub(super) mod issuance;
@@ -13,11 +14,17 @@ mod node;
 mod outbox;
 mod planning;
 
-pub(super) const CAPABILITY: &str = "manager_dispatch";
+// An older consumer must leave a new entry pending when it cannot
+// reconcile project receipts. Prior ceilings retain their original powers.
+pub(super) const CAPABILITY: &str = "manager_projects";
+const DISPATCH_V1: &str = "manager_dispatch";
+fn dispatch_capable(capability: &Value) -> bool {
+    matches!(capability.as_str(), Some(DISPATCH_V1 | CAPABILITY))
+}
 fn supported(capability: &Value) -> bool {
     matches!(
         capability.as_str(),
-        Some("intake" | "manager_plan" | CAPABILITY)
+        Some("intake" | "manager_plan" | DISPATCH_V1 | CAPABILITY)
     )
 }
 pub(super) use planning::{alerts, runtime};

@@ -2381,6 +2381,16 @@ impl Store {
         b.version += 1;
         result["version"] = json!(b.version);
         b.save(tx, project)?;
+        if action == "enable" {
+            let uid = knowledge::uid(tx, project)?;
+            assignment::invalidate(
+                tx,
+                assignment::Scope::Project {
+                    uid,
+                    change: mint_random_hex(16)?,
+                },
+            )?;
+        }
         log(tx, project, actor, key, req, &result)?;
         if actor != "0" {
             // Keep the binding private and atomic with the original audit entry.

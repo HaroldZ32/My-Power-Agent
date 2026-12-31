@@ -92,7 +92,7 @@ fn each_interrupted_mapping_rebuild_opens_as_an_intact_old_database() {
         database::assignments::verify(&db, 60).unwrap();
         assert!(!database::has_table(&db, "mappings_60").unwrap());
         initialize(&mut db).unwrap();
-        database::assignments::verify(&db, 61).unwrap();
-        database::dispatch::verify(&db, 61).unwrap();
+        database::assignments::verify(&db, database::MAILBOX_WRITER).unwrap();
+        database::dispatch::verify(&db, database::MAILBOX_WRITER).unwrap();
     }
 }

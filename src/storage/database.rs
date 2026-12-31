@@ -105,7 +105,8 @@ pub(crate) mod staffing;
 pub(crate) const STAFFING_SEATS_WRITER: i64 = 60;
 pub(crate) mod assignments;
 pub(crate) const ASSIGNMENT_WRITER: i64 = 61;
-pub(crate) const MAILBOX_WRITER: i64 = ASSIGNMENT_WRITER;
+pub(crate) const PROJECT_WRITER: i64 = 62;
+pub(crate) const MAILBOX_WRITER: i64 = PROJECT_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;

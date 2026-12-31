@@ -34,8 +34,8 @@ pub(super) enum InFlight {
 pub(super) enum Binding {
     Absent,
     Requested,
+    Stopped,
     // Set only by a verified creation receipt, never a name match.
-    #[cfg_attr(not(test), allow(dead_code))]
     Created,
     Bound,
     Changed,
@@ -66,6 +66,7 @@ pub(super) struct Facts {
     pub partial: bool,
     pub review: bool,
     pub sources_ready: bool,
+    pub board_required: bool,
     pub staffing_done: bool,
 }
 
@@ -80,6 +81,7 @@ pub(super) enum Block {
     ProjectRequired,
     ProjectChanged,
     CreatingProject,
+    CreationStopped,
     MissingLeader,
     ExecutionRequired,
     ManagerOffline,
@@ -96,6 +98,7 @@ pub(super) enum Block {
     IncompleteStaffing,
     ReviewRequired,
     SourceUnavailable,
+    BoardApprovalRequired,
     DirectDecisionRequired,
 }
 
@@ -158,11 +161,15 @@ pub(super) fn decide(f: &Facts) -> Step {
         Binding::Changed => return Wait(ProjectChanged),
         Binding::Absent => return Wait(ProjectRequired),
         Binding::Requested => return Wait(CreatingProject),
+        Binding::Stopped => return Wait(CreationStopped),
         Binding::Created => return BindProject,
         Binding::Bound => {}
     }
     if f.intent == Intent::Create || f.intent == Intent::Staff && f.staffing_done {
         return Complete;
+    }
+    if f.board_required {
+        return Wait(BoardApprovalRequired);
     }
     if !f.sources_ready {
         return Wait(SourceUnavailable);

@@ -145,6 +145,25 @@ fn ordinary(call: &Call<'_>, env: &Value, previous: &Value, capacity: i64) -> Re
         PlanTool::ModelConfig => model_config::preview(call, env, previous),
     }?;
     if let Preview::Plan(effect) = &mut preview {
+        if call.tool == "chat_project" && effect["action"] == "create" {
+            if call.turn["dispatch_protocol"] == 2 {
+                crate::store::work::assignment::creation::prepare(
+                    call.db,
+                    items::parent(call.turn)?,
+                    field(&call.turn["to"], "identity")?,
+                    call.session(),
+                    call.args,
+                    call.turn["review_operation"]
+                        .as_str()
+                        .or(previous["operation_id"].as_str()),
+                    effect,
+                )?;
+            } else if call.args.get("assignment_ref").is_some()
+                || call.args.get("expected_revision").is_some()
+            {
+                return invalid("upgrade_required_dispatch_v2");
+            }
+        }
         personnel::annotate(call.db, effect)?;
     }
     Ok(preview)
@@ -643,6 +662,10 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
         "input": call.args,
         "original": call.turn["text"],
     });
+    if call.tool == "chat_project" && effect["assignment_ref"].is_string() {
+        details["assignment_ref"] = effect["assignment_ref"].clone();
+        details["assignment_revision"] = effect["assignment_revision"].clone();
+    }
     if effect["format"] == seats::FORMAT {
         for k in ["format", "draft_ref", "draft_revision"] {
             details[k] = effect[k].clone();

@@ -36,6 +36,48 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                 label(&e["project"]),
                 mode_label
             ));
+            if e["assignment_ref"].is_string() {
+                lines.push(format!(
+                    "  {} {} · v{} · {}",
+                    tr("Assignment", "交办"),
+                    label(&e["assignment_ref"]),
+                    e["assignment_revision"],
+                    label(&e["assignment_intent"])
+                ));
+                lines.push(format!(
+                    "  {} {}",
+                    tr("Goal", "目标"),
+                    label(&e["assignment_goal"])
+                ));
+                lines.push(format!(
+                    "  {} {}",
+                    tr("Limits", "约束"),
+                    view::visible(&e["assignment_limits"].to_string())
+                ));
+                if e["manager"].is_string() {
+                    lines.push(format!(
+                        "  {} {} · {} {}",
+                        tr("Planning recipient", "可接收规划的经理"),
+                        label(&e["manager"]),
+                        tr("term", "任期"),
+                        e["manager_epoch"]
+                    ));
+                }
+                lines.push(
+                    if e["board_mode"] == "included" {
+                        tr(
+                            "  Includes a board. No hiring or work starts here.",
+                            "  建项时自带看板。此处不批准聘用或开工。",
+                        )
+                    } else {
+                        tr(
+                            "  Board optional. No hiring or work starts here.",
+                            "  看板需单独选择。此处不批准聘用或开工。",
+                        )
+                    }
+                    .into(),
+                );
+            }
             if let Some(loc) = e["location"].as_str() {
                 lines.push(format!(
                     "  {} {}",

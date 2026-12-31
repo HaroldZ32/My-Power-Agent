@@ -24,11 +24,11 @@ fn stale() -> Error {
 fn route(db: &Connection, r: &Record, f: &Facts) -> Result<Option<Route>> {
     if !matches!(
         r.ceiling["capability"].as_str(),
-        Some("manager_plan" | CAPABILITY)
+        Some("manager_plan" | DISPATCH_V1 | CAPABILITY)
     ) || r.authority["capability"] != r.ceiling["capability"]
         || r.directory_only()
         || r.constraints["route"] == "leader"
-        || !r.sources.is_empty()
+        || !r.sources.is_empty() && !r.bound_creation()
     {
         return Ok(None);
     }
@@ -63,7 +63,7 @@ fn route(db: &Connection, r: &Record, f: &Facts) -> Result<Option<Route>> {
                 r.audience,
                 r.ceiling["capability"].as_str()
             ])?
-        || (r.ceiling["capability"] != CAPABILITY
+        || (!dispatch_capable(&r.ceiling["capability"])
             && secretary::dispatch_access(
                 db,
                 field(original, "project")?,
