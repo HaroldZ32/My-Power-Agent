@@ -289,6 +289,10 @@ fn execute_mixed_profiles_once_for_the_whole_reviewed_team() {
     req["platform"]["discovery"] = discovered(&batch, "fixture-other");
     let card = s.secretary(&req).unwrap().value;
     let q = requests::get(&s.db, field(&card, "request").unwrap()).unwrap();
+    assert_eq!(
+        super::super::super::super::action_matrix::check_pending(&mut s.db, &q),
+        "review"
+    );
     let approved = json!({"action":"personal.decide","id":q["id"],"decision":"approve","review_id":q["review_id"],"revision":q["revision"],"presented_format":"staffing.seats.v1"});
     assert_eq!(s.secretary(&approved).unwrap().value["state"], "executing");
     let mut run = json!({"action":"personal.perform","id":q["id"],"platform":{"installed":["codex","agy","pi"],"sources":[]},"confirmed":[]});
