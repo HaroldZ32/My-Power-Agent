@@ -174,7 +174,7 @@ impl Input<'_> {
 
     fn project(&self, db: &Connection, delta: &Value, r: &mut Record) -> Result<()> {
         if delta.get("new_project").is_some() {
-            if delta.get("project_ref").is_some() || r.uid.is_some() || r.creation.is_some() {
+            if delta.get("project_ref").is_some() || (r.uid.is_some() && r.creation.is_none()) {
                 return conflict("assignment_project_bound");
             }
             let name = field(delta, "new_project")?;
@@ -191,8 +191,8 @@ impl Input<'_> {
                 .flat_map(|key| self.turn[key].as_array().into_iter().flatten())
                 .filter(|p| {
                     p["goal_only"] != true
-                        || self.turn["assignment_capability"] == CAPABILITY
-                            && r.authority["capability"] == CAPABILITY
+                        || dispatch_capable(&self.turn["assignment_capability"])
+                            && dispatch_capable(&r.authority["capability"])
                             && self.turn["business_reads"] == true
                 })
                 .find(|p| p["project_ref"] == id)
@@ -268,6 +268,7 @@ impl Input<'_> {
             uid: None,
             project: None,
             creation: None,
+            created: None,
             goal: field(delta, "goal")?.into(),
             intent: intent(&delta["intent"])?,
             constraints: json!({}),
@@ -313,7 +314,7 @@ impl Input<'_> {
         }
         if db.prepare("SELECT 1 FROM dispatch_actions d JOIN assignments a ON a.source_id=d.source AND a.item=d.slot+1 WHERE a.id=? AND d.action='root'")?.exists([id])? || r.dispatch
             .as_deref()
-            .is_some_and(|s| s=="unknown" || (r.ceiling["capability"]!=CAPABILITY && !matches!(s,"unsent"|"cancelled")))
+            .is_some_and(|s| s=="unknown" || (!dispatch_capable(&r.ceiling["capability"]) && !matches!(s,"unsent"|"cancelled")))
         {
             return conflict("assignment_reconcile_required");
         }
@@ -370,7 +371,7 @@ impl Input<'_> {
             r.authority["session"] = self.turn["session"].clone();
             // Revisions cannot enable an effect on a historic intake.
         }
-        if r.dispatch.is_some() && r.ceiling["capability"] == CAPABILITY {
+        if r.dispatch.is_some() && dispatch_capable(&r.ceiling["capability"]) {
             issuance::retire(db, &r)?;
         }
         r.withdrawn = withdraw;
@@ -405,10 +406,11 @@ impl Input<'_> {
             if old != digest {
                 return conflict("assignment_item_changed");
             }
-            if !facts::load(db, &id)?.visible(db, field(&self.turn["to"], "identity")?)? {
+            let stored=facts::load(db,&id)?;
+            if !stored.visible(db, field(&self.turn["to"], "identity")?)? {
                 return not_found("assignment_not_found");
             }
-            return Ok(receipt(&id, &op, revision, item, kind));
+            return Ok(receipt(&stored, &op, revision, item, kind));
         }
         if consumed_answer(db, self.turn)? {
             return conflict("resume_already_consumed");
@@ -447,7 +449,7 @@ impl Input<'_> {
             }
             Some(self.call)
         };
-        if r.authority["capability"] == CAPABILITY {
+        if dispatch_capable(&r.authority["capability"]) {
             r.authority["disclosures"] = self.turn["review_sources"].clone();
         }
         if r.revision == 1 {
@@ -471,17 +473,31 @@ impl Input<'_> {
         if !outbox::register(db, &r.id)? {
             return conflict("assignment_registration_failed");
         }
-        Ok(receipt(&r.id, &r.operation, r.revision, item, kind))
+        Ok(receipt(&r, &r.operation, r.revision, item, kind))
     }
 }
 
-fn receipt(id: &str, op: &str, revision: i64, item: i64, kind: &str) -> Value {
+fn receipt(r: &Record, op: &str, revision: i64, item: i64, kind: &str) -> Value {
     let state = match kind {
         "withdraw" => "withdrawn",
         "revise" => "revised",
         _ => "registered",
     };
-    json!({"state":state,"assignment_ref":id,"operation_id":op,"revision":revision,"item":item})
+    let mut reply = json!({"state":state,"assignment_ref":r.id,"operation_id":op,"revision":revision,"item":item});
+    if r.revision == revision
+        && r.ceiling["capability"] == CAPABILITY
+        && r.project.is_some()
+        && r.uid.is_none()
+        && r.creation.is_none()
+        && !r.withdrawn
+        && !r.paused
+        && r.intent != Intent::Record
+        && r.order.is_none()
+    {
+        reply["next"] = json!({"tool":"chat_project","action":"create","project":r.project,
+            "assignment_ref":r.id,"expected_revision":revision,"approval_required":true});
+    }
+    reply
 }
 
 pub(in crate::store::work) fn execute(

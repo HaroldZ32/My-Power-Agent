@@ -1,6 +1,7 @@
 //! Authenticated protocol fixtures. All content is opaque.
 use super::*;
 mod planning;
+mod projects;
 fn setup() -> (Store, Value, Value) {
     super::setup_v2(true)
 }

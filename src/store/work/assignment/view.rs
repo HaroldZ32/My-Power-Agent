@@ -67,8 +67,18 @@ fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
     let mut text = summary.chars().filter(|c| !people::unsafe_char(*c));
     let excerpt: String = text.by_ref().take(CHARS).collect();
     let leader = match &r.uid {
-        Some(uid) => facts::leader(db, uid)?.map(|(id, _)| id),
-        None => None,
+        Some(uid)
+            if r.creation.is_none()
+                || (r.bound_creation()
+                    && secretary::report_access(
+                        db,
+                        r.project.as_deref().unwrap_or_default(),
+                        uid,
+                    )?) =>
+        {
+            facts::leader(db, uid)?.map(|(id, _)| id)
+        }
+        _ => None,
     };
     let mut entry = json!({"assignment_ref":r.id,"revision":r.revision,"operation_id":r.operation,
         "project":r.project,"project_ref":r.uid,"intent":r.intent,"summary":excerpt,"truncated":text.next().is_some(),
@@ -76,11 +86,19 @@ fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
         "review_required":f.review,"work_kind":r.constraints["work_kind"],"delivery":r.constraints["delivery"],
         "order_id":r.order,"leader":leader,"assigned_to":Value::Null,
         "effect":if r.order.is_some(){"issued"}else if r.withdrawn{"withdrawn"}else if r.revision==1{"registered"}else{"revised"}});
+    if let Some(receipt) = &r.created {
+        entry["creation"] = json!({"operation_id":r.creation,"revision":receipt.revision,
+            "project":receipt.project,"project_ref":receipt.uid,"state":receipt.state,"verified":receipt.verified,
+            "target_changed":receipt.changed,"board_enabled_at_creation":receipt.enabled});
+        if receipt.changed {
+            entry["project_ref"] = Value::Null;
+        }
+    }
     planning::project(db, r, &f, &mut entry)?;
     if r.directory_only() {
         entry["leader"] = Value::Null;
     }
-    if r.ceiling["capability"] == CAPABILITY {
+    if dispatch_capable(&r.ceiling["capability"]) {
         issuance::project(db, r, &f, &mut entry)?;
     }
     if detail {
@@ -233,22 +251,34 @@ pub(in crate::store::work) fn handoffs(
     turns: &mut [Value],
 ) -> Result<()> {
     let mut q=db.prepare("SELECT a.id,a.item FROM assignments a
-        JOIN assignment_plans p ON p.assignment_id=a.id AND p.revision=a.revision AND p.purpose='manager_plan'
-        JOIN assignment_attempts t ON t.attempt_id=p.attempt_id AND t.receipt->>'accepted'=1
+        LEFT JOIN assignment_plans p ON p.assignment_id=a.id AND p.revision=a.revision AND p.purpose='manager_plan'
+        LEFT JOIN assignment_attempts t ON t.attempt_id=p.attempt_id AND t.receipt->>'accepted'=1
         WHERE a.issuer='0' AND a.device='local' AND a.audience=? AND a.origin_turn=? AND a.withdrawn_ms IS NULL
+          AND (a.creation_operation IS NOT NULL OR t.attempt_id IS NOT NULL)
         ORDER BY a.item LIMIT 16")?;
     for turn in turns {
         let mut rows = q.query(params![audience, field(turn, "request_id")?])?;
         let mut receipts = Vec::new();
+        let mut creations = Vec::new();
         while let Some(row) = rows.next()? {
             let current = facts::load(db, &row.get::<_, String>(0)?)?;
             if current.visible(db, audience)? {
                 let summary = project(db, &current, false)?;
+                if let Some(proof) = &current.created {
+                    if proof.changed || proof.verified || proof.binding() == Binding::Stopped {
+                        creations.push(json!({"item":row.get::<_,i64>(1)?,"assignment_ref":current.id,
+                        "project":proof.project,"project_ref":proof.uid,"requested":current.project,
+                        "verified":proof.verified,"changed":proof.changed,"gap":summary["blocked"]}));
+                    }
+                }
                 if summary["handoff"]["accepted"] == true {
                     receipts.push(json!({"item":row.get::<_,i64>(1)?,"assignment_ref":current.id,"project":current.project,
                         "revision":current.revision,"manager":summary["assigned_to"],"gap":summary["blocked"]}));
                 }
             }
+        }
+        if !creations.is_empty() {
+            turn["assignment_projects"] = json!(creations);
         }
         if !receipts.is_empty() {
             turn["assignment_handoffs"] = json!(receipts);

@@ -38,7 +38,10 @@ pub(super) fn ask(
     {
         return conflict("personal_turn_inactive");
     }
-    if assignment::consumed_answer(call.db, call.turn)? {
+    if assignment::consumed_answer(call.db, call.turn)?
+        && !(kind == "plan"
+            && assignment::creation::answering(call.db, call.turn, call.tool, call.args)?)
+    {
         return conflict("resume_already_consumed");
     }
     let root = call.turn["root_question_id"].as_str().unwrap_or(id);

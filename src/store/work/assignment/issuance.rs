@@ -6,8 +6,8 @@ use facts::Record;
 
 pub(super) fn permitted(r: &Record) -> bool {
     let original = &r.authority["project"];
-    r.ceiling["capability"] == CAPABILITY
-        && r.authority["capability"] == CAPABILITY
+    dispatch_capable(&r.ceiling["capability"])
+        && r.authority["capability"] == r.ceiling["capability"]
         && r.intent == Intent::Execute
         && !r.needs_appointment
         && r.sources.is_empty()
@@ -58,11 +58,11 @@ fn binding(db: &Connection, r: &Record) -> Result<Binding> {
          AND p.body->>'assignment_capability'=?5 AND first.authority=a.authority AND first.turn=s.request
          AND first.origin_node=?6 AND cur.origin_node=?6 AND first.item=a.item AND cur.project_uid=a.bound_uid
          AND t.body->>'session'=cur.authority->>'session' AND t.body->>'source'='local_human_composer'
-         AND t.body->>'assignment_capability'=?5 AND t.body->>'dispatch_protocol'=2
+         AND t.body->>'assignment_capability' IN (?5,?7) AND t.body->>'dispatch_protocol'=2
          AND t.body->>'$.model.origin'='secretary' AND t.body->>'cancelling' IS NOT 1
          AND t.body->>'reason' IS NOT 'cancelled' AND p.body->>'reason' IS NOT 'cancelled'
          AND p.body->>'cancelling' IS NOT 1",
-        params![r.id,r.uid,r.operation,r.revision,CAPABILITY,origin(db)?],
+        params![r.id,r.uid,r.operation,r.revision,r.ceiling["capability"].as_str(),origin(db)?,CAPABILITY],
         |row|Ok(Binding{uid:row.get(0)?,source:row.get(1)?,slot:row.get::<_,i64>(2)? as u64})).optional()?.ok_or_else(stale)
 }
 

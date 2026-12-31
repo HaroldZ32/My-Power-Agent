@@ -1,4 +1,4 @@
-"""Check the last writer-60 executable against a real writer-61 mailbox.
+"""Check a previous writer (60 or 61) against a real writer-62 mailbox.
 
 Run from the repository root with the path of the previous agent-channel.
 The test never opens a configured user mailbox or starts a host.
@@ -35,13 +35,17 @@ def verify(previous, current):
                 timeout=5, capture_output=True, text=True,
             )
 
-        for binary, writer in [(previous, 60), (current, 61)]:
+        for binary, writer in [(previous, None), (current, 62)]:
             result = run(binary, "storage-migrate")
             assert result.returncode == 0, result.stderr
             report = json.loads(result.stdout)
             actual = report["databases"][0]["min_writer"]
-            assert actual == writer, actual
-            print("migrated to", writer)
+            if writer is None:
+                assert actual in (60, 61), actual
+                prior = actual
+            else:
+                assert actual == writer, actual
+            print("migrated to", actual)
 
         def snapshot():
             return {file.name: hashlib.sha256(file.read_bytes()).hexdigest()
@@ -56,7 +60,7 @@ def verify(previous, current):
             refused = run(previous, mode)
             assert refused.returncode != 0 and "unsupported_storage_format" in refused.stderr, refused.stderr
             assert before == snapshot(), mode
-            print(mode, "refused by writer 60 with unchanged mailbox")
+            print(mode, f"refused by writer {prior} with unchanged mailbox")
         assert run(current, "storage-check").returncode == 0
 
 

@@ -649,7 +649,7 @@ fn describe(r: &Value, actionable: bool) -> String {
             ),
         );
     }
-    if r["assignment_ref"].is_string() {
+    if r["assignment_ref"].is_string() && effect["kind"] == "goal" {
         let e = &r["effect"];
         let owner = if e["assignee"].is_string() {
             &e["assignee"]
@@ -670,6 +670,8 @@ fn describe(r: &Value, actionable: bool) -> String {
                 label(owner)
             ),
         );
+    }
+    if r["assignment_ref"].is_string() {
         for source in items(&r["review_sources"]) {
             lines.push(format!(
                 "{} · {} · {}",

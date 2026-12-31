@@ -80,6 +80,12 @@ impl Call<'_> {
                 None
             };
             return match matters::session_topic_project(self.db, self.session(), ident)? {
+                matters::TopicProject::Live { instance, .. }
+                    if catalog::PlanTool::parse(self.tool).is_some()
+                        && assignment::creation::board::linked(self.db, &instance)? =>
+                {
+                    invalid("project_reference_required")
+                }
                 matters::TopicProject::Live {
                     project, instance, ..
                 } => Ok(vec![json!({"project": project, "instance": instance})]),

@@ -10,6 +10,7 @@ pub(super) struct Record {
     pub uid: Option<String>,
     pub project: Option<String>,
     pub creation: Option<String>,
+    pub created: Option<creation::Receipt>,
     pub goal: String,
     pub intent: Intent,
     pub constraints: Value,
@@ -37,7 +38,7 @@ pub(super) fn load(db: &Connection, id: &str) -> Result<Record> {
          LEFT JOIN order_dispatch o ON o.source=a.source_id AND o.slot=a.item-1 WHERE a.id=?",
         [id],|r|Ok(Record{
             id:r.get(0)?,revision:r.get(1)?,operation:r.get(2)?,audience:r.get(3)?,uid:r.get(4)?,
-            project:r.get(5)?,creation:r.get(6)?,goal:r.get(7)?,
+            project:r.get(5)?,creation:r.get(6)?,created:None,goal:r.get(7)?,
             intent:serde_json::from_value(json!(r.get::<_,String>(8)?)).map_err(json_error)?,
             constraints:stored_json(r.get(9)?)?,
             sources:serde_json::from_str(&r.get::<_,String>(10)?).map_err(json_error)?,
@@ -45,7 +46,18 @@ pub(super) fn load(db: &Connection, id: &str) -> Result<Record> {
             authority:stored_json(r.get(12)?)?,ceiling:stored_json(r.get(13)?)?,
             needs_appointment:r.get(14)?,withdrawn:r.get(15)?,paused:r.get(16)?,order:r.get(17)?,dispatch:r.get(18)?
         })).optional()?;
-    raw.ok_or_else(|| Error::NotFound("assignment_not_found".into()))
+    let mut r = raw.ok_or_else(|| Error::NotFound("assignment_not_found".into()))?;
+    r.created = creation::inspect(db, &r)?;
+    // This is a receipt-scoped brief. Reconstruct the reference only from
+    // its native creation proof and the original organizational mandate.
+    if r.creation.is_some() {
+        r.authority["project"] = Value::Null;
+        if r.bound_creation() && r.ceiling["office"]["future_projects"] == true {
+            r.authority["project"] = json!({"project":r.project,"project_ref":r.uid,
+                "manager":r.ceiling["office"]["agent"],"manager_epoch":r.ceiling["office"]["epoch"]});
+        }
+    }
+    Ok(r)
 }
 
 fn json_error(e: serde_json::Error) -> rusqlite::Error {
@@ -71,6 +83,11 @@ impl Record {
         if self.audience != identity || !supported(&self.ceiling["capability"]) {
             return Ok(false);
         }
+        // The original human can still see the brief and its own receipt,
+        // including an obsolete target. No project data follows from this.
+        if self.creation.is_some() {
+            return Ok(true);
+        }
         let Some(uid) = &self.uid else {
             return Ok(true);
         };
@@ -89,7 +106,16 @@ impl Record {
     // A one-off goal reference lets the human see their private brief.
     // It cannot be used to read orders, results or the project directory.
     pub fn directory_only(&self) -> bool {
-        self.ceiling["capability"] == CAPABILITY && self.authority["project"]["goal_only"] == true
+        dispatch_capable(&self.ceiling["capability"])
+            && self.authority["project"]["goal_only"] == true
+    }
+
+    pub fn bound_creation(&self) -> bool {
+        self.uid.is_some()
+            && self
+                .created
+                .as_ref()
+                .is_some_and(|p| p.verified && !p.changed && p.uid == self.uid)
     }
 
     pub fn facts(&self, db: &Connection) -> Result<Facts> {
@@ -104,7 +130,9 @@ impl Record {
         let mut authorized = db
             .prepare("SELECT 1 FROM chat_sessions WHERE identity=? AND session=?")?
             .exists(params![self.audience, self.authority["session"].as_str()])?;
-        let binding = if let Some(uid) = &self.uid {
+        let binding = if self.creation.is_some() && self.uid.is_some() && !self.bound_creation() {
+            Binding::Changed
+        } else if let Some(uid) = &self.uid {
             let project = self.project.as_deref().unwrap_or_default();
             let state=db.query_row("SELECT p.status,EXISTS(SELECT 1 FROM project_pauses WHERE uid=i.uid)
                 FROM project_instances i JOIN projects p ON p.name=i.project WHERE i.project=? AND i.uid=?",
@@ -112,7 +140,9 @@ impl Record {
             if let Some((status, stopped)) = state {
                 paused |= status != "active" || stopped;
                 appointed = leader(db, uid)?;
-                authorized &= self.directory_only() || secretary::report_access(db, project, uid)?;
+                authorized &= self.bound_creation()
+                    || self.directory_only()
+                    || secretary::report_access(db, project, uid)?;
                 if office["agent"].is_string()
                     && director::authority::permits_dispatch(
                         &office["policy"],
@@ -130,7 +160,9 @@ impl Record {
                 Binding::Changed
             }
         } else if self.creation.is_some() {
-            Binding::Requested
+            self.created
+                .as_ref()
+                .map_or(Binding::Requested, creation::Receipt::binding)
         } else {
             Binding::Absent
         };
@@ -168,7 +200,7 @@ impl Record {
                 original["leader"] != *id || original["appointment"] != *term
             });
         let local = origin(db)?;
-        if self.ceiling["capability"] == CAPABILITY {
+        if dispatch_capable(&self.ceiling["capability"]) {
             authorized &= db
                 .prepare(
                     "SELECT 1 FROM assignment_revisions r
@@ -189,7 +221,13 @@ impl Record {
             withdrawn: self.withdrawn,
             authorized,
             paused,
-            unknown: self.dispatch.as_deref() == Some("unknown"),
+            unknown: self.dispatch.as_deref() == Some("unknown")
+                || (self.creation.is_some()
+                    && self.created.as_ref().is_none_or(|p| {
+                        !p.changed
+                            && !p.verified
+                            && matches!(p.state.as_str(), "executing" | "done")
+                    })),
             question: questions > 0,
             project: binding,
             needs_appointment: self.needs_appointment,
@@ -206,10 +244,13 @@ impl Record {
             leader_changed: changed,
             partial: false,
             review: !self.reviews.is_empty(),
-            sources_ready: self
-                .sources
-                .iter()
-                .all(|s| s.origin_node == local && s.digest.is_some()),
+            board_required: self.bound_creation()
+                && !creation::board::enabled(db, self.uid.as_deref().unwrap_or_default())?,
+            sources_ready: self.bound_creation()
+                || self
+                    .sources
+                    .iter()
+                    .all(|s| s.origin_node == local && s.digest.is_some()),
             staffing_done: false,
         })
     }

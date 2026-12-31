@@ -333,6 +333,36 @@ impl Panel {
 
     // Only this version has a renderer. Tie the declaration to what was
     // actually drawn, including the leaf id and the particular choice list.
+    fn project_review(&self) -> bool {
+        self.item_review()
+            && self.request["effect"]["kind"] == "project"
+            && self.request["assignment_ref"].is_string()
+    }
+    fn project_binding(&self) -> Option<Value> {
+        let r = &self.request;
+        let e = &r["effect"];
+        (self.project_review()
+            && self.subject.is_none()
+            && r["native"] != true
+            && r["reviewed_operation"] == true
+            && r["review_id"].is_string()
+            && r["assignment_revision"].is_i64()
+            && e["assignment_ref"] == r["assignment_ref"]
+            && e["assignment_revision"] == r["assignment_revision"]
+            && e["action"] == "create"
+            && e["project"].is_string()
+            && e["assignment_goal"].is_string()
+            && e["assignment_limits"].is_object()
+            && e["assignment_intent"].is_string()
+            && (e["manager"].is_null() || e["manager"].is_string() && e["manager_epoch"].is_i64())
+            && e["project_format"] == agent_channel::secretary::ASSIGNMENT_PROJECT_FORMAT
+            && matches!(
+                (e["board_mode"].as_str(), e["workspace_mode"].as_str()),
+                (Some("included"), Some("managed_snapshot"))
+                    | (Some("optional"), Some("managed_empty" | "local_git_hub"))
+            ))
+        .then(|| json!([r["id"], r["revision"], r["review_id"], e]))
+    }
     fn assignment_binding(&self) -> Option<Value> {
         let r = &self.request;
         let effect = &r["effect"];
@@ -426,6 +456,7 @@ impl Panel {
     }
     fn custom_allowed(&self) -> bool {
         !self.fixed_review()
+            && !self.project_review()
             && !self.executing()
             && !self.permission()
             && (self.request["format"] != SEAT_FORMAT
@@ -439,6 +470,20 @@ impl Panel {
 
     fn options(&self) -> Vec<String> {
         if self.plan() {
+            if self.project_review() && !self.executing() {
+                let mut options = match self.request["effect"]["board_mode"].as_str() {
+                    Some("optional") => vec![
+                        tr("Create only", "仅建项").into(),
+                        tr("Create and enable this board", "建项并启用该项目看板").into(),
+                    ],
+                    Some("included") => {
+                        vec![tr("Create with included board", "建项（已含看板）").into()]
+                    }
+                    _ => Vec::new(),
+                };
+                options.push(tr("Decline", "拒绝").into());
+                return options;
+            }
             let approval = if self.request["effect"]["share_project"] == true {
                 tr(
                     "Approve and share this text with the project",
@@ -517,6 +562,19 @@ impl Panel {
         {
             req["presented_format"] = json!(agent_channel::secretary::ASSIGNMENT_REVIEW_FORMAT);
         }
+        if choice == "approve"
+            && self.presented.is_some()
+            && self.presented == self.project_binding()
+        {
+            req["presented_format"] = json!(agent_channel::secretary::ASSIGNMENT_PROJECT_FORMAT);
+            if self.request["effect"]["board_mode"] == "optional" {
+                if self.executing() {
+                    req["enable_board"] = self.request["decision"]["enable_board"].clone();
+                } else if let Some(index @ (0 | 1)) = self.selection {
+                    req["enable_board"] = json!(index == 1);
+                }
+            }
+        }
         if choice == "approve" && self.request["effect"]["share_project"] == true {
             req["share_project"] = json!(true);
         }
@@ -567,7 +625,11 @@ impl Panel {
                 if self.multiple() {
                     self.toggle()
                 }
-                if self.plan() && !self.fixed_review() && !self.executing() && index == 1
+                if self.plan()
+                    && !self.fixed_review()
+                    && !self.project_review()
+                    && !self.executing()
+                    && index == 1
                     || !self.plan()
                         && self.custom_allowed()
                         && index == items(&self.request["choices"]).len()
@@ -609,6 +671,16 @@ impl Panel {
         let index = self.selection?;
         let len = self.options().len();
         if self.plan() {
+            if self.project_review() && !self.executing() {
+                if index >= len {
+                    return None;
+                }
+                if index + 1 == len {
+                    return Some(self.send("deny"));
+                }
+                return (self.presented.is_some() && self.presented == self.project_binding())
+                    .then(|| self.send("approve"));
+            }
             if index == 0
                 && self.executing()
                 && self.request["decision"]["decision"] == "manager_advice"
@@ -835,7 +907,8 @@ impl Panel {
         let binding = self
             .seat_binding()
             .or_else(|| self.direct_binding())
-            .or_else(|| self.assignment_binding());
+            .or_else(|| self.assignment_binding())
+            .or_else(|| self.project_binding());
         let body = if self.transfer == Transfer::Review {
             body
         } else if binding.is_some() && !self.plan() {
@@ -1286,4 +1359,76 @@ fn assignment_review_requires_the_displayed_recipient_and_revision() {
         .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
         .unwrap();
     assert!(sent(&panel)["presented_format"].is_null());
+}
+
+#[cfg(test)]
+#[test]
+fn assignment_creation_draws_and_commits_distinct_board_choices() {
+    use ratatui::{backend::TestBackend, Terminal};
+    for included in [false, true] {
+        let mut terminal = Terminal::new(TestBackend::new(106, 38)).unwrap();
+        let mut panel = Panel::new(
+            json!({"kind":"plan","id":"w","dispatch_protocol":2,"reviewed_operation":true,"revision":1,"review_id":"v",
+            "assignment_ref":"receipt-765","assignment_revision":4,"tool":"chat_project",
+            "effect":{"kind":"project","action":"create","project":"cloud","assignment_ref":"receipt-765","assignment_revision":4,
+                "workspace_mode":if included {"managed_snapshot"}else{"managed_empty"},
+                "board_mode":if included {"included"}else{"optional"},
+                "project_format":agent_channel::secretary::ASSIGNMENT_PROJECT_FORMAT,
+                "assignment_goal":"milestone-11","assignment_limits":{"restrictions":"scope-12"},"assignment_intent":"staff",
+                "manager":"8921","manager_epoch":23}}),
+        );
+        assert!(panel.selection.is_none());
+        assert_eq!(panel.options().len(), if included { 2 } else { 3 });
+        assert!(!panel.custom_allowed());
+        assert!(panel.commit_choice().is_none());
+        panel.activate(pointer::Target::Choice(0));
+        assert!(panel.commit_choice().is_none());
+        terminal
+            .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
+            .unwrap();
+        let screen = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(
+            !screen.contains(tr("Dispatch assignment", "交办派发")),
+            "{screen}"
+        );
+        assert!(!screen.contains(tr("Recipient", "经办人")), "{screen}");
+        for shown in [
+            "receipt-765",
+            "milestone-11",
+            "scope-12",
+            "8921",
+            "cloud",
+            tr("Team planning", "团队规划"),
+        ] {
+            assert!(screen.contains(shown), "{screen}");
+        }
+        for i in 0..panel.options().len() {
+            panel.activate(pointer::Target::Choice(i));
+            assert!(panel.custom.is_none());
+            let req: Value = serde_json::from_str(&panel.commit_choice().unwrap().1).unwrap();
+            if i + 1 == panel.options().len() {
+                assert_eq!(req["decision"], "deny");
+            } else {
+                assert_eq!(req["decision"], "approve");
+                assert_eq!(
+                    req["presented_format"],
+                    agent_channel::secretary::ASSIGNMENT_PROJECT_FORMAT
+                );
+                if included {
+                    assert!(req.get("enable_board").is_none());
+                } else {
+                    assert_eq!(req["enable_board"], i == 1);
+                }
+            }
+        }
+        panel.activate(pointer::Target::Choice(0));
+        panel.request["effect"]["project"] = json!("another");
+        assert!(panel.commit_choice().is_none());
+    }
 }

@@ -1027,7 +1027,27 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     };
     let id = field(req, "id")?;
     let action = field(req, "decision")?;
-    if action == "edit" {
+    let linked_project = request["tool"] == "chat_project" && request["assignment_ref"].is_string();
+    if action == "edit" && linked_project {
+        return conflict("revise_assignment_required");
+    }
+    if action == "approve" && linked_project {
+        if review != Some(&request["review_id"]) || !request["review_id"].is_string() {
+            return conflict("stale_review");
+        }
+        models::check_fields(
+            req,
+            &[
+                "action",
+                "id",
+                "revision",
+                "decision",
+                "presented_format",
+                "enable_board",
+            ],
+        )?;
+        assignment::creation::board::decision(&request["effect"], req)?;
+    } else if action == "edit" {
         seat_decision::fields(
             &request,
             req,

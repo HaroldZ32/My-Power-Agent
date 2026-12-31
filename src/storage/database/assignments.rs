@@ -159,10 +159,26 @@ pub(crate) fn install(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
     verify(tx, ASSIGNMENT_WRITER)
 }
 
+// A writer-61 staffing transaction can implicitly enable a disabled board.
+// Do not expose a linked approval to one. A creation operation can belong to
+// at most one assignment, including across receipt recovery and upgrades.
+const CREATION: &str="CREATE UNIQUE INDEX assignment_creation ON assignments(creation_operation) WHERE creation_operation IS NOT NULL";
+pub(crate) fn install_creation(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    verify(tx, ASSIGNMENT_WRITER)?;
+    tx.execute("DROP INDEX assignment_creation", [])?;
+    tx.execute(CREATION, [])?;
+    verify(tx, PROJECT_WRITER)
+}
+
 pub(crate) fn verify(db: &Connection, writer: i64) -> rusqlite::Result<()> {
     let present = writer >= ASSIGNMENT_WRITER;
     let mut schema = db.prepare("SELECT sql FROM sqlite_schema WHERE name=? COLLATE NOCASE AND type IN ('table','view','index')")?;
     for &(name, expected) in OBJECTS {
+        let expected = if name == "assignment_creation" && writer >= PROJECT_WRITER {
+            CREATION
+        } else {
+            expected
+        };
         let actual: Option<String> = schema.query_row([name], |r| r.get(0)).optional()?;
         if actual.as_deref() != present.then_some(expected) {
             return Err(incompatible(&format!("invalid assignment ledger: {name}")));

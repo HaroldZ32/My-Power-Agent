@@ -25,6 +25,7 @@ fn ready() -> Facts {
         partial: false,
         review: false,
         sources_ready: true,
+        board_required: false,
         staffing_done: false,
     }
 }

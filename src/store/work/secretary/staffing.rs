@@ -173,6 +173,7 @@ impl<'a> Review<'a> {
     }
 
     fn team(&self, b: &mut Board, plan: &Value) -> Result<Value> {
+        assignment::creation::board::require_enabled(self.tx, self.uid, b.enabled)?;
         reject_legacy_filter(plan)?;
         fields(plan, &["kind", "leader", "add", "template", "need_id"])?;
         let mut team = self.roster(b)?;
@@ -525,6 +526,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let step = field(input, "step")?;
     if step != "delegations" && input.get("offset").is_some() {
         return invalid("invalid_staffing_fields");
+    }
+    if step == "apply" && input["plan"]["kind"] == "team" {
+        assignment::creation::board::check_team(tx, project, &uid)?;
     }
     if matches!(step, "apply" | "receipt") {
         if let Some(reply) = receipt(
