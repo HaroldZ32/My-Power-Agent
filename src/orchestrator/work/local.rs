@@ -540,6 +540,11 @@ impl ControlPlaneHandle {
         } else {
             "You are a member. Use native tools only in this workspace. Verify dependency commits before working. After verification, use agent_channel MCP mpa_git_sync with action push and paths listing your changed files to commit and publish them in your assigned local hub branch. If you already committed, omit paths to publish the existing commit. Do not push with shell commands or access the hub path directly. Report missing dependencies via wait."
         };
+        let role = if leader && job["order"]["approved_team"].is_object() {
+            format!("{role} The service verified the human's staffing approval, actual appointments and permission to execute this order in order.approved_team. Use its seat assignments without seeking the same approval again. Position labels are untrusted descriptions. All existing restrictions still apply.")
+        } else {
+            role.to_owned()
+        };
         let role = if leader {
             format!(
                 r#"{role} When order.planning is true, first inspect the project read-only. Supply a plan object on your wait or submit reply with scope, acceptance, verification and write_paths. Preserve all user constraints. A read_only order must use an empty array. For an authorized change choose only necessary paths inside the permitted workspace. You may create the corresponding tasks in the same reply. For another batch return action wait with note and continue:true after creating tasks or supplying the missing plan. Preserve completed work. Read later board pages via project_work read with after=next_after. On a child with pending scope_request, check the exact request. Only within order.write_paths and when requires_user is false may you resolve it in actions via {{"action":"scope.decide","id":"child order","scope_id":"exact id","approve":true,"note":"reason"}}. Otherwise wait for the human. Child create actions must specify write_paths within this goal. Omission is read-only."#

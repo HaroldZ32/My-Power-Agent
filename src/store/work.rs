@@ -2602,6 +2602,12 @@ impl Store {
             }
         }
         if o.parent.is_none() {
+            if b.leader(&o.owner) {
+                let uid = knowledge::uid(&tx, &p.name)?;
+                if let Some(team) = assignment::team::brief(&tx, &uid, &o.id, &o.owner)? {
+                    result["order"]["approved_team"] = team;
+                }
+            }
             result["questions"] = questions::claim(&b, o);
             result["reviews"] = if p.snapshot_id.is_some() {
                 result["snapshot"]["reviews"].clone()

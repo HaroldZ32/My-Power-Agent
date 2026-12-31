@@ -251,6 +251,7 @@ fn assignment_first_appointment_recovers_into_one_manager_decision_then_one_root
         let mut s = Store::open(&path, 32, Default::default()).unwrap();
         s.secretary(&json!({"action":"recover_turns"})).unwrap();
         let done = queue(&mut s, "finish", &t);
+        team_context(&mut s, &q, &done["update"]["goal"]);
         assert!(done["update"]["goal"].is_string(), "{done}");
         assert_eq!(queue(&mut s, "finish", &t)["replay"], true);
         drain(&mut s);
@@ -433,7 +434,8 @@ fn assignment_supplement_only_approves_execution_on_the_original_operation() {
         let ticket = decision(&mut s, &q);
         assert_eq!(ticket["operation_id"], ok["operation_id"]);
         authorize_goal(&mut s, &ticket).unwrap();
-        assert!(queue(&mut s, "finish", &ticket)["update"]["goal"].is_string());
+        let order = queue(&mut s, "finish", &ticket)["update"]["goal"].clone();
+        team_context(&mut s, &q, &order);
         drain(&mut s);
         assert_eq!(count(&s.db, "chat_plan_steps"), 5);
         assert_eq!(count(&s.db, "order_dispatch"), 1);
@@ -486,4 +488,52 @@ fn assignment_supplement_loses_authority_on_drift_or_source_loss() {
     let _ = s.secretary(&json!({"action":"manager.queue","phase":"finish","ticket":ticket}));
     drain(&mut s);
     assert_eq!(count(&s.db, "order_dispatch"), 0);
+}
+
+fn team_context(s: &mut Store, q: &Value, order: &Value) {
+    let id = order.as_str().unwrap();
+    let uid = field(&q["effect"]["proposal"], "project_ref").unwrap();
+    let leader = field(&q["effect"]["target"], "leader").unwrap();
+    let people = q["effect"]["people"].as_array().unwrap();
+    let seats = people
+        .iter()
+        .map(|p| json!({"agent":p["id"],"role":p["role"],"position":p["position"]}))
+        .collect::<Vec<_>>();
+    let brief = assignment::team::brief(&s.db, uid, id, leader).unwrap();
+    assert_eq!(
+        brief,
+        Some(
+            json!({"manager":q["effect"]["proposal"]["manager"],"manager_epoch":q["effect"]["proposal"]["manager_epoch"],
+        "staffing_approved":true,"execution_authorized":true,"seats":seats})
+        )
+    );
+    for (other_uid, other_order, other_owner) in [
+        ("x", id, leader),
+        (uid, "x", leader),
+        (uid, id, people[1]["id"].as_str().unwrap()),
+    ] {
+        assert!(
+            assignment::team::brief(&s.db, other_uid, other_order, other_owner)
+                .unwrap()
+                .is_none()
+        );
+    }
+    for sql in [
+        "UPDATE work_boards SET body=json_set(body,'$.appointments.'||?1,'reappointed')",
+        "UPDATE chat_requests SET decision=json_set(decision,'$.execution.choice','invalid') WHERE body->>'manager_proposal'=1 AND state='done' AND ?1 IS NOT NULL",
+        "UPDATE chat_requests SET body=json_set(body,'$.effect.people[1].position','wrong') WHERE body->>'manager_proposal'=1 AND state='done' AND ?1 IS NOT NULL",
+        // A new project starts with a one-off creation receipt and no ACL.
+        if q["effect"]["target"]["project"]=="delta" {
+            "UPDATE secretary_service SET bindings='{}' WHERE ?1 IS NOT NULL"
+        }else{
+            "UPDATE assignment_attempts SET revoked_ms=1 WHERE purpose='manager_plan' AND ?1 IS NOT NULL"
+        },
+        "UPDATE chat_sessions SET session='other' WHERE ?1 IS NOT NULL",
+        "UPDATE order_dispatch SET constraints_json=json_remove(constraints_json,'$.appointment_consent') WHERE ?1 IS NOT NULL"
+    ]{
+        let tx=s.db.transaction().unwrap();
+        assert_eq!(tx.execute(sql,[leader]).unwrap(),1,"{sql}");
+        assert!(assignment::team::brief(&tx,uid,id,leader).unwrap().is_none(),"{sql}");
+        tx.rollback().unwrap();
+    }
 }
