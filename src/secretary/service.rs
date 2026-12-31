@@ -575,6 +575,10 @@ impl ControlPlaneHandle {
                         err["allowed_fields"]=json!(fields);
                         err["recovery_hint"]=json!("Use only the listed fields for this action. Use board_version from project progress. Preserve every requested constraint. If unsupported, explain the limitation instead of dropping it.");
                     }
+                } else if e.code()=="invalid_goal_fields"
+                    && scope.role == ServiceRole::Secretary && scope.context["dispatch_protocol"] == 2
+                    && matches!(req["op"].as_str(),Some("chat_goal"|"chat_order")) {
+                    err["recovery_hint"]=json!("Use chat_goal to publish, accept or rework an existing order. For board controls use chat_order. To edit issued order content use action=revise with project_ref, order_id, board_version from top-level progress and only the changed outcome, acceptance or input_baseline. Preserve all constraints. Do not repeat an invalid request.");
                 } else if e.code()=="missing_dispatch" {
                     err["recovery_hint"]=json!("Set dispatch on each goal. hold creates a paused order, execute permits work, register creates a draft. Review controls approval before creation, not release.");
                 } else if let Some(hint)=progress::intake_hint(req["op"].as_str().unwrap_or_default(),e.code()){
