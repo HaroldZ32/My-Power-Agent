@@ -25,10 +25,10 @@ pub fn assignment_tools() -> Vec<Value> {
     ] {
         fields.remove(key);
     }
-    limits["restrictions"] = json!({"type":"string","minLength":1,"description":"Other hard requirements in the user's brief."});
+    limits["restrictions"] = json!({"type":"string","minLength":1,"description":"One string for hard requirements, including any staffing limits, roles, models and exclusions. Keep the user's meaning."});
     let mut delta = json!({"type":"object","additionalProperties":false,"minProperties":1,"properties":{
         "project_ref":reference,"new_project":{"type":"string","minLength":1,"description":"Name requested for a project that does not yet exist."},
-        "intent":{"type":"string","enum":["create","staff","record","execute"],"description":"Only create a project, only staff a project, only register, or request actual work."},
+        "intent":{"type":"string","enum":["create","staff","record","execute"],"description":"create: only create a project. staff: ask the manager to plan staffing or form a team. record: only register privately. execute: request actual work."},
         "goal":{"type":"string","minLength":1},"constraints":{"type":"object","additionalProperties":false,"properties":limits},
         "paused":{"type":"boolean"},"source_indices":{"type":"array","description":"Ordered selection from this user turn. With local attachments explicitly select the indices per new goal, or [] for none. On revisions omission preserves the prior selection.","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":32}}
     }});

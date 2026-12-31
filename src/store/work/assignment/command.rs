@@ -56,7 +56,16 @@ fn reject() -> Error {
     Error::Request("invalid_assignment_arguments".into())
 }
 fn fields(value: &Value, keys: &[&str]) -> Result<()> {
-    models::check_fields(value, keys).map_err(|_| reject())
+    models::check_fields(value, keys)
+        .map_err(|_| Error::Request("invalid_assignment_fields".into()))
+}
+
+fn intent(value: &Value) -> Result<Intent> {
+    if !value.is_string() {
+        return invalid("invalid_assignment_intent");
+    }
+    serde_json::from_value(value.clone())
+        .map_err(|_| Error::Request("invalid_assignment_intent".into()))
 }
 
 fn check_limits(limits: &Value) -> Result<()> {
@@ -75,7 +84,8 @@ fn check_limits(limits: &Value) -> Result<()> {
             "no_reply",
             "assignee_ref",
         ],
-    )?;
+    )
+    .map_err(|_| Error::Request("invalid_assignment_constraints".into()))?;
     let mut check = limits.clone();
     if check
         .as_object_mut()
@@ -83,7 +93,8 @@ fn check_limits(limits: &Value) -> Result<()> {
         .remove("restrictions")
         .is_some()
     {
-        field(limits, "restrictions")?;
+        field(limits, "restrictions")
+            .map_err(|_| Error::Request("invalid_assignment_constraints".into()))?;
     }
     check["action"] = json!("create");
     check["outcome"] = json!("_");
@@ -101,11 +112,8 @@ fn patch(r: &mut Record, delta: &Value) -> Result<()> {
     if delta.get("goal").is_some() {
         r.goal = field(delta, "goal")?.to_owned();
     }
-    if let Some(intent) = delta.get("intent") {
-        if !intent.is_string() {
-            return Err(reject());
-        }
-        r.intent = serde_json::from_value(intent.clone()).map_err(|_| reject())?;
+    if let Some(value) = delta.get("intent") {
+        r.intent = intent(value)?;
     }
     if let Some(v) = delta.get("paused") {
         r.paused = v.as_bool().ok_or_else(reject)?;
@@ -261,7 +269,7 @@ impl Input<'_> {
             project: None,
             creation: None,
             goal: field(delta, "goal")?.into(),
-            intent: serde_json::from_value(delta["intent"].clone()).map_err(|_| reject())?,
+            intent: intent(&delta["intent"])?,
             constraints: json!({}),
             sources: self.sources(delta)?,
             reviews: vec![],
@@ -375,7 +383,7 @@ impl Input<'_> {
         let item = args["item"]
             .as_i64()
             .filter(|i| *i > 0)
-            .ok_or_else(reject)?;
+            .ok_or_else(|| Error::Request("invalid_assignment_item".into()))?;
         let digest = sha256_hex(&args.to_string());
         if let Some((id, op, revision, old, answer)) = db
             .query_row(
@@ -498,11 +506,11 @@ pub(in crate::store::work) fn execute(
         if !input.turn["resume_id"].is_null() {
             return conflict("resume_requires_bound_item");
         }
-        fields(args, &["items"])?;
+        fields(args, &["items"]).map_err(|_| Error::Request("invalid_assignment_batch".into()))?;
         let batch = args["items"]
             .as_array()
             .filter(|b| (1..=16).contains(&b.len()))
-            .ok_or_else(reject)?;
+            .ok_or_else(|| Error::Request("invalid_assignment_batch".into()))?;
         let mut seen = BTreeSet::new();
         let mut replies = Vec::new();
         for entry in batch {

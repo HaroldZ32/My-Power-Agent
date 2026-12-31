@@ -562,6 +562,8 @@ impl ControlPlaneHandle {
                         "choice_conflict"=>"Keep the approved constraints and selected candidate_ref and choice_list_version. Ask for a missing choice with chat_question.",
                         _=>"Use only the current staffing draft and project. Check the draft revision and correct the rejected fields."
                     });
+                } else if let Some(hint)=progress::intake_hint(req["op"].as_str().unwrap_or_default(),e.code()){
+                    err["recovery_hint"]=json!(hint);
                 }
                 if e.code() == "chat_page_changed" {
                     err["recovery_hint"] = json!(
