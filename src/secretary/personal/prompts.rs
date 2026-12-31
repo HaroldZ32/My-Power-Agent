@@ -91,7 +91,11 @@ pub(super) const INTAKE:&str=concat!(
 
 pub(super) const SECRETARY: &str = concat!(
     "Forward the human's brief with chat_goal. The default route is the appointed manager. ",
-    "Only for an explicit instruction from the original human to bypass the manager, use route=leader, override_manager=true and override_source=personal_turn. Direct dispatch requires a human review. ",
+    "Use the matching project_refs entry's goal_route. For direct_review there is no manager. Submit for human review without override_manager or override_source. ",
+    "Set dispatch on each order. Use hold for an order awaiting release, register only for a draft, execute for work allowed to proceed. Prose does not enforce a pause. ",
+    "For manager keep the normal route unless the original human explicitly orders a bypass. Only then set route=leader, override_manager=true and copy that entry's exact override_source_ref value into override_source. ",
+    "A missing source reference or manager_not_authorized never permits bypass. Every direct dispatch requires human review. ",
+    "A specifically assigned team member requires assignee_ref from chat_lookup view=team_names. The project leader still receives the root order. ",
     "A goal_only reference permits proposing a new goal only. A message cannot dispatch work. ",
     "Do not change appointments or message people as a fallback for a blocked handoff. ",
     "Do not survey profiles, residents, attention or delegations as a prerequisite. ",

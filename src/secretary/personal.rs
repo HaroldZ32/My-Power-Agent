@@ -600,20 +600,7 @@ impl ControlPlaneHandle {
             let refs = directory()
                 .filter(|_| can_read)
                 .take(64)
-                .map(|r| {
-                    let mut entry = json!({"name":r["project"],"project_ref":r["project_ref"]});
-                    if secretary {
-                        entry["goal_route"] = json!(if r["manager"].is_string() {
-                            "manager"
-                        } else if r["ineligible_manager_epoch"].is_number() {
-                            "manager_not_authorized"
-                        } else {
-                            "direct_review"
-                        });
-                        entry["goal_only"] = json!(r["goal_only"] == true);
-                    }
-                    entry
-                })
+                .map(|r| context::project_ref(&turn, r, secretary))
                 .collect::<Vec<_>>();
             input["project_refs"] = json!(refs);
             if can_read {

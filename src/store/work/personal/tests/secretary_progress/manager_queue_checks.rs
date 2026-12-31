@@ -905,6 +905,13 @@ fn secretary_direct_always_requires_one_review_and_never_grants_project_access()
                 );
                 let card = review_card(&s);
                 assert_eq!(card["effect"]["secretary_direct"], true);
+                if decision == "deny" {
+                    assert_eq!(
+                        super::super::action_matrix::check_pending(&mut s.db, &card),
+                        "review"
+                    );
+                }
+
                 assert_eq!(card["effect"]["leader"], "8381");
                 assert!(card["effect"]["dispatcher"].is_null());
                 assert_eq!(orders(&s), 0);

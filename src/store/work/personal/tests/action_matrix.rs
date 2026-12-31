@@ -13,6 +13,13 @@ pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
             approve["enable_board"] = json!(true);
         }
     }
+    if r["effect"]["secretary_direct"] == true && r["effect"]["bypassed_manager"].is_string() {
+        assert_eq!(
+            r["effect"]["direct_format"],
+            crate::secretary::DIRECT_REVIEW_FORMAT
+        );
+        approve["presented_format"] = json!(crate::secretary::DIRECT_REVIEW_FORMAT);
+    }
     if r["effect"]["share_project"] == true {
         approve["share_project"] = json!(true);
     }
