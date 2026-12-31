@@ -39,7 +39,7 @@ pub(in crate::store::work) fn assignment_limits(
     entry["manager_version"] = json!(secretary::Service::load(db)?.version());
     t["project_refs"] = json!([entry]);
     t["goal_refs"] = json!([]);
-    let limits = constraints(db, &t, spec)?;
+    let mut limits = constraints(db, &t, spec)?;
     if !limits["manager"].is_string()
         || !limits["appointment"].is_string()
         || (frozen["goal_only"] != true
@@ -51,6 +51,10 @@ pub(in crate::store::work) fn assignment_limits(
     {
         return conflict("manager_not_authorized");
     }
+    // Freeze the recipient's identity with the operation. A submitted
+    // ticket must still be authenticatable while the project is paused.
+    let owner = field(&limits, "leader")?;
+    limits["leader_identity"] = json!(address::person(db, owner)?.address.identity);
     Ok(limits)
 }
 

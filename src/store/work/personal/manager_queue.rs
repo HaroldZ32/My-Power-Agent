@@ -424,6 +424,9 @@ impl Job {
         if let Some(id) = &self.assignment {
             ticket["assignment_ref"] = json!(id);
             ticket["assignment_revision"] = limits["assignment_revision"].clone();
+            if self.assignment_ticket(id)? != ticket {
+                return conflict("manager_context_changed");
+            }
         } else if self.call.is_none() {
             ticket["project_api"] = json!(true);
         }
@@ -447,6 +450,33 @@ impl Job {
             "epoch":active["epoch"],"project":project,"project_ref":uid,"board_version":board.version,
             "assignee":assignee,"item":brief}}),
         )
+    }
+
+    // No live reads or disclosure here. Reconstruct precisely the ticket
+    // checked by the send fence from its immutable assignment proposal.
+    fn assignment_ticket(&self, id: &str) -> Result<Value> {
+        let limits = &self.constraints;
+        let selected = &limits["resolved_assignee"];
+        let (agent, identity, term) = if selected.is_object() {
+            (
+                field(selected, "agent")?,
+                field(selected, "identity")?,
+                &selected["appointment"],
+            )
+        } else {
+            (
+                field(limits, "leader")?,
+                field(limits, "leader_identity")?,
+                &limits["appointment"],
+            )
+        };
+        let reference = sha256_hex(
+            &json!([self.operation, self.binding.uid, agent, identity, term]).to_string(),
+        );
+        Ok(json!({"operation_id":self.operation,"attempt":self.attempt,
+            "manager":limits["manager"],"epoch":limits["manager_epoch"],"version":limits["manager_version"],
+            "assignee_ref":reference,"agent":agent,"identity":identity,"appointment":term,
+            "assignment_ref":id,"assignment_revision":limits["assignment_revision"]}))
     }
 
     fn validate_ticket(&self, db: &Connection, ticket: &Value) -> Result<Value> {
@@ -500,8 +530,10 @@ impl Job {
             if self.state != "sent" || self.receipt.is_some() {
                 return conflict("conflicting_dispatch_receipt");
             }
-            if self.assignment.is_some() {
-                self.validate_ticket(db, ticket)?;
+            if let Some(id) = &self.assignment {
+                if self.assignment_ticket(id)? != *ticket {
+                    return conflict("manager_context_changed");
+                }
             }
             // Authenticate and save the reply first. The separate finish
             // transaction rechecks the live term, recipient and all grants

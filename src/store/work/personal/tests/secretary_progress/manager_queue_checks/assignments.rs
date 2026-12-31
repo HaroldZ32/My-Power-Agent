@@ -396,3 +396,65 @@ fn assignment_dispatch_verifies_its_own_mapping_alongside_an_older_staffing_call
     );
     verify(&s);
 }
+
+#[test]
+fn assignment_manager_reply_survives_pause_between_send_and_submit() {
+    let (mut s, t) = lab(true, true);
+    create(&mut s, &t, 1, false);
+    assert!(advance(&mut s));
+    let a = ticket(&mut s);
+    s.db.execute_batch(
+        "INSERT INTO project_pauses(uid,actor,reason,created_ms)
+        SELECT uid,'0','explicit_stop',1 FROM dispatch_items",
+    )
+    .unwrap();
+    for key in [
+        "identity",
+        "agent",
+        "appointment",
+        "version",
+        "epoch",
+        "assignment_ref",
+        "assignment_revision",
+        "assignee_ref",
+    ] {
+        let mut bad = a.clone();
+        bad[key] = json!(mint_random_hex(7).unwrap());
+        assert!(
+            tool(&mut s, &bad, "manager_submit", &submit(&bad)).is_err(),
+            "{key}"
+        );
+    }
+    assert!(tool(
+        &mut s,
+        &a,
+        "chat_lookup",
+        &json!({"operation_id":a["operation_id"],"view":"item"})
+    )
+    .is_err());
+    assert_eq!(
+        tool(&mut s, &a, "manager_submit", &submit(&a)).unwrap()["recorded"],
+        true
+    );
+    assert_eq!(
+        phase(&mut s, "finish", &a).unwrap()["update"]["reason"],
+        "manager_project_paused"
+    );
+    assert_eq!(orders(&s), 0);
+    s.secretary(&json!({"action":"recover_turns"})).unwrap();
+    let pending = phase(&mut s, "pending", &Value::Null).unwrap();
+    assert_eq!(pending[0]["received"], true);
+    assert_eq!(pending[0]["attempt"], a["attempt"]);
+    s.db.execute_batch("DELETE FROM project_pauses").unwrap();
+    assert!(phase(&mut s, "finish", &pending[0]).unwrap()["update"]["goal"].is_string());
+    assert_eq!(phase(&mut s, "finish", &a).unwrap()["replay"], true);
+    assert_eq!(orders(&s), 1);
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM dispatch_attempts WHERE action='manager'"
+        ),
+        1
+    );
+    verify(&s);
+}
