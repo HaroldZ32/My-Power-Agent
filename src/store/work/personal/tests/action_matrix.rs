@@ -7,6 +7,15 @@ mod v26;
 pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
     let mut approve = json!({"action":"personal.decide","decision":"approve",
         "id":r["id"],"revision":r["revision"],"review_id":r["review_id"]});
+    if r["tool"] == "chat_staffing" && r["format"] == crate::secretary::staffing_protocol::FORMAT {
+        // Present only the standalone seat format we inspected. Manager
+        // proposals need a separate, explicit decision for every seat.
+        assert_ne!(r["manager_proposal"], true);
+        assert_eq!(r["effect"]["format"], r["format"]);
+        assert_eq!(r["draft_ref"], r["effect"]["draft_ref"]);
+        assert_eq!(r["draft_revision"], r["effect"]["draft_revision"]);
+        approve["presented_format"] = json!(crate::secretary::staffing_protocol::FORMAT);
+    }
     if r["tool"] == "chat_project" && r["assignment_ref"].is_string() {
         approve["presented_format"] = json!(crate::secretary::ASSIGNMENT_PROJECT_FORMAT);
         if r["effect"]["board_mode"] == "optional" {
