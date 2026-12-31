@@ -45,6 +45,7 @@ pub fn assignment_tools() -> Vec<Value> {
         {"required":["item","goal","intent"],"not":{"required":["items"]}},
         {"required":["items"],"additionalProperties":false,"properties":{"items":{},"finish_handoff":{}}}
     ]);
+    delta["properties"]["request_execution"] = json!({"type":"boolean","const":true,"description":"After staffing an existing execution assignment with a narrower choice (team_only, record or defer), use this field alone when the user later wants the same work to proceed. Read the assignment first. Opens a separate review of the unchanged scope. Never create another assignment for it."});
     delta["properties"]["replace_sources"] = json!({"type":"boolean","description":"With explicit source_indices, replace the previous selection instead of appending. An empty selection detaches it."});
     delta["description"]=json!("Only fields that changed. Use the complete updated goal if changing it. Constraints merge by field.");
     let cancel = json!({"type":"object","additionalProperties":false,"properties":{

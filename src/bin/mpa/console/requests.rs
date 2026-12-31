@@ -367,6 +367,42 @@ impl Panel {
             ))
         .then(|| json!([r["id"], r["revision"], r["review_id"], e]))
     }
+    fn supplement_binding(&self) -> Option<Value> {
+        let r = &self.request;
+        let e = &r["effect"];
+        (self.item_review()
+            && self.subject.is_none()
+            && r["native"] != true
+            && r["review_id"].is_string()
+            && r["original"].is_string()
+            && e["kind"] == "execution_review"
+            && e["assignment_format"] == agent_channel::secretary::SUPPLEMENT_REVIEW_FORMAT
+            && e["assignment_ref"] == r["assignment_ref"]
+            && e["assignment_revision"] == r["assignment_revision"]
+            && e["operation_id"] == r["operation_id"]
+            && [
+                "assignment_ref",
+                "operation_id",
+                "project",
+                "project_ref",
+                "goal",
+                "manager",
+                "leader",
+                "appointment",
+                "staffing_operation",
+                "staffing_review",
+                "receipt_digest",
+            ]
+            .iter()
+            .all(|k| e[*k].is_string())
+            && ["assignment_revision", "manager_epoch", "draft_revision"]
+                .iter()
+                .all(|k| e[*k].is_i64())
+            && e["limits"].is_object()
+            && e["inbound"].is_array()
+            && matches!(e["prior"].as_str(), Some("record" | "defer" | "team_only")))
+        .then(|| json!([r["id"], r["revision"], r["review_id"], r["original"], e]))
+    }
     fn assignment_binding(&self) -> Option<Value> {
         let r = &self.request;
         let effect = &r["effect"];
@@ -566,6 +602,12 @@ impl Panel {
             && self.presented == self.direct_binding()
         {
             req["presented_format"] = json!(DIRECT_REVIEW_FORMAT);
+        }
+        if choice == "approve"
+            && self.presented.is_some()
+            && self.presented == self.supplement_binding()
+        {
+            req["presented_format"] = json!(agent_channel::secretary::SUPPLEMENT_REVIEW_FORMAT);
         }
         if choice == "approve"
             && self.presented.is_some()
@@ -940,6 +982,7 @@ impl Panel {
         let binding = self
             .seat_binding()
             .or_else(|| self.direct_binding())
+            .or_else(|| self.supplement_binding())
             .or_else(|| self.assignment_binding())
             .or_else(|| self.project_binding());
         let body = if self.transfer == Transfer::Review {
@@ -1513,4 +1556,47 @@ fn assignment_questions_display_manager_and_bind_all_decisions() {
     let req: Value = serde_json::from_str(&panel.commit_choice().unwrap().1).unwrap();
     assert_eq!(req["decision"], "answer");
     assert_eq!(req["choices"], json!([2]));
+}
+
+#[cfg(test)]
+#[test]
+fn assignment_supplement_requires_the_entire_displayed_effect() {
+    use agent_channel::secretary::SUPPLEMENT_REVIEW_FORMAT as FORMAT;
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut terminal = Terminal::new(TestBackend::new(100, 36)).unwrap();
+    let mut panel = Panel::new(
+        json!({"kind":"plan","id":"q","dispatch_protocol":2,"revision":1,"review_id":"v",
+        "assignment_ref":"a","assignment_revision":2,"operation_id":"o","original":"human",
+        "effect":{"kind":"execution_review","assignment_format":FORMAT,"assignment_ref":"a","assignment_revision":2,
+        "operation_id":"o","project":"alpha","project_ref":"uid","goal":"opaque","manager":"8911","leader":"8922",
+        "manager_epoch":7,"appointment":"term","staffing_operation":"hire","staffing_review":"checked",
+        "draft_revision":2,"receipt_digest":"d","limits":{"work_kind":"read_only"},"inbound":["."],"prior":"defer"}}),
+    );
+    let sent = |p: &Panel| serde_json::from_str::<Value>(&p.send("approve").1).unwrap();
+    assert!(sent(&panel)["presented_format"].is_null());
+    let message = plans::review(&panel.request);
+    for label in [
+        "human",
+        "8911",
+        "8922",
+        "opaque",
+        "uid",
+        "term",
+        "hire",
+        "checked",
+        "read_only",
+    ] {
+        assert!(message.contains(label), "{message}");
+    }
+    terminal
+        .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
+        .unwrap();
+    assert_eq!(sent(&panel)["presented_format"], FORMAT);
+    panel.request["effect"]["appointment"] = json!("drift");
+    assert!(sent(&panel)["presented_format"].is_null());
+    panel.request["effect"]["inbound"] = Value::Null;
+    terminal
+        .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
+        .unwrap();
+    assert!(sent(&panel)["presented_format"].is_null());
 }

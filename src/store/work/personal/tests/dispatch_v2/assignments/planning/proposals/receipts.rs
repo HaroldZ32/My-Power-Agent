@@ -366,3 +366,124 @@ fn assignment_first_appointment_fences_drift_before_and_after_manager_submit() {
         "appointment"
     );
 }
+
+fn supplement_card(s: &mut Store, t: &Value, q: &Value) -> Value {
+    let id = &q["assignment_ref"];
+    let found = s
+        .secretary(&invoke(t, "assignment_read", &json!({"assignment_ref":id})))
+        .unwrap()
+        .value;
+    assert_eq!(found["assignment"]["assignment_ref"], *id, "{found}");
+    let mut edit = invoke(
+        t,
+        "assignment_revise",
+        &json!({"item":1,"assignment_ref":id,
+        "expected_revision":q["assignment_revision"],"changes":{"request_execution":true}}),
+    );
+    let mut bad = edit.clone();
+    bad["args"]["changes"]["paused"] = json!(false);
+    assert!(s.secretary(&bad).is_err());
+    let card = s.secretary(&edit).unwrap().value;
+    assert_eq!(card["state"], "needs_review", "{card}");
+    let mut other = edit.clone();
+    other["call_id"] = json!(mint_random_hex(12).unwrap());
+    other["args"]["changes"] = json!({"paused":true});
+    assert_eq!(
+        s.secretary(&other).unwrap_err().code(),
+        "assignment_item_changed"
+    );
+    edit["call_id"] = json!(mint_random_hex(12).unwrap());
+    assert_eq!(
+        s.secretary(&edit).unwrap().value["request"],
+        card["request"]
+    );
+    let v = requests::get(&s.db, card["request"].as_str().unwrap()).unwrap();
+    assert_eq!(v["effect"]["staffing_operation"], q["operation_id"]);
+    assert_eq!(v["effect"]["leader"], q["effect"]["target"]["leader"]);
+    json!({"action":"personal.decide","decision":"approve","id":v["id"],"review_id":v["review_id"],
+         "revision":v["revision"],"presented_format":crate::secretary::SUPPLEMENT_REVIEW_FORMAT})
+}
+
+#[test]
+fn assignment_supplement_only_approves_execution_on_the_original_operation() {
+    for choice in ["team_only", "record", "defer"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("box");
+        let (s, first, _) = empty(&path, true);
+        let (mut s, q) = finalize_team(&path, s, choice, false);
+        let t = next(&mut s, &first, false);
+        let req = supplement_card(&mut s, &t, &q);
+        for key in ["presented_format", "review_id", "revision"] {
+            let mut bad = req.clone();
+            bad[key] = json!(mint_random_hex(8).unwrap());
+            assert!(s.secretary(&bad).is_err());
+        }
+        no_work(&s);
+        let ok = s.secretary(&req).unwrap().value;
+        assert_eq!(ok["state"], "execution_authorized");
+        assert_eq!(s.secretary(&req).unwrap().value["replay"], true);
+        let prior = requests::get(&s.db, q["id"].as_str().unwrap()).unwrap();
+        assert_eq!(prior["decision"]["execution"]["choice"], choice);
+        assert_eq!(
+            detail(&mut s, &q["assignment_ref"])["execution_choice"],
+            "execute"
+        );
+        drop(s);
+        let mut s = Store::open(&path, 32, Default::default()).unwrap();
+        let ticket = decision(&mut s, &q);
+        assert_eq!(ticket["operation_id"], ok["operation_id"]);
+        authorize_goal(&mut s, &ticket).unwrap();
+        assert!(queue(&mut s, "finish", &ticket)["update"]["goal"].is_string());
+        drain(&mut s);
+        assert_eq!(count(&s.db, "chat_plan_steps"), 5);
+        assert_eq!(count(&s.db, "order_dispatch"), 1);
+        assert_eq!(count(&s.db, "assignments"), 1);
+        assert_eq!(count(&s.db, "assignment_revisions"), 1);
+        assert_eq!(count(&s.db, "chat_requests"), 2);
+    }
+}
+
+#[test]
+fn assignment_supplement_loses_authority_on_drift_or_source_loss() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("box");
+    let (s, first, _) = empty(&path, true);
+    let (mut s, q) = finalize_team(&path, s, "team_only", false);
+    let t = next(&mut s, &first, false);
+    let req = supplement_card(&mut s, &t, &q);
+    let leader = field(&q["effect"]["target"], "leader").unwrap();
+    let change = "UPDATE work_boards SET body=json_set(body,'$.appointments.'||?1,?2)";
+    let appointment:String=s.db.query_row("SELECT json_extract(body,'$.appointments.'||?1) FROM work_boards WHERE project='delta'",[leader],|r|r.get(0)).unwrap();
+    s.db.execute(change, [leader, "new"]).unwrap();
+    assert!(s.secretary(&req).is_err());
+    no_work(&s);
+    s.db.execute(change, [leader, &appointment]).unwrap();
+    s.secretary(&req).unwrap();
+    let ticket = decision(&mut s, &q);
+    let saved =
+        s.db.query_row("SELECT constraints_json FROM dispatch_items", [], |r| {
+            stored_json(r.get(0)?)
+        })
+        .unwrap();
+    assert_eq!(
+        saved["appointment_consent"]["supplement"]["request"],
+        req["id"]
+    );
+    for sql in [
+        "UPDATE chat_requests SET decision=json_set(decision,'$.presented_format','obsolete') WHERE id=?1",
+        "UPDATE chat_requests SET state='denied' WHERE id=?1",
+        "UPDATE personal_turns SET body=json_set(body,'$.source','changed') WHERE request_id=(SELECT turn FROM chat_requests WHERE id=?1)",
+        "UPDATE chat_calls SET result='{}' WHERE id=(SELECT call_id FROM chat_requests WHERE id=?1)",
+        "UPDATE chat_requests SET body=json_set(body,'$.effect.draft_revision',911) WHERE id=?1",
+    ]{
+        let tx=s.db.transaction().unwrap();
+        assert_eq!(tx.execute(sql,[req["id"].as_str().unwrap()]).unwrap(),1);
+        assert!(assignment::issuance::validate(&tx,field(&ticket,"operation_id").unwrap(),&saved,false).is_err(),"{sql}");
+        tx.rollback().unwrap();
+    }
+    authorize_goal(&mut s, &ticket).unwrap();
+    s.db.execute(change, [leader, "another"]).unwrap();
+    let _ = s.secretary(&json!({"action":"manager.queue","phase":"finish","ticket":ticket}));
+    drain(&mut s);
+    assert_eq!(count(&s.db, "order_dispatch"), 0);
+}

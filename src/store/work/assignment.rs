@@ -14,6 +14,7 @@ mod node;
 mod outbox;
 mod planning;
 pub(super) mod staffing;
+pub(super) mod supplement;
 
 // An older consumer must leave a new entry pending when it cannot
 // reconcile project receipts. Prior ceilings retain their original powers.

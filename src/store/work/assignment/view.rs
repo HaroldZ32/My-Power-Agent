@@ -101,7 +101,10 @@ fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
     }
     if f.authorized && f.staffing_done {
         let choice = &f.personnel["appointments"]["execution"]["choice"];
-        if choice.is_string() {
+        if f.execution && f.personnel["supplement"].is_object() {
+            entry["execution_choice"] = json!("execute");
+            entry["prior_execution_choice"] = choice.clone();
+        } else if choice.is_string() {
             entry["execution_choice"] = choice.clone();
             entry["paused"] = json!(f.paused || choice == "defer");
         }

@@ -23,6 +23,7 @@ pub use service::ServiceReceipt;
 pub(crate) use service::Services;
 
 pub const ASSIGNMENT_REVIEW_FORMAT: &str = "assignment_dispatch_v1";
+pub const SUPPLEMENT_REVIEW_FORMAT: &str = "assignment_execution_review_v1";
 pub const ASSIGNMENT_PROJECT_FORMAT: &str = "assignment_project_v1";
 pub const APPOINTMENT_CONSENT_FORMAT: &str = "appointment_consent_v1";
 

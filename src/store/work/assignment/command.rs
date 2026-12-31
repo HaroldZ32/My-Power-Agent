@@ -545,6 +545,12 @@ pub(in crate::store::work) fn execute(
     tx.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,?,'',?,?,?)",
         params![input.call,field(input.turn,"session")?,field(input.turn,"request_id")?,tool,
             args.to_string(),json!({"state":"accepting"}).to_string(),now_ms()])?;
+    if kind == "revise" {
+        supplement::check_item(tx, &input, args)?;
+        if args["changes"].get("request_execution").is_some() {
+            return supplement::propose(tx, &input, args);
+        }
+    }
     if kind == "create" && args.get("items").is_some() {
         if !input.turn["resume_id"].is_null() {
             return conflict("resume_requires_bound_item");

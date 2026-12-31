@@ -190,7 +190,7 @@ pub(super) fn decide(f: &Facts) -> Step {
     if f.partial {
         return Wait(IncompleteStaffing);
     }
-    if f.staffing_done {
+    if f.staffing_done && !f.execution {
         match f.personnel["appointments"]["execution"]["choice"].as_str() {
             Some("record") => return Registered,
             Some("defer") => return Wait(Paused),
