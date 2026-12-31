@@ -850,7 +850,17 @@ fn bound_leader_batch_tracks_the_last_issued_board_term() {
         let results = batch["items"].as_array().unwrap();
         assert_eq!(results.len(), 2);
         assert_ne!(results[0]["goal"], results[1]["goal"]);
-        let turn = receipt(&s.db, key).unwrap();
+        let lookup = json!({"action":"personal.receipt","request_id":key});
+        let turn = s.secretary(&lookup).unwrap().value;
+        assert_eq!(turn["to"], t["to"]);
+        let request = json!({"action":"personal.send","to":t["to"],"request_id":key,"text":t["text"],
+            "fingerprint":t["model"]["fingerprint"],"dispatch_protocol":2});
+        let replay = s.secretary(&request).unwrap().value;
+        assert_eq!(replay["replay"], true);
+        assert_eq!(replay["to"], t["to"]);
+        let mut new = request.clone();
+        new["request_id"] = json!("fresh-leader-batch");
+        assert_eq!(s.secretary(&new).err().unwrap().code(), "contact_changed");
         let fresh = address::role(&s.db, "0", "leader", Some("delta")).unwrap();
         assert_eq!(turn["issued_term"], json!(fresh.address.term));
         if close {
@@ -866,6 +876,15 @@ fn bound_leader_batch_tracks_the_last_issued_board_term() {
             change(&mut s, "delta", json!({"action":"automatic","on":false}));
             assert_eq!(
                 invoke(&mut s, &t, "chat_goal", args).unwrap_err().code(),
+                "contact_changed"
+            );
+        }
+        if close {
+            change(&mut s, "delta", json!({"action":"leader","agent":"8382"}));
+        }
+        for rejected in [&lookup, &request] {
+            assert_eq!(
+                s.secretary(rejected).err().unwrap().code(),
                 "contact_changed"
             );
         }
