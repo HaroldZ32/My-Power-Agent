@@ -265,6 +265,63 @@ fn direct_manager_catalog_and_store_exclude_appointments_and_arbitrary_candidate
 }
 
 #[test]
+fn direct_manager_hold_keeps_the_member_reference_and_reports_the_blocker() {
+    let mut s = officer(2);
+    let t = open(&mut s);
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let members = invoke(
+        &mut s,
+        &t,
+        "chat_lookup",
+        json!({"view":"people","project_ref":uid}),
+    )
+    .unwrap();
+    let member = members["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "8382")
+        .unwrap();
+    let args = json!({"action":"create","project_ref":uid,"outcome":mint_random_hex(16).unwrap(),
+        "assignee_ref":member["assignee_ref"],"dispatch":"hold","work_kind":"read_only"});
+    let data = s
+        .secretary(
+            &json!({"action":"personal.tool","request_id":t["request_id"],"attempt":t["starts"],
+          "actor":t["to"]["id"],"tool":"chat_goal","args":args,"finish_handoff":true}),
+        )
+        .unwrap()
+        .value;
+    assert_eq!(data["handoff_finished"], true, "{data}");
+    assert_eq!(data["execution"], "hold");
+    assert_eq!(data["claimed"], false);
+    let before = receipt(&s.db, field(&t, "request_id").unwrap()).unwrap();
+    let message = field(&before, "answer").unwrap();
+    assert!(
+        message.contains("LOCKED") && message.contains("hold") && !message.contains("READY"),
+        "{message}"
+    );
+    recover(&s.db).unwrap();
+    let b = board(&s.db);
+    assert_eq!(b.orders.len(), 1);
+    let order = &b.orders[0];
+    assert_eq!(data["goal"], order.id);
+    assert_eq!(order.owner, "8381");
+    assert_eq!(
+        order.dispatch_scope.as_ref().unwrap().assignee.as_deref(),
+        Some("8382")
+    );
+    assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 0);
+    assert_eq!(
+        count(
+            &s.db,
+            "SELECT count(*) FROM dispatch_actions WHERE action='manager'"
+        ),
+        0
+    );
+    assert_eq!(count(&s.db, "SELECT count(*) FROM work_runs"), 0);
+}
+
+#[test]
 fn direct_manager_goal_goes_to_the_leader_and_never_reserves_its_own_office() {
     for level in [0, 1, 2] {
         let mut s = officer(level);
@@ -717,5 +774,121 @@ fn leader_history_keeps_call_ids_without_reusing_a_one_time_read() {
                 2
             );
         }
+    }
+}
+
+#[test]
+fn bound_leader_can_finish_a_held_root_on_running_and_stopped_boards() {
+    for stopped in [false, true] {
+        let mut s = officer(2);
+        if stopped {
+            change(&mut s, "delta", json!({"action":"automatic","on":false}));
+        }
+        let t = open_direct(&mut s, "leader-hold", "leader", Some("delta"));
+        let args = json!({"action":"create","outcome":mint_random_hex(16).unwrap(),
+            "dispatch":"hold","work_kind":"read_only"});
+        let result=s.secretary(&json!({"action":"personal.tool","request_id":t["request_id"],"attempt":t["starts"],
+            "actor":t["to"]["id"],"tool":"chat_goal","args":args,"finish_handoff":true,"monitor":true})).unwrap().value;
+        assert_eq!(result["handoff_finished"], true, "{result}");
+        assert_eq!(result["execution"], "hold");
+        assert_eq!(result["claimed"], false);
+        let b = board(&s.db);
+        assert_eq!(b.orders.len(), 1);
+        assert_eq!(b.orders[0].owner, "8381");
+        assert!(b.orders[0]
+            .dispatch_scope
+            .as_ref()
+            .unwrap()
+            .assignee
+            .is_none());
+        assert_eq!(count(&s.db, "SELECT count(*) FROM work_runs"), 0);
+    }
+}
+
+#[test]
+fn bound_leader_receipt_does_not_authorize_a_later_board_version() {
+    for handover in [false, true] {
+        let mut s = officer(2);
+        let t = open_direct(&mut s, "owner-turn", "leader", Some("delta"));
+        let args = json!({"action":"create","outcome":mint_random_hex(16).unwrap(),
+            "work_kind":"read_only","dispatch":"hold"});
+        let first = invoke(&mut s, &t, "chat_goal", args.clone()).unwrap();
+        assert!(first["goal"].is_string(), "{first}");
+        let stored = receipt(&s.db, "owner-turn").unwrap();
+        assert_eq!(stored["to"], t["to"]);
+        assert_ne!(stored["issued_term"], t["to"]["term"]);
+        assert_eq!(peer(&s.db, &t).err().unwrap().code(), "contact_changed");
+        current(&s.db, &stored).unwrap();
+        let update = if handover {
+            json!({"action":"leader","agent":"8382"})
+        } else {
+            json!({"action":"automatic","on":false})
+        };
+        change(&mut s, "delta", update);
+        assert_eq!(
+            invoke(&mut s, &t, "chat_goal", args).unwrap_err().code(),
+            "contact_changed"
+        );
+        assert_eq!(board(&s.db).orders.len(), 1);
+    }
+}
+
+#[test]
+fn bound_leader_batch_tracks_the_last_issued_board_term() {
+    for close in [true, false] {
+        let mut s = officer(2);
+        let key = "leader-batch";
+        let t = open_direct(&mut s, key, "leader", Some("delta"));
+        let item = || json!({"outcome":mint_random_hex(16).unwrap(),"work_kind":"read_only","dispatch":"hold"});
+        let args = json!({"action":"create","items":[item(),item()]});
+        let batch = s
+            .secretary(&json!({"action":"personal.tool","request_id":key,
+            "attempt":t["starts"],"actor":t["to"]["id"],"tool":"chat_goal",
+            "args":args,"finish_handoff":close}))
+            .unwrap()
+            .value;
+        let results = batch["items"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_ne!(results[0]["goal"], results[1]["goal"]);
+        let lookup = json!({"action":"personal.receipt","request_id":key});
+        let turn = s.secretary(&lookup).unwrap().value;
+        assert_eq!(turn["to"], t["to"]);
+        let request = json!({"action":"personal.send","to":t["to"],"request_id":key,"text":t["text"],
+            "fingerprint":t["model"]["fingerprint"],"dispatch_protocol":2});
+        let replay = s.secretary(&request).unwrap().value;
+        assert_eq!(replay["replay"], true);
+        assert_eq!(replay["to"], t["to"]);
+        let mut new = request.clone();
+        new["request_id"] = json!("fresh-leader-batch");
+        assert_eq!(s.secretary(&new).err().unwrap().code(), "contact_changed");
+        let fresh = address::role(&s.db, "0", "leader", Some("delta")).unwrap();
+        assert_eq!(turn["issued_term"], json!(fresh.address.term));
+        if close {
+            assert_eq!(turn["status"], "done");
+            let answer = field(&turn, "answer").unwrap();
+            for result in results {
+                assert!(answer.contains(field(result, "goal").unwrap()));
+            }
+        } else {
+            let replay = invoke(&mut s, &t, "chat_goal", args.clone()).unwrap();
+            assert_eq!(replay["items"][0]["goal"], results[0]["goal"]);
+            assert_eq!(replay["items"][1]["goal"], results[1]["goal"]);
+            change(&mut s, "delta", json!({"action":"automatic","on":false}));
+            assert_eq!(
+                invoke(&mut s, &t, "chat_goal", args).unwrap_err().code(),
+                "contact_changed"
+            );
+        }
+        if close {
+            change(&mut s, "delta", json!({"action":"leader","agent":"8382"}));
+        }
+        for rejected in [&lookup, &request] {
+            assert_eq!(
+                s.secretary(rejected).err().unwrap().code(),
+                "contact_changed"
+            );
+        }
+        assert_eq!(board(&s.db).orders.len(), 2);
+        assert_eq!(count(&s.db, "SELECT count(*) FROM work_runs"), 0);
     }
 }

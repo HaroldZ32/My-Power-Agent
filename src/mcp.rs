@@ -752,7 +752,12 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
     }
     if let Some(goal) = available.iter_mut().find(|x| x["name"] == "chat_goal") {
         let bound = protocol == "2-bound";
-        goal["description"]=json!("Register work with action=create. Use project_ref, outcome and work_kind (change or read_only) on a single request or on each entry in items. Only for explicit path limits use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only forbids external publication. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order. For action=create set finish_handoff=true on the last independent dispatch. The local receipt ends the turn and the system reports results later.");
+        let project = if bound {
+            "The project is already bound to this office. Omit project_ref."
+        } else {
+            "Use the authenticated project_ref for each item."
+        };
+        goal["description"]=json!(format!("Register work with action=create. {project} Use outcome and work_kind (change or read_only) on a single request or on each entry in items. Only for explicit path limits use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only forbids external publication. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order. For action=create set finish_handoff=true on the last independent dispatch. The local receipt ends the turn and the system reports results later."));
         let schema = if role == "personal_secretary" {
             if intake {
                 goal["description"]=json!("Existing order controls or replay of a prior dispatch. Use assignment_create for a new delegated outcome and assignment_revise for changes to a registered assignment. Preserve write_scope mode=restricted with allow or exclude lists and delivery=local_only.");
@@ -772,11 +777,46 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
         // Turn control belongs to the MCP envelope, never to a work item,
         // the portable action contract, or a device's dispatch authority.
         let schema = &mut goal["inputSchema"];
-        if role == "personal_secretary" && protocol == "2" && !intake {
+        if matches!(role, "direct_manager" | "personal_dispatch") {
+            schema["oneOf"][0]["required"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("dispatch"));
+            let batch_item = &mut schema["properties"]["items"]["items"];
+            batch_item["required"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!("dispatch"));
+            let review = json!("before_dispatch requests approval before creating the order. Use dispatch=hold for an order created now that needs a separate release.");
+            for name in ["dispatch", "review"] {
+                let mut field = schema["properties"][name].clone();
+                if name == "dispatch" {
+                    field.as_object_mut().unwrap().remove("default");
+                } else {
+                    field["description"] = review.clone();
+                }
+                schema["properties"][name] = field.clone();
+                schema["properties"]["items"]["items"]["properties"][name] = field;
+            }
+            let source = if role == "direct_manager" {
+                "people with project_ref"
+            } else {
+                "team_names in this project"
+            };
+            let constraint=json!(format!("For a named member, copy their exact assignee_ref from chat_lookup view={source}. Required to bind that member. A name or an ID in outcome sets no assignment. Omit for the leader or when no member is specified."));
+            schema["properties"]["assignee_ref"]["description"] = constraint.clone();
+            schema["properties"]["items"]["items"]["properties"]["assignee_ref"]["description"] =
+                constraint;
+        }
+        if matches!(role, "direct_manager" | "personal_dispatch")
+            || (role == "personal_secretary" && protocol == "2" && !intake)
+        {
             let timing = json!("When to dispatch this item. execute allows work under current scheduling. hold creates an order that must be released before work starts. register saves an unpublished draft. Current board settings or a note in outcome do not put the order on hold.");
             schema["properties"]["dispatch"]["description"] = timing.clone();
             schema["properties"]["items"]["items"]["properties"]["dispatch"]["description"] =
                 timing;
+        }
+        if role == "personal_secretary" && protocol == "2" && !intake {
             // Only a live legacy secretary turn can propose this exception.
             for (name, def) in [
                 (
@@ -1937,6 +1977,31 @@ mod tests {
     }
 
     #[test]
+    fn v2_bound_leader_uses_member_refs_without_another_project_selection() {
+        let role = "personal_dispatch";
+        let mut list = tools_for_env(Some(role), true, true, true, false, false, false);
+        configure_personal_v2(&mut list, role, "2-bound", false);
+        let goal = list.iter().find(|t| t["name"] == "chat_goal").unwrap();
+        let fields = &goal["inputSchema"]["properties"];
+        for item in [&goal["inputSchema"]["oneOf"][0], &fields["items"]["items"]] {
+            assert_eq!(
+                item["required"],
+                json!(["outcome", "work_kind", "dispatch"])
+            );
+            assert!(item.get("oneOf").is_none());
+            assert!(item["properties"].get("pending").is_none());
+        }
+        assert!(fields["assignee_ref"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("team_names"));
+        assert!(goal["description"]
+            .as_str()
+            .unwrap()
+            .contains("Omit project_ref"));
+    }
+
+    #[test]
     fn v2_legacy_secretary_keeps_dispatch_without_intake_tools() {
         let role = "personal_secretary";
         let mut list = tools_for_env(Some(role), true, true, true, false, false, false);
@@ -1992,6 +2057,19 @@ mod tests {
                     let desc = goal["description"].as_str().unwrap();
                     let schema = &goal["inputSchema"];
                     assert_eq!(schema["properties"]["finish_handoff"]["type"], "boolean");
+                    if matches!(role, "direct_manager" | "personal_dispatch") {
+                        let single = &schema["properties"]["assignee_ref"];
+                        assert_eq!(
+                            single,
+                            &schema["properties"]["items"]["items"]["properties"]["assignee_ref"]
+                        );
+                        let view = if role == "direct_manager" {
+                            "view=people"
+                        } else {
+                            "view=team_names"
+                        };
+                        assert!(single["description"].as_str().unwrap().contains(view));
+                    }
                     assert!(schema["properties"]["items"]["items"]["properties"]
                         .get("finish_handoff")
                         .is_none());

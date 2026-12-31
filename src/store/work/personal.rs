@@ -432,7 +432,14 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         // A reused request id must not reveal the previous recipient's
         // private turn after reassignment. A changed host is not a new task.
         field(req, "fingerprint")?;
-        let current = peer(db, req)?;
+        // Only replay of the exact original address may use a successor
+        // term recorded by this request. Fresh sends must still use peer.
+        let issued = reply["issued_term"].is_string() && req["to"] == reply["to"];
+        let current = if issued {
+            turn_peer(db, &reply)?
+        } else {
+            peer(db, req)?
+        };
         if reply["to"]["identity"] != current.address.identity {
             return conflict("receipt_recipient_changed");
         }
@@ -443,7 +450,7 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
             || reply["dispatch_protocol"] != req["dispatch_protocol"]
             || reply["text"] != req["text"]
             || reply.get("local_sources") != req.get("local_sources")
-            || reply["to"] != json!(current.address)
+            || (!issued && reply["to"] != json!(current.address))
         {
             return conflict("request_id_conflict");
         }
@@ -537,8 +544,20 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     receipt(db, key)
 }
 
+// A leader's own issuance advances the board version. Keep the original
+// address for history and replay. Only a stored turn can carry the exact
+// successor term observed in the issuing transaction.
+fn turn_peer(db: &Connection, turn: &Value) -> Result<address::Contact> {
+    if turn["dispatch_role"] == "leader" && turn["issued_term"].is_string() {
+        let mut to = turn["to"].clone();
+        to["term"] = turn["issued_term"].clone();
+        return peer(db, &json!({"to":to}));
+    }
+    peer(db, turn)
+}
+
 fn current(db: &Connection, turn: &Value) -> Result<()> {
-    let contact = peer(db, turn)?;
+    let contact = turn_peer(db, turn)?;
     requests::check_session(db, turn)?;
     if turn["result_event"].is_number() {
         reports::validate(db, turn)?;
@@ -1304,7 +1323,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
             {
                 return conflict("personal_turn_inactive");
             }
-            let contact = peer(tx, &turn)?;
+            let contact = turn_peer(tx, &turn)?;
             let seat = if requests::turn_approved_own_secretary_switch(tx, &turn)? {
                 let orig_seat = if turn["model"]["binding"].is_object() {
                     models::Binding::from_request(&turn["model"]["binding"])?.resolve(tx)?
@@ -1342,7 +1361,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
             if item["resume_id"].is_string() {
                 return invalid("unknown_personal_turn");
             }
-            peer(tx, &item)?;
+            turn_peer(tx, &item)?;
             reports::display(tx, &mut item)?;
             Ok(item)
         }
