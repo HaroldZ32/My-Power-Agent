@@ -255,5 +255,6 @@ pub fn reviewed_order_schema(native: &Value) -> Value {
             .unwrap()
             .push(branch(&keys, &[action], &required));
     }
+    schema["properties"]["orders"]["description"] = json!("For clear_queue use one array of exact order_ids for all selected queued orders in this project. Omit only for a request covering the entire eligible queue.");
     schema
 }
