@@ -74,6 +74,30 @@ fn choices_use_original_message_and_version_and_never_replace_approval_with_text
 }
 
 #[test]
+fn lost_workbench_receipts_keep_the_same_request_after_reauthorization() {
+    let mut app = room();
+    let payload = mint_random_hex(16).unwrap();
+    let first = app.make_request(Action::Private, &payload).unwrap();
+    let other = app.make_request(Action::Chat, &payload).unwrap();
+    assert_ne!(first["request_id"], other["request_id"]);
+    app.disconnect_views();
+    assert!(app.room.messages.is_empty());
+    app.scope_changed("demo", "u-1");
+    assert_eq!(app.make_request(Action::Private, &payload).unwrap(), first);
+    app.composer.draft.received(&other["request_id"]);
+    assert_ne!(app.make_request(Action::Chat, &payload).unwrap(), other);
+    app.scope_changed("demo", "u-2");
+    app.data["board"]["instance"] = json!("u-2");
+    let changed = app.make_request(Action::Private, &payload).unwrap();
+    assert_ne!(changed["request_id"], first["request_id"]);
+    app.scope_changed("demo", "u-1");
+    app.data["board"]["instance"] = json!("u-1");
+    assert_eq!(app.make_request(Action::Private, &payload).unwrap(), first);
+    app.composer.draft.received(&first["request_id"]);
+    assert_ne!(app.make_request(Action::Private, &payload).unwrap(), first);
+}
+
+#[test]
 fn retries_and_follow_ups_keep_the_reviewed_scope() {
     let mut app = room();
     app.project.clear();

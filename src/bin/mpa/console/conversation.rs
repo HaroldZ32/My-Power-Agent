@@ -25,7 +25,6 @@ pub(super) struct Room {
     cursor: u64,
     pub(super) stream: Option<ProjectEventStream>,
     pub(super) sections: Vec<(Section, usize)>,
-    retry: Option<(Value, String)>,
     pub(super) reviewed_action: Option<(agent_channel::admin_client::ProjectAction, Value)>,
     delivery: delivery::Permissions,
     meetings: meetings::Meetings,
@@ -542,7 +541,6 @@ impl App {
             std::mem::take(&mut self.room.messages)
         };
         messages.extend(continuation);
-        let retry = if reuse { self.room.retry.take() } else { None };
         let scroll = self.scroll;
         self.scope_changed(&name, text(&caps["instance"]));
         self.room = Room {
@@ -557,7 +555,6 @@ impl App {
             matters,
             cursor,
             stream,
-            retry,
             reviewed_action: None,
             sections: Vec::new(),
         };
@@ -744,11 +741,7 @@ impl App {
             req["team_read"] = json!(true);
         }
         if !matches!(action, Decide(_) | Pair(_) | Revoke) {
-            if !matches!(&self.room.retry,Some((prior,_)) if *prior==req) {
-                self.room.retry =
-                    Some((req.clone(), mint_random_hex(16).map_err(|e| e.to_string())?));
-            }
-            req["request_id"] = json!(self.room.retry.as_ref().unwrap().1);
+            self.composer.draft.identify_request(&mut req)?;
         }
         Ok(req)
     }
@@ -811,6 +804,7 @@ impl App {
             }
             _ => {
                 let request = self.make_request(action, &value)?;
+                let pending = request["request_id"].clone();
                 let response = if action.hosted() {
                     self.pointer.check_interrupt()?;
                     self.notice = tr("Generating…  Esc interrupt", "正在生成…  Esc 中断").into();
@@ -842,7 +836,7 @@ impl App {
                     client.conversation(request).await?
                 };
                 self.room.view.receipt(&response);
-                self.room.retry = None;
+                self.composer.draft.received(&pending);
                 self.composer.draft.sent(action, &value);
                 if let Some(token) = response["token"].as_str() {
                     secret = Some((

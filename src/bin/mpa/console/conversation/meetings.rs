@@ -448,16 +448,15 @@ impl App {
             self.dialog = Some(Dialog::Notice(body));
             return Ok(());
         }
-        if !matches!(&self.room.retry,Some((prior,_)) if *prior==r) {
-            self.room.retry = Some((r.clone(), mint_random_hex(16).map_err(|e| e.to_string())?));
-        }
-        r["request_id"] = json!(self.room.retry.as_ref().unwrap().1);
+        self.composer.draft.identify_request(&mut r)?;
+        let pending = r["request_id"].clone();
         let result = if r["project"].is_string() {
             client.conversation(r).await?
         } else {
             client.work(&self.project, r).await?
         };
-        self.room.retry = None;
+        self.composer.draft.received(&pending);
+        self.room.view.receipt(&result);
         self.room.meetings.proposal = None;
         if let Some(c) = &mut self.conference {
             c.filter.clear();
