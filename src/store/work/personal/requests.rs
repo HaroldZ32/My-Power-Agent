@@ -1135,6 +1135,8 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         let parent = receipt(db, field(&request, "turn")?)?;
         items::check(db, &request, &parent)?;
         if seat_decision::formatted(&request)
+            // The manager's editor checks the draft as it loads it.
+            && !(request["manager_proposal"]==true && action=="edit")
             && !request["decision"].is_object()
             && matches!(action, "answer" | "edit" | "approve")
         {

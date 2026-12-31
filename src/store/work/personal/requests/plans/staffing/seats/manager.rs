@@ -246,6 +246,10 @@ fn present(
 }
 
 pub(in crate::store::work::personal) fn check(db: &Connection, card: &Value) -> Result<()> {
+    checked_draft(db, card).map(drop)
+}
+
+fn checked_draft(db: &Connection, card: &Value) -> Result<Draft> {
     let d = Draft::for_card(db, card)?;
     let link = &d.data["proposal"];
     if d.phase != "needs_review"
@@ -264,7 +268,8 @@ pub(in crate::store::work::personal) fn check(db: &Connection, card: &Value) -> 
     {
         return conflict("stale_staffing_draft");
     }
-    linked::verify(db, link, &d.id, &d.op)
+    linked::verify(db, link, &d.id, &d.op)?;
+    Ok(d)
 }
 
 pub(in crate::store::work::personal) fn respond(
@@ -281,7 +286,9 @@ pub(in crate::store::work::personal) fn respond(
         "deny" => "denied",
         "cancel" => "cancelled",
         "edit" => {
-            let mut d = Draft::for_card(db, card)?;
+            // An edit is a new review. Check the live assignment inside
+            // this transaction even before the outbox sweeps revoked cards.
+            let mut d = checked_draft(db, card)?;
             let choice = &req["seat_choice"];
             strict(choice, &["seat_ref", "profile_id", "revision"])?;
             let key = field(choice, "seat_ref")?;

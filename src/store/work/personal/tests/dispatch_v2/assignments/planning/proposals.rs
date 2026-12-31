@@ -136,6 +136,31 @@ fn assignment_proposal_offered_substitution_preserves_other_seats_and_requires_f
     no_work(&s);
 }
 #[test]
+fn assignment_proposal_edit_requires_live_mandate_even_before_cleanup() {
+    for office in [true, false] {
+        let (mut s, _, _) = empty(Path::new(":memory:"), true);
+        let q = offer(&mut s);
+        let tx = s.db.transaction().unwrap();
+        if office {
+            director::replace_appointment(&tx, None, &json!({})).unwrap();
+        } else {
+            tx.execute(
+                "UPDATE assignment_attempts SET revoked_ms=? WHERE purpose='manager_plan'",
+                [now_ms()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        assert!(s.secretary(&change(&q)).is_err());
+        assert!(s.secretary(&approve(&q)).is_err());
+        assert_eq!(count(&s.db, "staffing_drafts"), 1);
+        assert_eq!(count(&s.db, "chat_requests"), 1);
+        assert_eq!(count(&s.db, "chat_plan_steps"), 0);
+        no_work(&s);
+    }
+}
+
+#[test]
 fn assignment_proposal_closed_reviews_survive_restart_and_do_not_resume() {
     for action in ["deny", "cancel", "expire"] {
         let tmp = tempfile::tempdir().unwrap();
