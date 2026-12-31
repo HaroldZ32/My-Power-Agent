@@ -339,6 +339,13 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
             label(&e["target"]["instance"]),
             input["item"]
         ));
+        for prerequisite in items(&input["after"]) {
+            lines.push(format!(
+                "{} · {}",
+                tr("Required receipt", "前置回执"),
+                view::visible(&prerequisite.to_string())
+            ));
+        }
         if e["secretary_direct"] == true {
             lines.push(
                 tr(
@@ -731,7 +738,34 @@ fn describe(r: &Value, actionable: bool) -> String {
         } else {
             String::new()
         };
+        if r["assignment_ref"].is_string() {
+            lines.push(format!(
+                "{} {} v{} · {} {} · {} {}",
+                tr("Local assignment", "本人本机交办"),
+                label(&r["assignment_ref"]),
+                r["assignment_revision"],
+                tr("Operation", "操作"),
+                label(&r["operation_id"]),
+                tr("Appointment", "任命"),
+                label(&effect["appointment"])
+            ));
+            lines.push(format!(
+                "{} · {}",
+                tr("Project paths", "项目路径上限"),
+                view::visible(&effect["inbound"].to_string())
+            ));
+            if effect["vacancy_epoch"].is_i64() {
+                lines.push(format!(
+                    "{} · {}",
+                    tr("No manager appointed", "总经理空缺"),
+                    effect["vacancy_epoch"]
+                ));
+            }
+        }
         let start = match effect["input"]["dispatch"].as_str() {
+            Some("execute") if !items(&effect["input"]["after"]).is_empty() => {
+                tr("Wait for prerequisite receipts", "等待前置回执后方可派单")
+            }
             Some("execute") => tr("May start work", "获批后可开工"),
             Some("hold") => tr("Held until release", "暂停，解除后才可开工"),
             Some("register") => tr("Draft only", "仅草稿，不开工"),
@@ -762,7 +796,10 @@ fn describe(r: &Value, actionable: bool) -> String {
             ),
         );
     }
-    if r["assignment_ref"].is_string() && effect["kind"] == "goal" {
+    if r["assignment_ref"].is_string()
+        && effect["kind"] == "goal"
+        && effect["secretary_direct"] != true
+    {
         let e = &r["effect"];
         let owner = if e["assignee"].is_string() {
             &e["assignee"]

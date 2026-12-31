@@ -16,7 +16,7 @@ fn bypass(r: &Record) -> bool {
         && r.constraints["override_source"].is_string()
 }
 
-pub(super) fn check_input(_db: &Connection, t: &Value, r: &Record) -> Result<()> {
+pub(super) fn check_input(t: &Value, r: &Record) -> Result<()> {
     let limits = &r.constraints;
     let has_deps = limits["after"].as_array().is_some_and(|v| !v.is_empty());
     let override_requested =
@@ -222,7 +222,7 @@ pub(super) fn graph(db: &Connection, receipt: &Value) -> Result<()> {
     let mut stmt=db.prepare("SELECT a.item,a.operation_id,coalesce(r.constraints_json->>'after','[]')
         FROM assignments a JOIN assignment_revisions r ON r.assignment_id=a.id AND r.revision=a.revision
         WHERE a.source_id=(SELECT source_id FROM assignments WHERE id=?1)")?;
-    let mut entries = stmt
+    let entries = stmt
         .query_map([field(receipt, "assignment_ref")?], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
@@ -236,7 +236,7 @@ pub(super) fn graph(db: &Connection, receipt: &Value) -> Result<()> {
         .map(|(item, op, _)| (op.clone(), *item))
         .collect::<std::collections::BTreeMap<_, _>>();
     let mut items = Vec::new();
-    for (item, _, raw) in entries.drain(..) {
+    for (item, _, raw) in entries {
         let mut deps: Vec<After> = decode(raw)?;
         for d in &mut deps {
             if let After::Operation {
@@ -249,7 +249,7 @@ pub(super) fn graph(db: &Connection, receipt: &Value) -> Result<()> {
                     .ok_or_else(|| Error::Request("unknown_dispatch_item".into()))?;
                 *d = After::Item {
                     item: *parent,
-                    receipt: receipt.clone(),
+                    receipt: *receipt,
                 };
             }
         }

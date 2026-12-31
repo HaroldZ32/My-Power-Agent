@@ -452,7 +452,7 @@ impl Input<'_> {
             );
         }
         if kind != "withdraw" {
-            approval::check_input(db, self.turn, &r)?;
+            approval::check_input(self.turn, &r)?;
         }
         for source in self.turn["review_sources"].as_array().into_iter().flatten() {
             if !r.reviews.contains(source) {

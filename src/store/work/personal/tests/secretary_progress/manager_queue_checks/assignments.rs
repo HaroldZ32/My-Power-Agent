@@ -610,3 +610,329 @@ fn assignment_final_handoff_keeps_other_decisions_and_mixed_batches_open() {
         verify(&s);
     }
 }
+
+fn direct_setup(occupied: bool) -> (Store, Value) {
+    let (mut s, t) = lab(true, true);
+    if occupied {
+        return (s, t);
+    }
+    director::replace_appointment(&s.db, None, &json!({})).unwrap();
+    let fresh = next(&mut s, &t);
+    (s, fresh)
+}
+fn direct_item(s: &Store, t: &Value, occupied: bool, item: i64) -> Value {
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let mut args = json!({"item":item,"project_ref":uid,"intent":"execute","goal":mint_random_hex(10).unwrap(),
+        "constraints":{"work_kind":"read_only","delivery":"local_only"}});
+    if occupied {
+        args["constraints"]["route"] = json!("leader");
+        args["constraints"]["override_manager"] = json!(true);
+        args["constraints"]["override_source"] = t["request_id"].clone();
+    }
+    args
+}
+fn direct_call(t: &Value, args: &Value) -> Value {
+    let mut q = dispatch_v2::tool(t, args);
+    q["tool"] = json!("assignment_create");
+    q
+}
+fn direct_card(s: &mut Store, rec: &Value) -> Value {
+    advance(s);
+    let id =
+        s.db.query_row(
+            "SELECT id FROM chat_requests WHERE state='item_pending' AND body->>'operation_id'=?",
+            [rec["operation_id"].as_str().unwrap()],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .unwrap();
+    let Some(id) = id else {
+        panic!("card missing {}", view(s, rec))
+    };
+    requests::get(&s.db, &id).unwrap()
+}
+fn direct_consent(q: &Value) -> Value {
+    json!({"action":"personal.decide","decision":"approve","id":q["id"],"revision":q["revision"],
+          "review_id":q["review_id"],"presented_format":crate::secretary::ASSIGNMENT_DIRECT_FORMAT})
+}
+
+#[test]
+fn assignment_direct_office_vacant_and_explicit_bypass_issue_only_after_exact_review() {
+    for occupied in [false, true] {
+        let (mut s, t) = direct_setup(occupied);
+        let req = direct_call(&t, &direct_item(&s, &t, occupied, 1));
+        let rec = s.secretary(&req).unwrap().value;
+        let q = direct_card(&mut s, &rec);
+        assert_eq!(q["effect"]["secretary_direct"], true);
+        assert_eq!(q["effect"]["leader"], "8381");
+        assert_eq!(q["effect"]["bypassed_manager"].is_string(), occupied);
+        let decision = direct_consent(&q);
+        for k in ["presented_format", "review_id", "revision"] {
+            let mut bad = decision.clone();
+            bad[k] = json!(mint_random_hex(10).unwrap());
+            assert!(s.secretary(&bad).is_err());
+        }
+        assert_eq!(count(&s, "SELECT count(*) FROM dispatch_actions"), 0);
+        let out = s.secretary(&decision).unwrap().value;
+        assert!(out["goal"].is_string(), "{out}");
+        assert_eq!(out["operation_id"], rec["operation_id"]);
+        assert_eq!(s.secretary(&decision).unwrap().value["replay"], true);
+        advance(&mut s);
+        assert_eq!(count(&s, "SELECT count(*) FROM dispatch_actions"), 1);
+        assert_eq!(count(&s, "SELECT count(*) FROM order_dispatch"), 1);
+        assert_eq!(count(&s, "SELECT count(*) FROM chat_requests"), 1);
+        assert_eq!(view(&mut s, &rec)["state"], "issued");
+        verify(&s);
+    }
+}
+
+#[test]
+fn assignment_direct_never_infers_a_bypass_or_revives_an_old_turn() {
+    for case in [
+        "flag",
+        "source",
+        "wrong",
+        "attachment",
+        "old",
+        "preference",
+        "foreign",
+    ] {
+        let (mut s, mut t) = direct_setup(true);
+        if case == "attachment" {
+            finish(&s.db,&json!({"action":"personal.finish","request_id":t["request_id"],"attempt":t["starts"],"answer":mint_random_hex(9).unwrap()})).unwrap();
+            let key = mint_random_hex(14).unwrap();
+            let mut msg = message(&s.db, &key);
+            msg["dispatch_protocol"] = json!(2);
+            msg["text"] = json!(mint_random_hex(8).unwrap());
+            msg["local_sources"] = json!(["/unused"]);
+            begin_with_read_policy(&s.db, &msg, true).unwrap();
+            t = launch(&s.db, &key).unwrap();
+        }
+        let mut args = direct_item(&s, &t, true, 1);
+        let l = &mut args["constraints"];
+        match case {
+            "flag" => {
+                l.as_object_mut().unwrap().remove("override_manager");
+            }
+            "source" => {
+                l.as_object_mut().unwrap().remove("override_source");
+            }
+            "wrong" => l["override_source"] = json!(mint_random_hex(10).unwrap()),
+            "attachment" => args["source_indices"] = json!([]),
+            "old" => {
+                s.db.execute("UPDATE personal_turns SET body=json_remove(body,'$.assignment_direct_format') WHERE request_id=?",[t["request_id"].as_str().unwrap()]).unwrap();
+            }
+            "foreign" => {
+                s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.source','external') WHERE request_id=?",[t["request_id"].as_str().unwrap()]).unwrap();
+            }
+            _ => {
+                l.as_object_mut().unwrap().remove("override_manager");
+                l.as_object_mut().unwrap().remove("override_source");
+            }
+        }
+        let _ = s.secretary(&direct_call(&t, &args));
+        advance(&mut s);
+        for table in ["chat_requests", "dispatch_actions", "order_dispatch"] {
+            assert_eq!(
+                count(&s, &format!("SELECT count(*) FROM {table}")),
+                0,
+                "{case} {table}"
+            );
+        }
+    }
+}
+
+#[test]
+fn assignment_direct_fences_expired_denied_changed_and_unauthorized_review() {
+    for case in [
+        "expired",
+        "denied",
+        "effect",
+        "permissions",
+        "office",
+        "term",
+        "call",
+        "unsealed",
+        "old",
+    ] {
+        let (mut s, t) = direct_setup(true);
+        let req = direct_call(&t, &direct_item(&s, &t, true, 1));
+        let rec = s.secretary(&req).unwrap().value;
+        let q = direct_card(&mut s, &rec);
+        let decision = direct_consent(&q);
+        match case {
+            "expired" => {
+                s.db.execute("UPDATE chat_requests SET expires_ms=1", [])
+                    .unwrap();
+            }
+            "denied" => {
+                let mut deny = decision.clone();
+                deny["decision"] = json!("deny");
+                deny.as_object_mut().unwrap().remove("presented_format");
+                deny.as_object_mut().unwrap().remove("review_id");
+                s.secretary(&deny).unwrap();
+            }
+            "effect" => {
+                s.db.execute(
+                    "UPDATE chat_requests SET body=json_set(body,'$.effect.leader','8910')",
+                    [],
+                )
+                .unwrap();
+            }
+            "permissions" => {
+                s.db.execute("UPDATE secretary_service SET bindings='{}'", [])
+                    .unwrap();
+            }
+            "office" => {
+                director::replace_appointment(&s.db, None, &json!({})).unwrap();
+            }
+            "term" => {
+                s.db.execute(
+                    "UPDATE work_boards SET body=json_set(body,'$.appointments.8381','new')",
+                    [],
+                )
+                .unwrap();
+            }
+            "call" => {
+                s.db.execute(
+                    "UPDATE chat_calls SET args=json_remove(args,'$.constraints.override_manager')",
+                    [],
+                )
+                .unwrap();
+            }
+            "unsealed" => {
+                s.db.execute("UPDATE dispatch_sources SET sealed=0", [])
+                    .unwrap();
+            }
+            _ => {
+                s.db.execute(
+                    "UPDATE personal_turns SET body=json_remove(body,'$.assignment_direct_format')",
+                    [],
+                )
+                .unwrap();
+            }
+        }
+        assert!(s.secretary(&decision).is_err(), "{case}");
+        advance(&mut s);
+        assert_eq!(count(&s, "SELECT count(*) FROM chat_requests"), 1, "{case}");
+        assert_eq!(
+            count(&s, "SELECT count(*) FROM order_dispatch"),
+            0,
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn assignment_direct_retires_manager_then_reuses_the_original_slot() {
+    for prior in ["reserved", "sent", "unknown"] {
+        let (mut s, t) = lab(true, true);
+        let rec = create(&mut s, &t, 1, false);
+        advance(&mut s);
+        if prior != "reserved" {
+            let _ = ticket(&mut s);
+        }
+        if prior == "unknown" {
+            s.db.execute("UPDATE dispatch_attempts SET state='unknown'", [])
+                .unwrap();
+        }
+        let t = next(&mut s, &t);
+        let mut read = dispatch_v2::tool(&t, &json!({"assignment_ref":rec["assignment_ref"]}));
+        read["tool"] = json!("assignment_read");
+        s.secretary(&read).unwrap();
+        let mut req = dispatch_v2::tool(
+            &t,
+            &json!({"item":1,"assignment_ref":rec["assignment_ref"],"expected_revision":1,
+          "changes":{"constraints":{"route":"leader","override_source":t["request_id"],"override_manager":true}}}),
+        );
+        req["tool"] = json!("assignment_revise");
+        let update = s.secretary(&req);
+        if prior == "unknown" {
+            assert!(update.is_err());
+            assert_eq!(count(&s, "SELECT count(*) FROM chat_requests"), 0);
+            continue;
+        }
+        let updated = update.unwrap().value;
+        assert_eq!(updated["operation_id"], rec["operation_id"]);
+        let q = direct_card(&mut s, &updated);
+        assert_eq!(count(&s,"SELECT count(*) FROM dispatch_attempts WHERE action='manager' AND state='cancelled'"),1);
+        let out = s.secretary(&direct_consent(&q)).unwrap().value;
+        assert!(out["goal"].is_string(), "{out}");
+        assert_eq!(count(&s, "SELECT count(*) FROM dispatch_items"), 1);
+        assert_eq!(count(&s, "SELECT count(*) FROM order_dispatch"), 1);
+        assert_eq!(count(&s,"SELECT count(*) FROM dispatch_attempts WHERE receipt->>'prior_constraints' IS NOT NULL"),1);
+        let fresh = next(&mut s, &t);
+        let replay = edit(&mut s, &fresh, &updated, false).unwrap();
+        assert_eq!(replay["state"], "already_issued");
+        assert_eq!(count(&s, "SELECT count(*) FROM order_dispatch"), 1);
+        verify(&s);
+    }
+}
+
+#[test]
+fn assignment_direct_dependencies_recheck_the_approved_item_on_every_wake() {
+    for occupied in [false, true] {
+        let (mut s, t) = direct_setup(occupied);
+        let first = direct_item(&s, &t, occupied, 1);
+        let mut second = direct_item(&s, &t, occupied, 2);
+        second["constraints"]["after"] = json!([{"item":1,"receipt":"approved"}]);
+        let rec = s
+            .secretary(&direct_call(&t, &json!({"items":[first,second]})))
+            .unwrap()
+            .value;
+        let parent = direct_consent(&direct_card(&mut s, &rec["items"][0]));
+        let child = direct_consent(&direct_card(&mut s, &rec["items"][1]));
+        let blocked = s.secretary(&child).unwrap().value;
+        assert_eq!(blocked["reason"], "waiting_for_dependency", "{blocked}");
+        assert_eq!(count(&s, "SELECT count(*) FROM dispatch_actions"), 0);
+
+        let id = child["id"].as_str().unwrap();
+        let original: String =
+            s.db.query_row(
+                "SELECT decision FROM chat_requests WHERE id=?",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        s.db.execute(
+            "UPDATE chat_requests SET decision=json_set(decision,'$.review_id',?) WHERE id=?",
+            params![mint_random_hex(10).unwrap(), id],
+        )
+        .unwrap();
+        let issued = s.secretary(&parent).unwrap().value;
+        assert!(issued["goal"].is_string(), "{issued}");
+        assert_eq!(count(&s, "SELECT count(*) FROM order_dispatch"), 1);
+        s.db.execute(
+            "UPDATE chat_requests SET decision=? WHERE id=?",
+            params![original, id],
+        )
+        .unwrap();
+        for _ in 0..2 {
+            assert_eq!(s.secretary(&parent).unwrap().value["replay"], true);
+            assert_eq!(count(&s, "SELECT count(*) FROM order_dispatch"), 2);
+            assert_eq!(count(&s, "SELECT count(*) FROM dispatch_actions"), 2);
+        }
+        verify(&s);
+    }
+}
+
+#[test]
+fn assignment_direct_unknown_or_cyclic_dependencies_roll_back_the_entire_batch() {
+    for dep in [
+        json!({"item":3,"receipt":"approved"}),
+        json!({"operation_id":mint_random_hex(16).unwrap(),"receipt":"submitted"}),
+        json!({"item":2,"receipt":"accepted"}),
+    ] {
+        let (mut s, t) = direct_setup(false);
+        let mut first = direct_item(&s, &t, false, 1);
+        let mut second = direct_item(&s, &t, false, 2);
+        first["constraints"]["after"] = json!([dep]);
+        second["constraints"]["after"] = json!([{"item":1,"receipt":"approved"}]);
+        assert!(s
+            .secretary(&direct_call(&t, &json!({"items":[first,second]})))
+            .is_err());
+        assert_eq!(count(&s, "SELECT count(*) FROM assignments"), 0);
+        assert_eq!(count(&s, "SELECT count(*) FROM chat_requests"), 0);
+        assert_eq!(count(&s, "SELECT count(*) FROM dispatch_actions"), 0);
+    }
+}

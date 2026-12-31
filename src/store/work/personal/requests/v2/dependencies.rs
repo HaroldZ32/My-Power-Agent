@@ -34,6 +34,8 @@ pub(super) fn ready(db: &Connection, source: &str, after: &[After]) -> Result<bo
         if *kind == Receipt::Approved {
             if !db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests q JOIN dispatch_sources s ON s.request=q.turn AND s.audience=q.identity AND s.session=q.session
                 WHERE s.id=? AND q.body->>'operation_id'=? AND q.kind='plan' AND q.state='done' AND q.decision->>'decision'='approve'
+                  AND EXISTS(SELECT 1 FROM dispatch_call_items m WHERE m.source_id=s.id AND m.protocol=2
+                      AND m.operation_id=q.body->>'operation_id' AND m.call_id IS NOT NULL)
                   AND q.decision->>'review_id'=q.body->>'review_id' AND q.receipt->>'operation_id'=?)
                 OR EXISTS(SELECT 1 FROM dispatch_items i JOIN chat_requests q ON q.id=i.constraints_json->>'$.direct_approval.id'
                   JOIN assignments a ON a.id=i.constraints_json->>'assignment_ref' AND a.revision=i.constraints_json->>'assignment_revision'
