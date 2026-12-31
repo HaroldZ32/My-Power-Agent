@@ -695,6 +695,11 @@ fn register(
     {
         return conflict("assignment_item_reserved");
     }
+    // Existing operations have already returned above. A freshly accepted
+    // secretary goal must use the private ledger even for its first call.
+    if !t["assignment_capability"].is_null() {
+        return conflict("assignment_intake_required");
+    }
     let operation = mint_random_hex(16)?;
     map_call(call, source, "root", spec.item, &operation)?;
     Ok(Ok(operation))
@@ -799,7 +804,13 @@ pub(super) fn tool_inner(
     if args.to_string().len() > 8192 {
         return invalid("invalid_tool_arguments");
     }
-    if t["resume_id"].is_string() && (args.get("items").is_some() || args.get("item").is_some()) {
+    if !assignment_action && assignment::consumed_answer(tx, t)? {
+        return conflict("resume_already_consumed");
+    }
+    if !assignment_action
+        && t["resume_id"].is_string()
+        && (args.get("items").is_some() || args.get("item").is_some())
+    {
         return conflict("resume_requires_bound_item");
     }
     let call = Call {
@@ -815,11 +826,8 @@ pub(super) fn tool_inner(
     if assignment_action {
         if !call.secretary()
             || t["to"]["role"] != "secretary"
-            || !t["parent_turn"].is_null()
-            || !t["resume_id"].is_null()
-            || t["staffing_resume"].is_object()
-            || t["assignment_capability"] != "intake"
-            || t["request_id"] != origin["request_id"]
+            || origin["assignment_capability"] != "intake"
+            || !assignment::can_intake(tx, t)?
         {
             return conflict("assignment_secretary_required");
         }

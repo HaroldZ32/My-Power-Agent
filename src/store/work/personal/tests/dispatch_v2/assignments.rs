@@ -1,5 +1,8 @@
 //! Authenticated protocol fixtures. All content is opaque.
 use super::*;
+fn setup() -> (Store, Value, Value) {
+    super::setup_v2(true)
+}
 
 fn invoke(t: &Value, name: &str, args: &Value) -> Value {
     let mut req = tool(t, args);
@@ -376,4 +379,115 @@ fn assignments_manager_epoch_and_session_revocation_are_transactional() {
     drain(&mut s);
     assert_eq!(version(&s), 3);
     assert_eq!(count(&s.db, "dispatch_items"), 0);
+}
+
+#[test]
+fn assignments_reject_a_fresh_legacy_goal_even_before_the_first_registration() {
+    let (mut s, t, spec) = setup();
+    assert_eq!(
+        s.secretary(&tool(&t, &spec)).unwrap_err().code(),
+        "assignment_intake_required"
+    );
+    for table in [
+        "dispatch_sources",
+        "dispatch_call_items",
+        "dispatch_items",
+        "chat_requests",
+        "chat_calls",
+        "order_dispatch",
+    ] {
+        assert_eq!(count(&s.db, table), 0);
+    }
+    s.secretary(&create(&t, &spec, 1)).unwrap();
+}
+
+#[test]
+fn assignments_clarification_preserves_the_original_human_source_through_reask() {
+    let (mut s, t, spec) = setup();
+    let parent = next(&mut s, &t, true);
+    let q = ask(&mut s, &parent);
+    let first = resume(&mut s, &parent, &q);
+    let q2 = ask(&mut s, &first);
+    assert!(s.secretary(&create(&first, &spec, 1)).is_err());
+    let leaf = resume(&mut s, &first, &q2);
+    assert!(leaf["assignments"]["items"].is_array());
+    assert_eq!(leaf["parent_turn"], parent["request_id"]);
+    assert_eq!(leaf["root_question_id"], q["request"]);
+    assert!(s.secretary(&tool(&leaf, &spec)).is_err());
+    let req = create(&leaf, &spec, 1);
+    let a = s.secretary(&req).unwrap().value;
+    let replay = s.secretary(&req).unwrap().value;
+    assert_ne!(replay["call_id"], a["call_id"]);
+    for key in [
+        "assignment_ref",
+        "operation_id",
+        "revision",
+        "item",
+        "state",
+    ] {
+        assert_eq!(replay[key], a[key])
+    }
+    assert_eq!(
+        s.secretary(&create(&leaf, &spec, 2)).unwrap_err().code(),
+        "resume_already_consumed"
+    );
+    assert!(s
+        .secretary(&invoke(
+            &leaf,
+            "chat_question",
+            &json!({"question":"Q","choices":["A","B"]})
+        ))
+        .is_err());
+    let (turn,source,answer,call):(String,String,String,String)=s.db.query_row(
+          "SELECT a.origin_turn,r.sources->>'$[0].locator.turn',r.authority->>'$.answer.question',c.turn
+           FROM assignments a JOIN assignment_revisions r ON r.assignment_id=a.id
+           JOIN chat_calls c ON c.id=r.authority->>'$.answer.call' AND c.tool='assignment_create'
+           WHERE r.turn=a.origin_turn AND r.call_id IS NULL",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+    assert_eq!(turn, parent["request_id"]);
+    assert_eq!(source, turn);
+    assert_eq!(answer, q2["request"]);
+    assert_eq!(call, leaf["request_id"]);
+    assert_eq!(count(&s.db, "assignment_revisions"), 1);
+    assert_eq!(count(&s.db, "order_dispatch"), 0);
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
+    database::assignments::verify(&s.db, database::MAILBOX_WRITER).unwrap();
+}
+
+#[test]
+fn assignments_clarification_reprojects_the_current_revision_and_does_not_authorize_disclosures() {
+    let (mut s, t, spec) = setup();
+    let a = s.secretary(&create(&t, &spec, 1)).unwrap().value;
+    let parent = next(&mut s, &t, false);
+    let q = ask(&mut s, &parent);
+    let leaf = resume(&mut s, &parent, &q);
+    assert_eq!(
+        leaf["assignments"]["items"][0]["assignment_ref"],
+        a["assignment_ref"]
+    );
+    let edit = invoke(
+        &leaf,
+        "assignment_revise",
+        &json!({"assignment_ref":a["assignment_ref"],"item":1,"expected_revision":1,
+        "changes":{"paused":true}}),
+    );
+    let revised = s.secretary(&edit).unwrap().value;
+    assert_eq!(revised["revision"], 2);
+    assert_eq!(revised["operation_id"], a["operation_id"]);
+    let next_turn = next(&mut s, &leaf, false);
+    let q = ask(&mut s, &next_turn);
+    let leaf = resume(&mut s, &next_turn, &q);
+    s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.review_required',json('true')) WHERE request_id=?",[next_turn["request_id"].as_str().unwrap()]).unwrap();
+    assert_eq!(
+        s.secretary(&invoke(
+            &leaf,
+            "assignment_withdraw",
+            &json!({"assignment_ref":a["assignment_ref"],"item":1,"expected_revision":2})
+        ))
+        .unwrap_err()
+        .code(),
+        "review_required"
+    );
+    assert_eq!(count(&s.db, "assignment_revisions"), 2);
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
+    database::assignments::verify(&s.db, database::MAILBOX_WRITER).unwrap();
 }

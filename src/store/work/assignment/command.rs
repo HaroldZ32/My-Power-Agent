@@ -11,6 +11,47 @@ pub(in crate::store::work) struct Input<'a> {
     pub source: Option<&'a str>,
 }
 
+// Hydration already checks the decided leaf and the original authenticated
+// composer. Only a plain question can clarify intake. A plan edit, seat
+// selection or dispatch-specific question belongs to its existing operation.
+pub(in crate::store::work) fn can_intake(db: &Connection, t: &Value) -> Result<bool> {
+    if t["assignment_capability"] != "intake" || t["staffing_resume"].is_object() {
+        return Ok(false);
+    }
+    if t["resume_id"].is_null() {
+        return Ok(t["parent_turn"].is_null() && t["source"] == "local_human_composer");
+    }
+    if t["runner"] != "host" || t["trigger_kind"] != "leaf" || !t["operation_id"].is_null() {
+        return Ok(false);
+    }
+    Ok(db.prepare("SELECT 1 FROM chat_requests q
+        JOIN chat_requests root ON root.id=q.body->>'root_question_id' AND root.identity=q.identity
+            AND root.turn=q.turn AND root.session=q.session AND root.kind='question'
+            AND root.body->>'root_question_id'=root.id AND root.body->>'operation_id' IS NULL
+        JOIN chat_calls c ON c.id=q.call_id AND c.session=q.session AND c.turn=q.body->>'call_turn'
+        WHERE q.turn=?1 AND q.session=?2 AND q.identity=?3 AND root.id=?4 AND q.id=?5
+         AND q.receipt->>'resume_id'=?6 AND q.kind='question' AND c.tool='chat_question'
+         AND q.state='answered' AND q.decision->>'decision'='answer' AND q.body->>'operation_id' IS NULL
+         AND NOT EXISTS (SELECT 1 FROM dispatch_call_items WHERE question_id=root.id)
+         AND NOT EXISTS (SELECT 1 FROM chat_requests WHERE turn=q.turn AND body->>'call_turn'=?6)")?
+        .exists(params![field(t,"parent_turn")?,field(t,"session")?,field(&t["to"],"identity")?,
+            field(t,"root_question_id")?,field(t,"resume_decision_id")?,field(t,"request_id")?])?)
+}
+
+pub(in crate::store::work) fn consumed_answer(db: &Connection, t: &Value) -> Result<bool> {
+    if t["resume_id"].is_null() || t["assignment_capability"].is_null() {
+        return Ok(false);
+    }
+    Ok(db
+        .prepare(
+            "SELECT 1 FROM assignment_revisions WHERE turn=? AND authority->>'$.answer.root'=?",
+        )?
+        .exists(params![
+            field(t, "parent_turn")?,
+            field(t, "root_question_id")?
+        ])?)
+}
+
 fn reject() -> Error {
     Error::Request("invalid_assignment_arguments".into())
 }
@@ -80,8 +121,19 @@ fn patch(r: &mut Record, delta: &Value) -> Result<()> {
 }
 
 impl Input<'_> {
+    fn origin_turn(&self) -> Result<&str> {
+        field(
+            self.turn,
+            if self.turn["resume_id"].is_string() {
+                "parent_turn"
+            } else {
+                "request_id"
+            },
+        )
+    }
+
     fn sources(&self, delta: &Value, bulk: bool) -> Result<Vec<SourceRef>> {
-        let turn = field(self.turn, "request_id")?;
+        let turn = self.origin_turn()?;
         let node = field(self.turn, "origin_node")?;
         let count = self.turn["local_sources"].as_array().map_or(0, Vec::len) as u32;
         let indices = match delta.get("source_indices") {
@@ -192,7 +244,6 @@ impl Input<'_> {
         if let Some(uid) = &r.uid {
             r.needs_appointment = facts::leader(db, uid)?.is_none();
         }
-        r.ceiling = r.authority.clone();
         Ok(r)
     }
 
@@ -200,7 +251,7 @@ impl Input<'_> {
         let source = self.source.ok_or_else(reject)?;
         db.execute("INSERT INTO assignments(id,source_id,item,operation_id,issuer,device,audience,origin_turn,
             needs_appointment,authority,revision,bound_uid,created_ms) VALUES(?,?,?,?,'0','local',?,?,?,?,1,?,?)",
-            params![r.id,source,item,r.operation,r.audience,field(self.turn,"request_id")?,
+            params![r.id,source,item,r.operation,r.audience,self.origin_turn()?,
                 r.needs_appointment,r.ceiling.to_string(),r.uid,now_ms()])?;
         db.execute("INSERT INTO dispatch_call_items(source_id,protocol,op_kind,item,operation_id,assignment_ref)
             VALUES(?,3,'root',?,?,?)",params![source,item,r.operation,r.id])?;
@@ -273,15 +324,15 @@ impl Input<'_> {
     }
 
     fn command(&self, db: &Connection, kind: &str, args: &Value, bulk: bool) -> Result<Value> {
-        let key = field(self.turn, "request_id")?;
+        let key = self.origin_turn()?;
         let item = args["item"]
             .as_i64()
             .filter(|i| *i > 0)
             .ok_or_else(reject)?;
         let digest = sha256_hex(&args.to_string());
-        if let Some((id, op, revision, old)) = db
+        if let Some((id, op, revision, old, answer)) = db
             .query_row(
-                "SELECT a.id,a.operation_id,r.revision,r.digest FROM assignment_revisions r
+                "SELECT a.id,a.operation_id,r.revision,r.digest,r.authority->>'$.answer.resume' FROM assignment_revisions r
              JOIN assignments a ON a.id=r.assignment_id WHERE r.turn=? AND r.kind=? AND r.item=?",
                 params![key, kind, item],
                 |row| {
@@ -289,12 +340,13 @@ impl Input<'_> {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(3)?,row.get::<_,Option<String>>(4)?,
                     ))
                 },
             )
             .optional()?
         {
+            if answer.as_deref()!=self.turn["resume_id"].as_str(){return conflict("assignment_item_reserved")}
             if old != digest {
                 return conflict("assignment_item_changed");
             }
@@ -302,6 +354,9 @@ impl Input<'_> {
                 return not_found("assignment_not_found");
             }
             return Ok(receipt(&id, &op, revision, item, kind));
+        }
+        if consumed_answer(db, self.turn)? {
+            return conflict("resume_already_consumed");
         }
         if self.turn["review_required"] == true {
             return conflict("review_required");
@@ -325,7 +380,20 @@ impl Input<'_> {
         if r.sources.len() > 64 || r.constraints.to_string().len() + r.goal.len() > 8192 {
             return invalid("assignment_too_large");
         }
+        // Keep the authenticated composer as the revision key. The actual
+        // continuation call belongs to a different turn in chat_calls.
+        let call_id = if let Some(resume) = self.turn["resume_id"].as_str() {
+            r.authority["answer"] = json!({"resume":resume,"root":self.turn["root_question_id"],
+                 "question":self.turn["resume_decision_id"],"call":self.call});
+            None
+        } else {
+            if let Some(obj) = r.authority.as_object_mut() {
+                obj.remove("answer");
+            }
+            Some(self.call)
+        };
         if r.revision == 1 {
+            r.ceiling=r.authority.clone();
             self.store(db, &r, item)?;
         } else if db.execute("UPDATE assignments SET revision=revision+1,bound_uid=?,withdrawn_ms=?
             WHERE id=? AND revision=? AND withdrawn_ms IS NULL
@@ -336,7 +404,7 @@ impl Input<'_> {
         db.execute("INSERT INTO assignment_revisions(assignment_id,revision,kind,turn,item,call_id,digest,
             origin_node,intent,project,project_uid,goal,constraints_json,sources,review_refs,authority,manager_epoch,paused,created_ms)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![r.id,r.revision,kind,key,item,self.call,digest,field(self.turn,"origin_node")?,
+            params![r.id,r.revision,kind,key,item,call_id,digest,field(self.turn,"origin_node")?,
                 json!(r.intent).as_str(),r.project,r.uid,r.goal,r.constraints.to_string(),json!(r.sources).to_string(),
                 json!(r.reviews).to_string(),r.authority.to_string(),r.authority["office"]["epoch"].as_i64(),r.paused,now_ms()])?;
         if !outbox::register(db, &r.id)? {
@@ -374,6 +442,9 @@ pub(in crate::store::work) fn execute(
         params![input.call,field(input.turn,"session")?,field(input.turn,"request_id")?,tool,
             args.to_string(),json!({"state":"accepting"}).to_string(),now_ms()])?;
     if kind == "create" && args.get("items").is_some() {
+        if !input.turn["resume_id"].is_null() {
+            return conflict("resume_requires_bound_item");
+        }
         fields(args, &["items"])?;
         let batch = args["items"]
             .as_array()

@@ -15,7 +15,7 @@ mod view;
 pub use tools::{assignment_tools, is_assignment_tool};
 
 pub(in crate::store) use advance::consume;
-pub(super) use command::{execute, Input};
+pub(super) use command::{can_intake, consumed_answer, execute, Input};
 pub(in crate::store) use node::install;
 pub(super) use node::origin;
 pub(super) use outbox::{invalidate, Scope};

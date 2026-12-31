@@ -1031,10 +1031,7 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
         )?;
         turn["reference_name_digests"] = json!(name_digests);
         if secretary {
-            if turn["assignment_capability"].is_string()
-                && turn["parent_turn"].is_null()
-                && turn["resume_id"].is_null()
-            {
+            if assignment::can_intake(db, &turn)? {
                 let page = assignment::page(db, field(&turn["to"], "identity")?, &json!({}))?;
                 let refs = page["items"]
                     .as_array()

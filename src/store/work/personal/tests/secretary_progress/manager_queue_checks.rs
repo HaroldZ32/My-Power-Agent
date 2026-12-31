@@ -20,7 +20,7 @@ fn prepare(member: bool) -> (Store, Value) {
     req["text"] = json!(mint_random_hex(16).unwrap());
     req["dispatch_protocol"] = json!(2);
     begin_with_read_policy(&s.db, &req, true).unwrap();
-    let t = launch(&s.db, "mq-parent").unwrap();
+    let t = dispatch_v2::legacy_launch(&s.db, "mq-parent");
     let mut args = json!({"action":"create","project_ref":uid,"work_kind":"change","outcome":mint_random_hex(8).unwrap()});
     if member {
         let candidate = &t["project_refs"][0]["candidates"][0];
@@ -810,7 +810,7 @@ fn ungranted(level: Option<i64>) -> (Store, Value) {
     msg["dispatch_protocol"] = json!(2);
     msg["text"] = json!(mint_random_hex(16).unwrap());
     begin_with_read_policy(&s.db, &msg, true).unwrap();
-    let t = launch(&s.db, "mq-parent").unwrap();
+    let t = dispatch_v2::legacy_launch(&s.db, "mq-parent");
     assert_eq!(t["project_refs"], json!([]));
     let uid = knowledge::uid(&s.db, "delta").unwrap();
     assert_eq!(t["goal_refs"][0]["project_ref"], uid);

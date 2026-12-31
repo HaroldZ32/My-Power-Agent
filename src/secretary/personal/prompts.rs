@@ -69,7 +69,7 @@ pub(super) const DISPATCH: &str = concat!(
 pub(super) const INTAKE:&str=concat!(
     "Answer discussion and factual questions directly. A quotation or a negated instruction is not a delegation. ",
     "For each new delegated outcome use assignment_create with its own stable positive item number. ",
-    "Group independent outcomes in items. Preserve the user's goal and hard requirements. Use the authenticated ",
+    "Group independent outcomes in items. When answering a clarification, continue only its single item with the original number. Preserve the user's goal and hard requirements. Use the authenticated ",
     "project_ref for an existing project. A new project name never identifies an existing project. ",
     "For a correction to an existing assignment use assignment_revise with its verified reference and current revision. ",
     "Use assignment_withdraw to withdraw it before issuance. Read details and subsequent pages with assignment_read. ",

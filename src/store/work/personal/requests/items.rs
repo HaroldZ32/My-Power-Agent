@@ -38,6 +38,9 @@ pub(super) fn ask(
     {
         return conflict("personal_turn_inactive");
     }
+    if assignment::consumed_answer(call.db, call.turn)? {
+        return conflict("resume_already_consumed");
+    }
     let root = call.turn["root_question_id"].as_str().unwrap_or(id);
     let operation = details["operation_id"]
         .as_str()
@@ -366,6 +369,9 @@ pub(in crate::store::work::personal) fn hydrate(db: &Connection, t: &mut Value) 
         "leader_appointment",
         "dispatch_role",
         "business_reads",
+        "origin_node",
+        "assignment_office",
+        "assignment_capability",
         "prompt",
         "local_sources",
         "review_required",

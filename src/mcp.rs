@@ -695,7 +695,7 @@ fn resident_meeting_tools() -> [Value; 2] {
     ]
 }
 
-fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str) {
+fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str, intake: bool) {
     use agent_channel::store::action::{create_schema, goal_schema, Entry};
     available.retain(|x| {
         role == "personal_secretary"
@@ -711,6 +711,7 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str)
     });
     if role == "personal_secretary" {
         if protocol == "2"
+            && intake
             && available.iter().any(|t| t["name"] == "chat_goal")
             && !available.iter().any(|t| t["name"] == "assignment_read")
         {
@@ -734,7 +735,9 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str)
     if let Some(order) = available.iter_mut().find(|x| x["name"] == "chat_order") {
         order["description"]=json!("Create a child order, reassign a member, change queue position or adjust project priority. Use the current order and board revisions. For human review first, set review=before_dispatch. Select an assignee by appointment reference. Child writes require explicit allowed paths within the parent plan.");
         order["inputSchema"] = if role == "personal_secretary" {
-            order["description"]=json!("Use assignment_create for a new human goal. Child creation and reassignment require human approval. Move and priority changes use current authority. Bind project_ref, current revisions and appointment references. For human review first, set review=before_dispatch. External content requires review, as do all other controls. Check the receipt before claiming a change.");
+            if intake {
+                order["description"]=json!("Use assignment_create for a new human goal. Child creation and reassignment require human approval. Move and priority changes use current authority. Bind project_ref, current revisions and appointment references. For human review first, set review=before_dispatch. External content requires review, as do all other controls. Check the receipt before claiming a change.");
+            }
             agent_channel::store::action::reviewed_order_schema(&order["inputSchema"])
         } else {
             agent_channel::store::action::order_schema(if protocol == "2-bound" {
@@ -748,7 +751,9 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str)
         let bound = protocol == "2-bound";
         goal["description"]=json!("Register work with action=create. Use project_ref, outcome and work_kind (change or read_only) on a single request or on each entry in items. Only for explicit path limits use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only forbids external publication. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order. For action=create set finish_handoff=true on the last independent dispatch. The local receipt ends the turn and the system reports results later.");
         let schema = if role == "personal_secretary" {
-            goal["description"]=json!("Existing order controls or replay of a prior dispatch. Use assignment_create for a new delegated outcome and assignment_revise for changes to a registered assignment. Preserve write_scope mode=restricted with allow or exclude lists and delivery=local_only.");
+            if intake {
+                goal["description"]=json!("Existing order controls or replay of a prior dispatch. Use assignment_create for a new delegated outcome and assignment_revise for changes to a registered assignment. Preserve write_scope mode=restricted with allow or exclude lists and delivery=local_only.");
+            }
             goal_schema
         } else {
             create_schema
@@ -837,10 +842,9 @@ fn tools_for_env(
             ));
             if let Ok(protocol) = std::env::var("MPA_CHAT_PROTOCOL") {
                 if role != "delegated_manager" && matches!(protocol.as_str(), "2" | "2-bound") {
-                    configure_personal_v2(&mut available, role, &protocol);
-                    if role == "personal_secretary"
-                        && protocol == "2"
-                        && std::env::var("MPA_CHAT_SCOPE").as_deref() == Ok("staffing_resume")
+                    let scope = std::env::var("MPA_CHAT_SCOPE").unwrap_or_default();
+                    configure_personal_v2(&mut available, role, &protocol, scope.is_empty());
+                    if role == "personal_secretary" && protocol == "2" && scope == "staffing_resume"
                     {
                         configure_staffing_resume(&mut available);
                     }
@@ -1888,7 +1892,7 @@ mod tests {
     fn staffing_resume_tools_are_trimmed_after_personal_v2() {
         let role = "personal_secretary";
         let mut available = tools_for_env(Some(role), true, true, false, false, false, false);
-        configure_personal_v2(&mut available, role, "2");
+        configure_personal_v2(&mut available, role, "2", false);
         configure_staffing_resume(&mut available);
         assert_eq!(available.len(), 5);
         let schema = |name: &str| {
@@ -1906,6 +1910,17 @@ mod tests {
     }
 
     #[test]
+    fn v2_legacy_secretary_keeps_dispatch_without_intake_tools() {
+        let role = "personal_secretary";
+        let mut list = tools_for_env(Some(role), true, true, true, false, false, false);
+        configure_personal_v2(&mut list, role, "2", false);
+        assert!(names(&list).contains(&"chat_goal"));
+        assert!(!names(&list)
+            .into_iter()
+            .any(agent_channel::store::is_assignment_tool));
+    }
+
+    #[test]
     fn v2_secretary_keeps_plan_tools_and_the_authenticated_role_boundary() {
         for role in [
             "personal",
@@ -1919,7 +1934,7 @@ mod tests {
                     .into_iter()
                     .map(str::to_owned)
                     .collect::<Vec<_>>();
-                configure_personal_v2(&mut list, role, "2");
+                configure_personal_v2(&mut list, role, "2", true);
                 let offered = names(&list);
                 let intake = role == "personal_secretary" && enabled;
                 assert!(offered.iter().all(|name| before.iter().any(|n| n == name)

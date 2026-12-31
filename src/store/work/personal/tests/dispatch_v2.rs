@@ -6,7 +6,16 @@ mod managed;
 mod office;
 mod offline;
 
+// A pre-upgrade accepted turn has no intake ceiling. Exercise the original
+// protocol against that persisted shape, including its question resumes.
+pub(super) fn legacy_launch(db: &Connection, key: &str) -> Value {
+    assert_eq!(db.execute("UPDATE personal_turns SET body=json_remove(body,'$.origin_node','$.assignment_office','$.assignment_capability') WHERE request_id=? AND status='queued' AND body->>'assignment_capability'='intake'",[key]).unwrap(),1);
+    launch(db, key).unwrap()
+}
 pub(super) fn setup() -> (Store, Value, Value) {
+    setup_v2(false)
+}
+fn setup_v2(intake: bool) -> (Store, Value, Value) {
     let mut s = store();
     team(&mut s, "delta");
     let uid = knowledge::uid(&s.db, "delta").unwrap();
@@ -19,7 +28,11 @@ pub(super) fn setup() -> (Store, Value, Value) {
     msg["text"] = json!(mint_random_hex(16).unwrap());
     msg["dispatch_protocol"] = json!(2);
     s.secretary(&msg).unwrap();
-    let t = launch(&s.db, "p-root").unwrap();
+    let t = if intake {
+        launch(&s.db, "p-root").unwrap()
+    } else {
+        legacy_launch(&s.db, "p-root")
+    };
     let spec = json!({"action":"create","project_ref":uid,"outcome":mint_random_hex(16).unwrap(),"work_kind":"read_only"});
     (s, t, spec)
 }

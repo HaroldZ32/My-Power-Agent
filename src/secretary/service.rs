@@ -378,6 +378,7 @@ impl ControlPlaneHandle {
                     || op == "chat_follow"
                     || (crate::store::is_assignment_tool(op)
                         && scope.context["dispatch_protocol"] == 2
+                        && scope.context["assignments"].is_object()
                         && scope.role == ServiceRole::Secretary)
             }) && (scope.role == ServiceRole::Secretary
                 || (scope.role == ServiceRole::Personal
@@ -901,6 +902,11 @@ impl ControlPlaneHandle {
                     "MPA_CHAT_SCOPE".into(),
                     if context["staffing_resume"].is_object() {
                         "staffing_resume"
+                    } else if role == ServiceRole::Secretary
+                        && context["dispatch_protocol"] == 2
+                        && !context["assignments"].is_object()
+                    {
+                        "legacy_dispatch"
                     } else {
                         ""
                     }
