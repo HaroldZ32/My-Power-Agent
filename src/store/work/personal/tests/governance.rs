@@ -607,3 +607,23 @@ fn repair_goal_adds_reviewed_checks_only_to_the_provider_order() {
     );
     assert!(!history.to_string().contains(&extra));
 }
+
+#[test]
+fn issue_knowledge_permission_does_not_authorize_reporting() {
+    let mut s = fixture();
+    let mut grant = grant_args();
+    grant["permissions"] = json!(["contract", "issue", "receipt"]);
+    let link = approve(&mut s, grant);
+    let turn = "issue-knowledge";
+    begin(&s.db, &message(&s.db, turn)).unwrap();
+    launch(&s.db, turn).unwrap();
+    let req = json!({"request_id":turn,"actor":secretary_id(&s.db).unwrap(),"tool":"chat_governance","args":report_args(&link["object_id"])});
+    assert_eq!(
+        requests::tool(&s.db, &req).unwrap_err().code(),
+        "outside_relation"
+    );
+    let reports: i64 =
+        s.db.query_row("SELECT count(*) FROM project_issues", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(reports, 0);
+}

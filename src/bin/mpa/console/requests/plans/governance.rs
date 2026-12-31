@@ -41,6 +41,32 @@ fn fields(lines: &mut Vec<String>, value: &Value) {
     }
 }
 
+fn explain_permissions(scope: &Value, lines: &mut Vec<String>) {
+    for permission in scope["permissions"].as_array().into_iter().flatten() {
+        let Some(key) = permission.as_str() else {
+            continue;
+        };
+        let description = match key {
+            "contract" => tr("Share selected contract fields", "共享契约的选定字段"),
+            "issue" => tr(
+                "Share selected issue knowledge fields",
+                "共享问题类知识的选定字段",
+            ),
+            "development" => tr(
+                "Share development knowledge and test fields",
+                "共享开发类知识及测试字段",
+            ),
+            "report" => tr(
+                "Caller can report issues to the provider",
+                "调用方向提供方上报问题",
+            ),
+            "receipt" => tr("Caller can receive issue feedback", "调用方接收问题回执"),
+            _ => continue,
+        };
+        lines.push(format!("    {key} · {description}"));
+    }
+}
+
 pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     lines.push(format!(
         "{} · {}",
@@ -65,6 +91,7 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
     if e["relation"].is_object() {
         lines.push(tr("Current access", "当前授权范围").into());
         fields(lines, &e["relation"]);
+        explain_permissions(&e["relation"], lines);
     }
     if e["execution_impact"]["may_start_work"] == true {
         lines.push(
@@ -84,6 +111,9 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         label(&e["expected"]["state"])
     ));
     fields(lines, &e["input"]);
+    if e["action"] == "relation_grant" {
+        explain_permissions(&e["input"], lines);
+    }
     if let Some(changes) = e["publication_changes"].as_array() {
         lines.push(
             tr(
@@ -125,4 +155,30 @@ pub(super) fn receipt(r: &Value) -> String {
         label(&r["status"]),
         r["version"]
     )
+}
+
+#[test]
+fn relation_review_distinguishes_issue_knowledge_from_reporting() {
+    let mut lines = Vec::new();
+    let effect = serde_json::json!({"action":"relation_grant","input":{"permissions":["contract","issue","receipt"]}});
+    review(&effect, &mut lines);
+    assert!(lines
+        .iter()
+        .any(|s| s.contains(r#"["contract","issue","receipt"]"#)));
+    assert!(lines.iter().any(|s| s.trim_start().starts_with("issue · ")
+        && s.contains(tr("issue knowledge", "问题类知识"))));
+    assert!(!lines
+        .iter()
+        .any(|s| s.trim_start().starts_with("report · ")));
+
+    lines.clear();
+    review(
+        &serde_json::json!({"action":"issue_report","relation":{"permissions":["report","receipt"]}}),
+        &mut lines,
+    );
+    assert!(lines
+        .iter()
+        .any(|s| s.trim_start().starts_with("report · ")
+            && s.contains(tr("report issues", "上报问题"))));
+    assert!(!lines.iter().any(|s| s.trim_start().starts_with("issue · ")));
 }
