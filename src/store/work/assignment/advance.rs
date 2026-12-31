@@ -4,10 +4,14 @@ use super::*;
 
 fn advance(db: &Connection, id: &str) -> Result<Value> {
     let current = facts::load(db, id)?;
-    if current.ceiling["capability"] != "intake" {
+    if !supported(&current.ceiling["capability"]) {
         return conflict("assignment_consumer_upgrade_required");
     }
     let facts = current.facts(db)?;
+    if current.ceiling["capability"] == CAPABILITY {
+        planning::advance(db, &current, &facts)?;
+        return Ok(json!({"revision":current.revision,"checked":true}));
+    }
     let step = decide::decide(&facts);
     // Intake-only assignments have no signing or planning capability.
     // Persist only the fact that we checked a revision. A later read
@@ -70,19 +74,31 @@ pub(super) fn backoff(
 
 pub(in crate::store) fn consume(db: &mut Connection, time: i64) -> Result<Value> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let item=tx.query_row("SELECT dedup,version FROM assignment_outbox WHERE kind='advance' AND state='pending' AND target->>'consumer'='intake' AND due_ms<=?
-        ORDER BY due_ms,dedup LIMIT 1",[time],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).optional()?;
-    if let Some((key, version)) = item {
-        match apply(&tx, &key, version).and_then(|()| Ok(tx.commit()?)) {
-            Ok(()) => {}
-            Err(error) => {
-                // Failed SQL or a failed commit rolls back only this consumer.
-                // Another fact can supersede this version before the retry.
-                backoff(db, &key, version, time, error.code())?;
-            }
-        }
-    } else {
+    let signal = planning::signal(&tx, time)?;
+    let mut reply = signal.clone().unwrap_or_default();
+    if signal.is_some() {
         tx.commit()?;
+    } else {
+        let item=tx.query_row("SELECT dedup,version FROM assignment_outbox WHERE kind='advance' AND state='pending' AND target->>'consumer' IN ('intake','manager_plan') AND due_ms<=?
+        ORDER BY due_ms,dedup LIMIT 1",[time],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?))).optional()?;
+        if let Some((key, version)) = item {
+            match apply(&tx, &key, version).and_then(|()| Ok(tx.commit()?)) {
+                Ok(()) => {
+                    reply = json!({"advanced":true});
+                }
+                Err(error) => {
+                    // Failed SQL or a failed commit rolls back only this consumer.
+                    // Another fact can supersede this version before the retry.
+                    backoff(db, &key, version, time, error.code())?;
+                }
+            }
+        } else {
+            tx.commit()?;
+        }
     }
-    Ok(json!({"due_ms":outbox::next(db)?}))
+    reply["due_ms"] = json!(outbox::next(db)?
+        .into_iter()
+        .chain(planning::next(db)?)
+        .min());
+    Ok(reply)
 }

@@ -49,7 +49,7 @@ fn identity(pid: Option<u32>) -> Value {
 }
 
 // Unknown evidence is never a release authorization after restart.
-fn gone(saved: &Value) -> Option<bool> {
+pub(super) fn gone(saved: &Value) -> Option<bool> {
     let pid = u32::try_from(saved["pid"].as_u64()?).ok()?;
     let start = saved["start"].as_u64()?;
     if saved["boot"].as_str()? != boot()? {
@@ -59,6 +59,14 @@ fn gone(saved: &Value) -> Option<bool> {
         Ok((current, zombie)) => Some(zombie || start != current),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(true),
         Err(_) => None,
+    }
+}
+
+fn host_event(slot: &Value, phase: &str) -> Value {
+    if slot["assignment_ref"].is_string() {
+        json!({"action":"assignment.runtime","phase":phase,"slot":slot})
+    } else {
+        json!({"action":format!("personal.{phase}"),"slot":slot})
     }
 }
 
@@ -93,19 +101,15 @@ impl Owner {
                     .and_then(|v| v.pid)
                     .or_else(|| host.pid()),
             );
-            let registered = cp
-                .secretary_store(
-                    json!({"action":"personal.host_running","slot":slot,"process":process}),
-                )
-                .await;
+            let mut registration = host_event(&slot, "host_running");
+            registration["process"] = process.clone();
+            let registered = cp.secretary_store(registration).await;
             let ok = registered.is_ok_and(|v| v == true)
                 && outcome.is_ok_and(|info| info.mode == HostExecutionMode::Multiplexed);
             let _ = started.send(ok);
             // Dropping guarded_turn also requests cancellation.
             let cancel = stopping.await.unwrap_or(true);
-            let _ = cp
-                .secretary_store(json!({"action":"personal.host_stopping","slot":slot}))
-                .await;
+            let _ = cp.secretary_store(host_event(&slot, "host_stopping")).await;
             if cancel {
                 let _ =
                     tokio::time::timeout(Duration::from_secs(3), host.cancel_session(&sid)).await;
@@ -159,10 +163,7 @@ impl Owner {
 
 impl ControlPlaneHandle {
     async fn release_slot(&self, slot: &Value) -> bool {
-        match self
-            .secretary_store(json!({"action":"personal.host_exit","slot":slot}))
-            .await
-        {
+        match self.secretary_store(host_event(slot, "host_exit")).await {
             Ok(v) => {
                 if v == true {
                     self.event_bus()
@@ -175,9 +176,9 @@ impl ControlPlaneHandle {
     }
 
     async fn reconcile_slot(&self, slot: &Value) {
-        let reply = self
-            .secretary_store(json!({"action":"personal.host_reconcile","slot":slot,"delay_ms":0}))
-            .await;
+        let mut check = host_event(slot, "host_reconcile");
+        check["delay_ms"] = json!(0);
+        let reply = self.secretary_store(check).await;
         if reply.is_ok_and(|v| v == true) {
             self.event_bus()
                 .personal_event(json!({"activity_changed":true}));

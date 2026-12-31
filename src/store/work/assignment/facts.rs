@@ -68,7 +68,7 @@ pub(super) fn leader(db: &Connection, uid: &str) -> Result<Option<(String, Strin
 
 impl Record {
     pub fn visible(&self, db: &Connection, identity: &str) -> Result<bool> {
-        if self.audience != identity || self.ceiling["capability"] != "intake" {
+        if self.audience != identity || !supported(&self.ceiling["capability"]) {
             return Ok(false);
         }
         let Some(uid) = &self.uid else {
@@ -129,7 +129,7 @@ impl Record {
             Binding::Absent
         };
         let (planning,retired)=db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM assignment_plans p WHERE p.assignment_id=?1 AND p.revision=?2 AND p.attempt_id IS NOT NULL),
+            "SELECT EXISTS(SELECT 1 FROM assignment_plans p JOIN assignment_attempts a USING(attempt_id) WHERE p.assignment_id=?1 AND p.revision=?2 AND a.receipt IS NULL AND a.revoked_ms IS NULL),
                     EXISTS(SELECT 1 FROM assignment_hosts h JOIN assignment_attempts a USING(attempt_id)
                     WHERE h.assignment_id=?1 AND h.released_ms IS NULL AND (a.revoked_ms IS NOT NULL OR a.revision!=?2))",
             params![self.id,self.revision],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?)))?;
@@ -181,7 +181,8 @@ impl Record {
             conflicting: cards + i64::from(dispatch) + i64::from(planning) > 1,
             retired_host: retired,
             expired: false,
-            manager_changed: self.authority["office"]["epoch"] != office["epoch"],
+            manager_changed: self.authority["office"]["epoch"] != office["epoch"]
+                || self.authority["office"]["agent"] != office["agent"],
             leader_changed: changed,
             partial: false,
             review: !self.reviews.is_empty(),

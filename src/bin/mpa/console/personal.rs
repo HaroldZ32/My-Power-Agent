@@ -54,6 +54,7 @@ pub(super) struct Thread {
     pub model: Value,
     pub unavailable: String,
     pub turns: Vec<Value>,
+    pub assignment_alerts: Vec<Value>,
     activity: Vec<Value>,
     has_activity: bool,
     retry_controls: BTreeMap<String, String>,
@@ -269,6 +270,7 @@ impl Thread {
         self.pending = items(&page["pending"]).to_vec();
         self.has_activity = page["activity"].is_array();
         self.activity = items(&page["activity"]).to_vec();
+        self.assignment_alerts = items(&page["assignment_alerts"]).to_vec();
         self.other_pending = items(&page["other_pending"]).to_vec();
         self.session = page["session"].clone();
     }

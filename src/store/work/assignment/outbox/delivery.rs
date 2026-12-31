@@ -63,6 +63,7 @@ pub(in crate::store::work::assignment) struct Lease {
     pub reconcile: bool,
 }
 
+#[cfg(test)]
 pub(in crate::store::work::assignment) fn claim(
     tx: &Transaction<'_>,
     kind: &str,
@@ -70,16 +71,45 @@ pub(in crate::store::work::assignment) fn claim(
     time: i64,
     until: i64,
 ) -> Result<Option<Lease>> {
+    claim_for(tx, kind, holder, time, until, false)
+}
+
+pub(in crate::store::work::assignment) fn claim_known(
+    tx: &Transaction<'_>,
+    kind: &str,
+    holder: &str,
+    time: i64,
+    until: i64,
+) -> Result<Option<Lease>> {
+    claim_for(tx, kind, holder, time, until, true)
+}
+
+fn claim_for(
+    tx: &Transaction<'_>,
+    kind: &str,
+    holder: &str,
+    time: i64,
+    until: i64,
+    known: bool,
+) -> Result<Option<Lease>> {
     if !matches!(kind, "plan" | "notify" | "stop") || holder.is_empty() || until <= time {
         return invalid("invalid_assignment_lease");
     }
     let mut next = tx.prepare(
         "SELECT dedup,version,lease_epoch,attempt_id,assignment_id,target,lease_version
-        FROM assignment_outbox WHERE kind=? AND state IN ('pending','leased') AND due_ms<=?
+        FROM assignment_outbox o WHERE kind=? AND state IN ('pending','leased') AND due_ms<=?
+        AND (NOT ? OR CASE kind
+          WHEN 'notify' THEN target->>'$.notify.event'='manager_offline'
+          WHEN 'stop' THEN EXISTS(SELECT 1 FROM assignment_attempts a WHERE a.attempt_id=o.target->>'$.stop.attempt' AND a.purpose='manager_plan')
+          WHEN 'plan' THEN o.target->>'$.plan.purpose'='manager_plan' AND EXISTS(
+            SELECT 1 FROM assignment_plans p WHERE p.assignment_id=o.assignment_id AND p.purpose='manager_plan'
+            AND NOT EXISTS(SELECT 1 FROM assignment_hosts h INDEXED BY assignment_active_host
+                JOIN assignment_attempts a USING(attempt_id) WHERE h.released_ms IS NULL AND a.manager=p.manager))
+          ELSE 0 END)
         ORDER BY due_ms,dedup LIMIT 1",
     )?;
     let Some((key, version, epoch, previous, id, target, leased)) = next
-        .query_row(params![kind, time], |r| {
+        .query_row(params![kind, time, known], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, i64>(1)?,

@@ -37,7 +37,10 @@ impl Store {
                 // A new chat session alone does not invalidate a first send.
                 // Replacement/revocation first deletes the old session.
                 let flag = match table {
-                    "assignment_outbox" => ASSIGNMENT,
+                    "assignment_outbox"
+                    | "assignment_plans"
+                    | "assignment_attempts"
+                    | "assignment_hosts" => ASSIGNMENT | DATA,
                     "chat_sessions" if op == Action::SQLITE_INSERT => DATA,
                     "chat_sessions" | "chat_profiles" | "person_profiles" | "secretary_service"
                     | "model_profiles" | "model_defaults" | "director_manager"

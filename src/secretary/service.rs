@@ -4,6 +4,9 @@ mod deadline;
 mod native;
 mod progress;
 mod teardown;
+pub(super) fn process_exited(saved: &Value) -> bool {
+    teardown::gone(saved) == Some(true)
+}
 use super::assistant::ProjectScope;
 use super::*;
 use crate::control_plane::TokenDigest;
@@ -178,6 +181,20 @@ impl Services {
         });
         before != sessions.len()
     }
+    pub(super) fn interrupt_planning(&self, ticket: &Value) {
+        if let Ok(mut sessions) = self.0.lock() {
+            sessions.retain(|_, scope| {
+                if scope.role == ServiceRole::Manager
+                    && ticket.is_object()
+                    && scope.context["assignment_plan"] == *ticket
+                {
+                    scope.stop.send_replace(Some("service_interrupted"));
+                    return false;
+                }
+                true
+            });
+        }
+    }
     pub(super) fn interrupt_personal(&self, id: &str) {
         self.interrupt_attempt(id, None)
     }
@@ -337,6 +354,45 @@ impl ControlPlaneHandle {
         }
         if scope.context["order_report"].is_object() && req["op"] != "whoami" {
             return Some(denied());
+        }
+        if scope.role == ServiceRole::Manager && scope.context["assignment_plan"].is_object() {
+            let ticket = &scope.context["assignment_plan"];
+            if req["op"] == "whoami" {
+                return Some(
+                    if self
+                        .plan_call("renew", ticket, &scope.version)
+                        .await
+                        .is_ok()
+                    {
+                        json!({"agent_id":agent,"role":"manager"})
+                    } else {
+                        denied()
+                    },
+                );
+            }
+            if req["op"] != "manager_submit" || ticket["manager"] != agent {
+                return Some(denied());
+            }
+            let mut args = req.as_object()?.clone();
+            for key in ["agent_id", "token", "op"] {
+                args.remove(key);
+            }
+            let result = self
+                .secretary_store(json!({"action":"assignment.runtime","phase":"submit",
+                "actor":agent,"ticket":ticket,"version":scope.version,"args":args}))
+                .await;
+            return Some(match result {
+                Ok(reply) => {
+                    if let Ok(mut active) = self.services.0.lock() {
+                        active.remove(token);
+                    }
+                    *receipt = Some(ServiceReceipt(scope.stop.clone()));
+                    self.event_bus()
+                        .personal_event(json!({"activity_changed":true}));
+                    reply
+                }
+                Err(e) => json!({"ok":false,"error":e.code()}),
+            });
         }
         if scope.role == ServiceRole::Manager
             && scope.context["manager_queue"].is_object()
@@ -834,7 +890,12 @@ impl ControlPlaneHandle {
         let nonce = mint_random_hex(32)?;
         let token = mint_random_hex(32)?;
         let key = sha256_bytes(&token);
-        let sid = mint_random_hex(16)?;
+        let plan = context["assignment_plan"].clone();
+        let sid = if plan.is_object() && role == ServiceRole::Manager {
+            field(&plan, "session")?.to_owned()
+        } else {
+            mint_random_hex(16)?
+        };
         let base = self.state_dir().join("service-hosts").join(name).join(&sid);
         let working_dir = base.join("empty");
         ensure_private_dir(&working_dir).map_err(|_| invalid("service_directory_unavailable"))?;
@@ -932,6 +993,7 @@ impl ControlPlaneHandle {
             }
             obj.remove("manager_attempt");
             obj.remove("manager_queue");
+            obj.remove("assignment_plan");
             obj.remove("workbench_dispatch");
             obj.remove("preserve_original_turn_seat");
         }
@@ -998,8 +1060,13 @@ impl ControlPlaneHandle {
         let mut rx = host.subscribe_events();
         let unavailable =
             || ControlError::Conflict(format!("{name}_{}_host_unavailable", harness.as_str()));
-        let mut host_owner = if personal.is_string() {
-            let slot=self.secretary_store(json!({"action":"personal.host_launch","request_id":personal,"attempt":turn_attempt})).await?;
+        let mut host_owner = if personal.is_string() || plan.is_object() {
+            let slot = if plan.is_object() {
+                self.plan_call("permit", &plan, &status["version"]).await?;
+                plan.clone()
+            } else {
+                self.secretary_store(json!({"action":"personal.host_launch","request_id":personal,"attempt":turn_attempt})).await?
+            };
             Some(teardown::Owner::launch(
                 self.clone(),
                 slot,
@@ -1071,6 +1138,9 @@ impl ControlPlaneHandle {
             self.services.advance(&key)?;
             if role == ServiceRole::Manager && queued_manager.is_object() {
                 self.manager_queue_call("send", &queued_manager).await?;
+            }
+            if plan.is_object() {
+                self.plan_call("send", &plan, &status["version"]).await?;
             }
             let opened = host.start_session(&spec).await;
             let probe = host.runtime_probe();
@@ -1185,6 +1255,9 @@ impl ControlPlaneHandle {
                 if workbench.is_object() {
                     self.secretary_store(json!({"action":"dispatch.live","ticket":workbench}))
                         .await?;
+                }
+                if plan.is_object() {
+                    self.plan_call("renew", &plan, &status["version"]).await?;
                 }
                 if queued_manager.is_object() {
                     self.manager_queue_call("live", &queued_manager).await?;

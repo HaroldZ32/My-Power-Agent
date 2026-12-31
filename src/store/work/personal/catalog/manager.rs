@@ -3,10 +3,13 @@
 use super::*;
 
 pub(crate) const DIRECT: &str = "direct_manager";
+pub(crate) const PLANNING: &str = "planning_manager";
 pub(crate) const DELEGATED: &str = "delegated_manager";
 
 pub(crate) fn manager_role(turn: &Value) -> Option<&'static str> {
-    if turn["manager_queue"].is_object() {
+    if turn["assignment_plan"].is_object() {
+        Some(PLANNING)
+    } else if turn["manager_queue"].is_object() {
         Some(DELEGATED)
     } else if turn["dispatch_protocol"] == 2 && turn["dispatch_role"] == "manager" {
         Some(DIRECT)
@@ -17,7 +20,8 @@ pub(crate) fn manager_role(turn: &Value) -> Option<&'static str> {
 
 pub(crate) fn allows(role: &str, tool: &str, action: Option<&str>) -> bool {
     match (role, tool) {
-        (DELEGATED, "chat_lookup" | "manager_submit")
+        (PLANNING, "manager_submit")
+        | (DELEGATED, "chat_lookup" | "manager_submit")
         | (DIRECT, "chat_question" | "chat_lookup") => true,
         (DIRECT, "chat_goal") => action == Some("create"),
         (DIRECT, "chat_order") => {
@@ -45,6 +49,14 @@ pub(super) fn tools(role: &str, enabled: bool, plans: bool) -> Vec<Value> {
         return Vec::new();
     }
     let reference = json!({"type":"string","minLength":1});
+    if role == PLANNING {
+        return if plans {
+            vec![mcp_tool("manager_submit","Accept planning for the supplied assignment and revision. This cannot appoint staff, issue orders or approve work.",
+             &["assignment_ref","revision","decision"],json!({"assignment_ref":reference,"revision":{"type":"integer","minimum":1},"decision":{"type":"string","enum":["accept"]}}),false)]
+        } else {
+            Vec::new()
+        };
+    }
     if role == DELEGATED {
         if !plans {
             return Vec::new();

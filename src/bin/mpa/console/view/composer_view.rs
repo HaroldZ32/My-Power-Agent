@@ -638,6 +638,25 @@ impl App {
                             .message(format!("#{seq} {}", tr("Reply", "答复"))),
                     );
                 }
+                for handoff in items(&turn["assignment_handoffs"]) {
+                    let gap = if handoff["gap"] == "missing_leader" {
+                        tr("Leader needed", "尚缺负责人")
+                    } else {
+                        tr("Staffing pending", "待配置团队")
+                    };
+                    sections.push(Section::new(
+                        format!("{id}/handoff/{}", text(&handoff["assignment_ref"])),
+                        format!(
+                            "{} · {} {} · {} #{} · {gap}",
+                            visible(text(&handoff["project"])),
+                            tr("Item", "分项"),
+                            handoff["item"],
+                            tr("Planning accepted by manager", "规划已由总经理接手"),
+                            visible(text(&handoff["manager"]))
+                        ),
+                        accent,
+                    ));
+                }
                 for followup in items(&turn["followups"]) {
                     let reply = followup["answer"]
                         .as_str()
@@ -655,6 +674,13 @@ impl App {
                         .message(format!("#{seq} {}", tr("Follow-up", "续答"))),
                     );
                 }
+            }
+            for alert in &self.personal.assignment_alerts {
+                sections.push(Section::new(format!("assignment/{}",text(&alert["notice_id"])),
+                    format!("{} · {} #{} · {}",visible(text(&alert["project"])),
+                        tr("Manager unavailable","经理暂不可用"),visible(text(&alert["manager"])),
+                        tr("Configure the manager in Settings, wait, pause this assignment, or request direct dispatch for review.",
+                           "可在设置中配置经理、继续等待、暂缓这项交办，或申请直派审批。")), Style::new().fg(GOLD)));
             }
             for (req, state) in self.personal.outbox.rows(&self.personal.peer["address"]) {
                 let key = text(&req["request_id"]);

@@ -826,7 +826,7 @@ pub(super) fn tool_inner(
     if assignment_action {
         if !call.secretary()
             || t["to"]["role"] != "secretary"
-            || origin["assignment_capability"] != "intake"
+            || origin["assignment_capability"] != t["assignment_capability"]
             || !assignment::can_intake(tx, t)?
         {
             return conflict("assignment_secretary_required");

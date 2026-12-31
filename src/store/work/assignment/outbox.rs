@@ -5,11 +5,11 @@ use super::*;
 pub(super) fn register(db: &Connection, id: &str) -> Result<bool> {
     // A withdrawal still needs one final advance (e.g. to stop a worker).
     Ok(db.execute("INSERT INTO assignment_outbox(kind,dedup,assignment_id,target,version,state,due_ms)
-        SELECT 'advance','item/'||a.id,a.id,json_object('consumer','intake'),1,'pending',?2 FROM assignments a
-        WHERE a.id=?1 AND a.authority->>'capability'='intake' AND NOT EXISTS(SELECT 1 FROM order_dispatch o WHERE o.source=a.source_id AND o.slot=a.item-1)
+        SELECT 'advance','item/'||a.id,a.id,json_object('consumer',a.authority->>'capability'),1,'pending',?2 FROM assignments a
+        WHERE a.id=?1 AND a.authority->>'capability' IN ('intake','manager_plan') AND NOT EXISTS(SELECT 1 FROM order_dispatch o WHERE o.source=a.source_id AND o.slot=a.item-1)
         ON CONFLICT(kind,dedup) DO UPDATE SET version=version+1,state='pending',
             due_ms=excluded.due_ms,failures=0,error=NULL,receipt=NULL
-            WHERE assignment_outbox.target->>'consumer'='intake'",
+            WHERE assignment_outbox.target->>'consumer'=excluded.target->>'consumer'",
         params![id,now_ms()])?==1)
 }
 
@@ -34,10 +34,23 @@ pub(in crate::store::work) fn invalidate(db: &Connection, scope: Scope) -> Resul
         _ => db.query_row("SELECT max(seq) FROM assignments", [], |r| r.get(0))?,
     };
     let Some(upper) = upper else { return Ok(()) };
+    // Prioritize the small active set. Keyset pagination via the partial
+    // host index avoids scanning historic assignments before interrupting.
+    if db.prepare("SELECT 1 FROM assignment_hosts INDEXED BY assignment_active_host WHERE released_ms IS NULL LIMIT 1")?.exists([])?{
+        let active=json!({"consumer":CAPABILITY,"scope":scope,"active":true}).to_string();
+        db.execute("INSERT INTO assignment_outbox(kind,dedup,target,version,state,due_ms,cursor,upper_bound)
+            VALUES('advance',?1,?2,1,'pending',0,0,?3) ON CONFLICT(kind,dedup) DO UPDATE SET
+            version=version+1,target=excluded.target,state='pending',due_ms=0,cursor=0,
+            upper_bound=excluded.upper_bound,receipt=NULL,error=NULL,failures=0",
+            params![format!("active/{}",sha256_hex(&active)),active,upper])?;
+    }
     let target = json!({"consumer":"intake","scope":scope}).to_string();
     db.execute(
         "INSERT INTO assignment_outbox(kind,dedup,target,version,state,due_ms,cursor,upper_bound)
-        VALUES('advance',?1,?2,1,'pending',?3,0,?4) ON CONFLICT(kind,dedup) DO NOTHING",
+        VALUES('advance',?1,?2,1,'pending',?3,0,?4) ON CONFLICT(kind,dedup) DO UPDATE SET
+          version=version+1,target=excluded.target,state='pending',due_ms=excluded.due_ms,cursor=0,
+          upper_bound=excluded.upper_bound,receipt=NULL,error=NULL,failures=0
+          WHERE state!='pending' OR cursor!=0 OR upper_bound!=excluded.upper_bound",
         params![
             format!("range/{}", sha256_hex(&target)),
             target,
@@ -60,6 +73,36 @@ pub(super) fn expand(
 ) -> Result<bool> {
     let scope: Scope = serde_json::from_value(target["scope"].clone())
         .map_err(|_| Error::Conflict("invalid_assignment_scope".into()))?;
+    if target["active"] == true {
+        let mut q=db.prepare("SELECT assignment_id FROM assignment_hosts INDEXED BY assignment_active_host
+            WHERE released_ms IS NULL AND assignment_id>? AND purpose='manager_plan' ORDER BY assignment_id LIMIT ?")?;
+        let ids = q
+            .query_map(
+                params![target["after"].as_str().unwrap_or_default(), BATCH],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in &ids {
+            let r = facts::load(db, id)?;
+            let affected = match &scope {
+                Scope::Session(key) => r.authority["session"] == *key,
+                Scope::Project { uid, .. } => r.uid.as_ref() == Some(uid),
+                _ => true,
+            };
+            if affected {
+                planning::recheck(db, &r)?;
+            }
+        }
+        if ids.len() == BATCH as usize {
+            db.execute(
+                "UPDATE assignment_outbox SET target=json_set(target,'$.after',?)
+                WHERE kind='advance' AND dedup=? AND version=? AND state='pending'",
+                params![ids.last(), key, version],
+            )?;
+            return Ok(false);
+        }
+        return Ok(true);
+    }
     // Bound the *scan*, including tombstones and already dispatched rows.
     let (session, uid) = match &scope {
         Scope::Session(key) => (Some(key), None),
@@ -101,11 +144,8 @@ pub(super) fn expand(
 }
 
 pub(super) fn next(db: &Connection) -> Result<Option<i64>> {
-    Ok(db.query_row("SELECT due_ms FROM assignment_outbox WHERE kind='advance' AND state='pending' AND target->>'consumer'='intake'
+    Ok(db.query_row("SELECT due_ms FROM assignment_outbox WHERE kind='advance' AND state='pending' AND target->>'consumer' IN ('intake','manager_plan')
         ORDER BY due_ms,dedup LIMIT 1",[],|r|r.get(0)).optional()?)
 }
 
-// Kept off the daemon's dispatch surface until external actions are enabled.
-// Exercise the real SQL contract in an isolated mailbox in the meantime.
-#[cfg(test)]
 pub(super) mod delivery;

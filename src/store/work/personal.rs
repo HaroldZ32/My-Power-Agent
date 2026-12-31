@@ -244,7 +244,13 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
         None
     };
     turns.reverse();
+    if contact.address.role == "secretary" {
+        assignment::handoffs(db, &contact.address.identity, &mut turns)?;
+    }
     let mut view = json!({"peer":contact, "items":turns, "next":next});
+    if contact.address.role == "secretary" && before == i64::MAX {
+        view["assignment_alerts"] = assignment::alerts(db, &contact.address.identity)?;
+    }
     match profile::selected(db, &contact.address) {
         Ok((m, _)) => view["model"] = m,
         Err(e) => view["unavailable"] = json!(e.code()),
@@ -488,7 +494,7 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         body["dispatch_protocol"] = json!(2);
         if selected["origin"] == "secretary" {
             body["origin_node"] = json!(assignment::origin(db)?);
-            body["assignment_capability"] = json!("intake");
+            body["assignment_capability"] = json!(assignment::CAPABILITY);
             body["assignment_office"] = json!({"agent":office["agent"],"epoch":office["epoch"]});
         }
         let refs = requests::v2::goal_snapshot(db, &body)?;

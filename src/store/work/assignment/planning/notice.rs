@@ -1,0 +1,127 @@
+use super::*;
+
+pub(super) fn offline(db: &Connection, r: &Record, time: i64) -> Result<()> {
+    // Use an occurrence, independent of revision numbers. Two transitions
+    // in the same millisecond must still have different notification keys.
+    let epoch = r.ceiling["office"]["epoch"].as_i64().ok_or_else(stale)?;
+    let since:i64=db.query_row("UPDATE assignment_plans SET blocked_since_ms=coalesce(blocked_since_ms,
+        max(?1,1+coalesce((SELECT max(target->>'$.notify.version') FROM assignment_outbox
+        WHERE assignment_id=?2 AND kind='notify' AND target->>'$.notify.event'='manager_offline'),0)))
+        WHERE assignment_id=?2 AND purpose=?3 RETURNING blocked_since_ms",params![time,r.id,PURPOSE],|row|row.get(0))?;
+    let target = Target::Notify {
+        object: &epoch.to_string(),
+        event: "manager_offline",
+        version: since,
+        audience: &r.audience,
+    };
+    let key = delivery::register(db, &r.id, &target, time)?;
+    // A pause can win between registration and delivery. Only re-arm an
+    // occurrence that has never been delivered to the inbox.
+    db.execute(
+        "UPDATE assignment_outbox SET state='pending',receipt=NULL,due_ms=? WHERE kind='notify'
+        AND dedup=? AND state='done' AND receipt->>'inbox'=0",
+        params![time, key],
+    )?;
+    Ok(())
+}
+
+pub(super) fn restored(db: &Connection, id: &str) -> Result<()> {
+    db.execute("UPDATE assignment_plans SET blocked_since_ms=NULL WHERE assignment_id=? AND purpose=? AND blocked_since_ms IS NOT NULL",params![id,PURPOSE])?;
+    Ok(())
+}
+
+pub(super) fn eligible(db: &Connection, id: &str, target: &Value) -> Result<bool> {
+    let r = facts::load(db, id)?;
+    if target["audience"] != r.audience
+        || target["object"]
+            .as_str()
+            .and_then(|s| s.parse::<i64>().ok())
+            != r.ceiling["office"]["epoch"].as_i64()
+        || !r.visible(db, &r.audience)?
+        || route(db, &r, &r.facts(db)?)? != Some(Route::Offline)
+    {
+        return Ok(false);
+    }
+    Ok(db.prepare("SELECT 1 FROM assignment_plans WHERE assignment_id=? AND purpose=? AND blocked_since_ms=?")?
+        .exists(params![id,PURPOSE,target["version"].as_i64()])?)
+}
+
+// Only a durable delivery to the original authorized human constitutes a
+// notice. The event stream carries an invalidation, never the private goal.
+pub(in crate::store::work) fn alerts(db: &Connection, audience: &str) -> Result<Value> {
+    let mut stmt=db.prepare("SELECT o.assignment_id,o.target,o.dedup FROM assignment_plans p
+        JOIN assignment_outbox o ON o.assignment_id=p.assignment_id AND o.kind='notify' AND o.state='done'
+        JOIN assignments s ON s.id=o.assignment_id AND s.withdrawn_ms IS NULL
+        WHERE p.purpose=? AND o.target->>'$.notify.event'='manager_offline'
+        AND o.target->>'$.notify.version'=p.blocked_since_ms AND o.target->>'$.notify.audience'=?
+        AND o.receipt->>'inbox'=1 ORDER BY p.blocked_since_ms DESC,p.assignment_id LIMIT 8")?;
+    let mut rows = stmt.query(params![PURPOSE, audience])?;
+    let mut alerts = vec![];
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if eligible(db, &id, &stored_json(row.get(1)?)?["notify"])? {
+            let r = facts::load(db, &id)?;
+            alerts.push(json!({"notice_id":row.get::<_,String>(2)?,"assignment_ref":id,"revision":r.revision,
+                "project":r.project,"manager":r.ceiling["office"]["agent"],"reason":"manager_offline",
+                "options":["configure","wait","pause","request_direct_review"]}));
+        }
+    }
+    Ok(json!(alerts))
+}
+
+pub(in crate::store::work::assignment) fn project(
+    db: &Connection,
+    r: &Record,
+    f: &Facts,
+    entry: &mut Value,
+) -> Result<()> {
+    if r.ceiling["capability"] != CAPABILITY {
+        return Ok(());
+    }
+    if let Some(phase)=db.query_row("SELECT phase FROM assignment_hosts WHERE assignment_id=? AND purpose=? AND released_ms IS NULL",
+        params![r.id,PURPOSE],|row|row.get::<_,String>(0)).optional()?{
+        entry["host"]=json!(phase);
+    }
+    if r.withdrawn || r.order.is_some() {
+        return Ok(());
+    }
+    let route = route(db, r, f)?;
+    let Some((receipt, paused, failures, retry)) = db
+        .query_row(
+            "SELECT coalesce(a.receipt,'null'),p.paused,p.failures,p.retry_ms
+        FROM assignment_plans p LEFT JOIN assignment_attempts a USING(attempt_id)
+        WHERE p.assignment_id=? AND p.purpose=? AND p.revision=?",
+            params![r.id, PURPOSE, r.revision],
+            |row| {
+                Ok((
+                    stored_json(row.get(0)?)?,
+                    row.get::<_, bool>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    if receipt["accepted"] == true && route.is_some() {
+        entry["state"] = json!("accepted_by_manager");
+        entry["assigned_to"] = receipt["manager"].clone();
+        entry["blocked"] = receipt["gap"].clone();
+        entry["handoff"] = receipt;
+    } else if route == Some(Route::Manager) {
+        entry["state"] = json!(if paused {
+            "planning_paused"
+        } else {
+            "awaiting_manager"
+        });
+        entry["blocked"] = json!(if paused { "no_progress" } else { "planning" });
+        if failures > 0 {
+            entry["retry_ms"] = json!(retry);
+            entry["failures"] = json!(failures);
+            entry["resume_by_revision"] = json!(paused);
+        }
+    }
+    Ok(())
+}

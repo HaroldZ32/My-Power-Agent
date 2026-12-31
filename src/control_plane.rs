@@ -459,9 +459,12 @@ impl ControlPlaneHandle {
         while !*stop.borrow() {
             wake.borrow_and_update();
             let delay = match self.send_control(ControlCommand::AdvanceAssignment).await {
-                Ok(reply) => reply["due_ms"]
-                    .as_i64()
-                    .map(|due| due.saturating_sub(now_ms()).max(0) as u64),
+                Ok(reply) => {
+                    self.assignment_signal(&reply).await;
+                    reply["due_ms"]
+                        .as_i64()
+                        .map(|due| due.saturating_sub(now_ms()).max(0) as u64)
+                }
                 Err(_) if self.jobs.is_closed() => break,
                 Err(_) => Some(1_000),
             };

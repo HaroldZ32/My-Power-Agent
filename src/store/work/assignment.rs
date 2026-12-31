@@ -10,6 +10,13 @@ mod decide;
 mod facts;
 mod node;
 mod outbox;
+mod planning;
+
+pub(super) const CAPABILITY: &str = "manager_plan";
+fn supported(capability: &Value) -> bool {
+    matches!(capability.as_str(), Some("intake" | CAPABILITY))
+}
+pub(super) use planning::{alerts, runtime};
 mod tools;
 mod view;
 pub use tools::{assignment_tools, is_assignment_tool};
@@ -19,7 +26,7 @@ pub(super) use command::{can_intake, consumed_answer, execute, Input};
 pub(in crate::store) use node::install;
 pub(super) use node::origin;
 pub(super) use outbox::{invalidate, Scope};
-pub(super) use view::{check_evidence, page};
+pub(super) use view::{check_evidence, handoffs, page};
 
 #[cfg(test)]
 mod tests;
