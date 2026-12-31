@@ -781,6 +781,26 @@ fn handoff_receipt(result: &Value) -> Option<String> {
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
+fn close_handoff(
+    tx: &Transaction<'_>,
+    call: &Call<'_>,
+    out: &mut Value,
+    answer: String,
+) -> Result<()> {
+    // Commit the local receipt in the same transaction as the handoff. A late
+    // host exit, callback or restart must never replace it with an interruption.
+    let done = finish(
+        tx,
+        &json!({"action":"personal.finish","request_id":call.key(),
+        "attempt":call.turn["starts"],"answer":answer}),
+    )?;
+    if done["status"] != "done" {
+        return conflict("personal_turn_inactive");
+    }
+    out["handoff_finished"] = json!(true);
+    Ok(())
+}
+
 pub(in crate::store::work) fn tool_tx(
     tx: &Transaction<'_>,
     req: &Value,
@@ -903,12 +923,26 @@ pub(super) fn tool_inner(
                 args,
             )?
         };
-        return call
-            .record(
-                &json!({"kind":"assignment","view":"private_assignments"}),
-                result,
-            )
-            .map(ControlOutcome::plain);
+        let mut out = call.record(
+            &json!({"kind":"assignment","view":"private_assignments"}),
+            result,
+        )?;
+        // An earlier independent action still needs a complete host reply.
+        if call.tool == "assignment_create"
+            && req["finish_handoff"] == true
+            && t["resume_id"].is_null()
+            && !tx
+                .prepare(
+                    "SELECT 1 FROM chat_calls WHERE turn=? AND id<>?
+                AND tool NOT IN ('chat_lookup','assignment_read')",
+                )?
+                .exists(params![call.key(), call.id])?
+        {
+            if let Some(answer) = assignment::issuance::handoff_receipt(tx, &out)? {
+                close_handoff(tx, &call, &mut out, answer)?;
+            }
+        }
+        return Ok(ControlOutcome::plain(out));
     }
     if dismiss {
         return follow::propose(tx, &call, &origin);
@@ -988,17 +1022,7 @@ pub(super) fn tool_inner(
     out.value = call.record(&json!({"kind":"goal"}), result)?;
     if req["finish_handoff"] == true {
         if let Some(answer) = handoff_receipt(&out.value) {
-            // Commit the local receipt with the orders. A late host exit,
-            // callback or restart must never replace it with an interruption.
-            let done = finish(
-                tx,
-                &json!({"action":"personal.finish","request_id":call.key(),
-                "attempt":t["starts"],"answer":answer}),
-            )?;
-            if done["status"] != "done" {
-                return conflict("personal_turn_inactive");
-            }
-            out.value["handoff_finished"] = json!(true);
+            close_handoff(tx, &call, &mut out.value, answer)?;
         }
     }
     Ok(out)

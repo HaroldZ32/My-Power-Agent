@@ -527,3 +527,86 @@ fn assignment_one_off_goal_cannot_transfer_a_staffing_brief_or_upgrade_old_intak
         verify(&s);
     }
 }
+
+fn handoff(s: &mut Store, t: &Value, mode: &str) -> Value {
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let first = json!({"item":1,"goal":mint_random_hex(10).unwrap(),"project_ref":uid,
+        "intent":"execute","constraints":{"work_kind":"read_only"}});
+    let mut last = first.clone();
+    last["item"] = json!(2);
+    match mode {
+        "review" => last["constraints"]["review"] = json!("before_dispatch"),
+        "paused" => last["paused"] = json!(true),
+        "mixed" => last["intent"] = json!("record"),
+        "staff" => last["intent"] = json!("staff"),
+        "missing" => {
+            last.as_object_mut().unwrap().remove("project_ref");
+        }
+        "prior" => {
+            create(s, t, 3, false);
+        }
+        _ => {}
+    }
+    let args = if mode == "single" {
+        first
+    } else {
+        json!({"items":[first,last]})
+    };
+    let mut req = dispatch_v2::tool(t, &args);
+    req["tool"] = json!("assignment_create");
+    req["finish_handoff"] = json!(true);
+    s.secretary(&req).unwrap().value
+}
+
+#[test]
+fn assignment_final_handoff_survives_late_exit_before_manager_dispatch() {
+    for mode in ["single", "batch"] {
+        let (mut s, t) = lab(true, true);
+        let key = t["request_id"].as_str().unwrap();
+        let result = handoff(&mut s, &t, mode);
+        assert_eq!(result["handoff_finished"], true, "{result}");
+        let turn = receipt(&s.db, key).unwrap();
+        assert_eq!(turn["status"], "done");
+        let items = result["items"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_else(|| std::slice::from_ref(&result));
+        for item in items {
+            assert!(turn["answer"]
+                .as_str()
+                .unwrap()
+                .contains(item["assignment_ref"].as_str().unwrap()));
+        }
+        assert_eq!(count(&s, "SELECT count(*) FROM dispatch_items"), 0);
+        let late=finish(&s.db,&json!({"action":"personal.finish","request_id":key,"attempt":t["starts"],"reason":"service_interrupted","recovery":true})).unwrap();
+        assert_eq!(late["answer"], turn["answer"]);
+        recover(&s.db).unwrap();
+        assert_eq!(receipt(&s.db, key).unwrap()["answer"], turn["answer"]);
+        assert!(advance(&mut s));
+        for _ in items {
+            let a = ticket(&mut s);
+            tool(&mut s, &a, "manager_submit", &submit(&a)).unwrap();
+            phase(&mut s, "finish", &a).unwrap();
+            assert_eq!(phase(&mut s, "finish", &a).unwrap()["replay"], true);
+        }
+        assert_eq!(orders(&s) as usize, items.len());
+        verify(&s);
+    }
+}
+
+#[test]
+fn assignment_final_handoff_keeps_other_decisions_and_mixed_batches_open() {
+    for mode in [
+        "review", "paused", "mixed", "missing", "staff", "offline", "prior",
+    ] {
+        let (mut s, t) = lab(mode != "offline", true);
+        let result = handoff(&mut s, &t, mode);
+        assert!(result["handoff_finished"].is_null(), "{mode} {result}");
+        assert_eq!(
+            receipt(&s.db, t["request_id"].as_str().unwrap()).unwrap()["status"],
+            "generating"
+        );
+        assert_eq!(count(&s, "SELECT count(*) FROM dispatch_items"), 0);
+        verify(&s);
+    }
+}

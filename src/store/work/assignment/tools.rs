@@ -38,8 +38,11 @@ pub fn assignment_tools() -> Vec<Value> {
     let mut batch = item.clone();
     batch.as_object_mut().unwrap().remove("required");
     batch["properties"]["items"] = json!({"type":"array","minItems":1,"maxItems":16,"items":item});
-    batch["oneOf"] =
-        json!([{"required":["item","goal","intent"]},{"required":["items"],"maxProperties":1}]);
+    batch["properties"]["finish_handoff"] = json!({"type":"boolean","description":"Set on a final execution request for an existing team when no other response or action is due. A local registration receipt can end this turn. Results arrive separately."});
+    batch["oneOf"] = json!([
+        {"required":["item","goal","intent"],"not":{"required":["items"]}},
+        {"required":["items"],"additionalProperties":false,"properties":{"items":{},"finish_handoff":{}}}
+    ]);
     delta["properties"]["replace_sources"] = json!({"type":"boolean","description":"With explicit source_indices, replace the previous selection instead of appending. An empty selection detaches it."});
     delta["description"]=json!("Only fields that changed. Use the complete updated goal if changing it. Constraints merge by field.");
     let cancel = json!({"type":"object","additionalProperties":false,"properties":{
