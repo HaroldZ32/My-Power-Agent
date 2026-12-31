@@ -15,7 +15,7 @@ pub(in crate::store::work) struct Input<'a> {
 // composer. Only a plain question can clarify intake. A plan edit, seat
 // selection or dispatch-specific question belongs to its existing operation.
 pub(in crate::store::work) fn can_intake(db: &Connection, t: &Value) -> Result<bool> {
-    if t["assignment_capability"] != "intake" || t["staffing_resume"].is_object() {
+    if !supported(&t["assignment_capability"]) || t["staffing_resume"].is_object() {
         return Ok(false);
     }
     if t["resume_id"].is_null() {
@@ -438,6 +438,9 @@ impl Input<'_> {
             params![r.id,r.revision,kind,key,item,call_id,digest,field(self.turn,"origin_node")?,
                 json!(r.intent).as_str(),r.project,r.uid,r.goal,r.constraints.to_string(),json!(r.sources).to_string(),
                 json!(r.reviews).to_string(),r.authority.to_string(),r.authority["office"]["epoch"].as_i64(),r.paused,now_ms()])?;
+        if r.revision > 1 {
+            planning::revised(db, &r)?;
+        }
         if !outbox::register(db, &r.id)? {
             return conflict("assignment_registration_failed");
         }

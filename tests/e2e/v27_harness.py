@@ -34,6 +34,7 @@ SECRETARY = DIRECT | {
     "chat_project", "chat_delivery", "chat_briefing", "chat_governance",
 }
 CATALOGS = {
+    "planning_manager": {"whoami", "manager_submit"},
     "delegated_manager": {"whoami", "chat_lookup", "manager_submit"},
     "direct_manager": DIRECT,
     "manager_coordination": {"whoami", "manager_submit"},

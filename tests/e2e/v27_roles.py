@@ -250,6 +250,9 @@ async def exercise(args, report):
             assert (await current("project_info"))["project_name"] == "b"
             report["restart"] = True
             # A launch profile alone does not confer service authority.
+            async with session(lab, args, report, MEMBER, "planning_manager") as planner:
+                await planner("manager_submit", assignment_ref=nonce(), revision=1, decision="accept",
+                              denied="unknown_operation")
             async with session(lab, args, report, MEMBER, "delegated_manager") as manager:
                 await manager("manager_submit", operation_id=nonce(), assignee_ref=nonce(),
                               recommendation="as_requested", denied="unknown_operation")
@@ -262,7 +265,8 @@ async def exercise(args, report):
                                 denied="unknown_operation")
                 await secretary("chat_delivery", action="publish", project="a", method="github",
                                 item=1, branch=nonce(), pull_request=True, denied="unknown_operation")
-            for table in ("assignments", "assignment_revisions", "assignment_outbox", "delivery_orders", "delivery_publications", "git_operations", "goal_grants",
+            for table in ("assignments", "assignment_revisions", "assignment_outbox", "assignment_plans",
+                          "assignment_hosts", "assignment_attempts", "delivery_orders", "delivery_publications", "git_operations", "goal_grants",
                           "human_questions", "git_grants"):
                 assert records(lab, f"SELECT count(*) FROM {table}") == [(0,)]
             report.update(ungranted_service_calls_rejected=True, publications=0, whoami_match=True,

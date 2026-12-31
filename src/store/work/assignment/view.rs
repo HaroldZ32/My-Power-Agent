@@ -76,6 +76,7 @@ fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
         "review_required":f.review,"work_kind":r.constraints["work_kind"],"delivery":r.constraints["delivery"],
         "order_id":r.order,"leader":leader,"assigned_to":Value::Null,
         "effect":if r.order.is_some(){"issued"}else if r.withdrawn{"withdrawn"}else if r.revision==1{"registered"}else{"revised"}});
+    planning::project(db, r, &f, &mut entry)?;
     if detail {
         entry["goal"] = json!(r.goal);
         entry["constraints"] = r.constraints.clone();

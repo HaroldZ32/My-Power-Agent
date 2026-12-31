@@ -656,6 +656,13 @@ impl App {
                     );
                 }
             }
+            for alert in &self.personal.assignment_alerts {
+                sections.push(Section::new(format!("assignment/{}",text(&alert["notice_id"])),
+                    format!("{} · {} #{} · {}",visible(text(&alert["project"])),
+                        tr("Manager unavailable","经理暂不可用"),visible(text(&alert["manager"])),
+                        tr("Configure the manager in Settings, wait, pause this assignment, or request direct dispatch for review.",
+                           "可在设置中配置经理、继续等待、暂缓这项交办，或申请直派审批。")), Style::new().fg(GOLD)));
+            }
             for (req, state) in self.personal.outbox.rows(&self.personal.peer["address"]) {
                 let key = text(&req["request_id"]);
                 if self

@@ -159,9 +159,13 @@ impl HostConfig {
             Some("personal" | "personal_dispatch" | "direct_manager") => {
                 Some(ServiceRole::Personal)
             }
-            Some("manager" | "delegated_manager" | "manager_coordination" | "manager_issue") => {
-                Some(ServiceRole::Manager)
-            }
+            Some(
+                "manager"
+                | "delegated_manager"
+                | "planning_manager"
+                | "manager_coordination"
+                | "manager_issue",
+            ) => Some(ServiceRole::Manager),
             Some("meeting") => Some(ServiceRole::Meeting),
             _ => None,
         }

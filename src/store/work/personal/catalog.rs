@@ -66,7 +66,10 @@ pub fn personal_chat_tools(
     chat_tools_enabled: bool,
     chat_plans_enabled: bool,
 ) -> Vec<Value> {
-    if matches!(role, manager::DIRECT | manager::DELEGATED) {
+    if matches!(
+        role,
+        manager::DIRECT | manager::DELEGATED | manager::PLANNING
+    ) {
         return manager::tools(role, chat_tools_enabled, chat_plans_enabled);
     }
     if !matches!(

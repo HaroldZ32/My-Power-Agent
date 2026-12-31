@@ -10,6 +10,13 @@ mod decide;
 mod facts;
 mod node;
 mod outbox;
+mod planning;
+
+pub(super) const CAPABILITY: &str = "manager_plan";
+fn supported(capability: &Value) -> bool {
+    matches!(capability.as_str(), Some("intake" | CAPABILITY))
+}
+pub(super) use planning::{alerts, runtime};
 mod tools;
 mod view;
 pub use tools::{assignment_tools, is_assignment_tool};

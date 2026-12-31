@@ -752,6 +752,8 @@ impl Store {
             Some("inquiry.preview" | "inquiry.send" | "inquiry.recover")
         ) {
             inquiries::handle(&tx, req, self.capacity)?
+        } else if req["action"] == "assignment.runtime" {
+            ControlOutcome::plain(assignment::runtime(&tx, req)?)
         } else if req["action"] == "manager.queue" {
             personal::manager_queue::handle(&tx, req)?
         } else if matches!(

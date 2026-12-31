@@ -4,6 +4,8 @@ use super::*;
 use crate::orchestrator::{is_host_mode_off_env, ServiceRole};
 use tokio::sync::{broadcast::error::RecvError, watch};
 
+mod planning;
+
 fn enabled(ticket: &Value) -> bool {
     !is_host_mode_off_env()
         && (ticket["project_api"] == true
