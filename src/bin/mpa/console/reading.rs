@@ -69,7 +69,8 @@ where
     let mut pages = Vec::new();
     while let Some(before) = page["next"].as_i64().filter(|n| *n > last) {
         let mut prior = fetch(before).await?;
-        if prior["peer"]["address"] != page["peer"]["address"]
+        if prior["ok"] != page["ok"]
+            || prior["peer"]["address"] != page["peer"]["address"]
             || prior["view_epoch"] != page["view_epoch"]
             || prior["snapshot_seq"].as_u64() < page["snapshot_seq"].as_u64()
             || prior["next"].as_i64().is_some_and(|n| n >= before)

@@ -38,6 +38,14 @@ fn now() -> i64 {
 }
 
 impl Cursor {
+    pub(super) fn from_page(page: &Value) -> Result<Self> {
+        let mut cursor = Self::default();
+        if cursor.page(page, false) != Decision::Apply {
+            return Err("personal_view_expired".into());
+        }
+        Ok(cursor)
+    }
+
     fn page(&mut self, value: &Value, older: bool) -> Decision {
         let deadline = value["view_until_ms"].as_i64();
         if deadline.is_some_and(|end| end <= now()) {
@@ -283,11 +291,51 @@ mod tests {
         assert!(app.install_page(&a, false));
         let draft = mint_random_hex(12).unwrap();
         app.composer.draft.editor.multiline(&draft);
-        app.personal.switch(&b, &mut app.composer.draft);
-        assert!(app.install_page(&b, false));
+        let switch = |app: &mut App, page: &Value| {
+            app.personal
+                .switch(page, &page["peer"]["address"], &mut app.composer.draft)
+        };
+        switch(&mut app, &b).unwrap();
         assert!(app.composer.draft.editor.text.is_empty());
-        app.personal.switch(&a, &mut app.composer.draft);
+        let other = mint_random_hex(12).unwrap();
+        app.composer.draft.editor.multiline(&other);
+        switch(&mut app, &a).unwrap();
         assert_eq!(app.composer.draft.editor.text, draft);
+        let mut expired = b.clone();
+        expired["view_until_ms"] = json!(1);
+        assert!(switch(&mut app, &expired).is_err());
+        assert_eq!(app.composer.draft.editor.text, draft);
+        assert_eq!(app.personal.peer, a["peer"]);
+        switch(&mut app, &b).unwrap();
+        assert_eq!(app.composer.draft.editor.text, other);
+        assert_eq!(app.personal.peer, b["peer"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_misaddressed_refresh_erases_protected_content() {
+        for key in ["ok", "peer"] {
+            let mut app = App {
+                tab: Tab::Conversation,
+                ..Default::default()
+            };
+            let good = page("a", 1);
+            assert!(app.install_page(&good, false));
+            app.sync_personal_panel(false);
+            let mut bad = page("a", 2);
+            bad[key] = if key == "peer" {
+                json!({"address":{"identity":"other","role":"secretary"}})
+            } else {
+                json!(false)
+            };
+            let event = outbox::Event::Page(
+                app.personal.revision,
+                good["peer"]["address"].clone(),
+                Ok(bad),
+            );
+            assert!(app.outbox_event(event, &mut outbox::Jobs::new()).is_err());
+            assert!(app.personal.panel.is_none() && app.personal.turns.is_empty());
+            assert_eq!(app.personal.peer["address"], good["peer"]["address"]);
+        }
     }
 
     #[tokio::test]

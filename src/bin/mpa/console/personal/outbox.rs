@@ -569,9 +569,7 @@ impl App {
                     let mut page = client
                         .secretary(json!({"action":"personal.list","to":peer}))
                         .await?;
-                    if page["ok"] != true || page["peer"]["address"] != peer {
-                        return Err("personal_recipient_changed".into());
-                    }
+                    Thread::check_page(&page, &peer)?;
                     if let Some(last) = last {
                         reading::fill_interval(last, &mut page, |before| {
                             client.secretary(
@@ -603,7 +601,10 @@ impl App {
                     self.personal.outbox.invalidate();
                     return Ok(());
                 }
-                let page = match result {
+                let page = match result.and_then(|page| {
+                    Thread::check_page(&page, &peer)?;
+                    Ok(page)
+                }) {
                     Ok(page) => page,
                     Err(e) => {
                         self.reset_personal_view(false);

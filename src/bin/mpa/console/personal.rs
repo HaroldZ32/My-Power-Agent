@@ -121,7 +121,23 @@ impl Thread {
         format!("{role} · {name} #{}", text(&addr["id"]))
     }
 
-    fn switch(&mut self, page: &Value, draft: &mut Draft) {
+    fn check_page(page: &Value, expected: &Value) -> Result<()> {
+        let address = &page["peer"]["address"];
+        let matches = if expected.is_null() {
+            address["role"] == "secretary"
+        } else {
+            address == expected
+        };
+        if page["ok"] != true || text(&address["identity"]).is_empty() || !matches {
+            return Err("personal_recipient_changed".into());
+        }
+        Ok(())
+    }
+
+    fn switch(&mut self, page: &Value, expected: &Value, draft: &mut Draft) -> Result<()> {
+        Self::check_page(page, expected)?;
+        // A rejected or expired view must not move a draft to another address.
+        let cursor = snapshot::Cursor::from_page(page)?;
         let next = &page["peer"]["address"];
         if *next != self.peer["address"] {
             self.drafts
@@ -132,11 +148,13 @@ impl Thread {
         self.reading = reading::Viewport::default();
         self.binding = None;
         self.revision += 1;
-        self.cursor = snapshot::Cursor::default();
+        self.cursor = cursor;
         self.outbox.switched();
         self.panel = None;
         self.transfer_review = None;
         self.control_id = None;
+        self.set_page(page, false);
+        Ok(())
     }
 
     // Esc has a single target. A parked consultation must never capture the key
@@ -296,37 +314,14 @@ impl App {
     }
 
     pub(super) async fn load_personal(&mut self, client: &AdminClient, older: bool) -> Result<()> {
-        // Subscribe before reading so a quick reply cannot get lost.
-        if self.personal.stream.is_none() {
-            self.personal.stream = Some(client.subscribe_personal().await?);
-        }
-        let mut req = json!({"action":"personal.list","to":self.personal.peer["address"]});
-        if older {
-            let Some(before) = self.personal.next else {
-                return Ok(());
-            };
-            req["before"] = json!(before);
-        }
-        let mut page = match client.secretary(req).await {
-            Ok(page) => page,
+        let page = match self.read_personal_page(client, older).await {
+            Ok(Some(page)) => page,
+            Ok(None) => return Ok(()),
             Err(e) => {
                 self.reset_personal_view(false);
                 return Err(e);
             }
         };
-        if !older && page["peer"]["address"] == self.personal.peer["address"] {
-            self.personal.reading.fill_gap(&self.personal.turns, &mut page, |before| {
-                client.secretary(json!({"action":"personal.list","to":self.personal.peer["address"],"before":before}))
-            }).await?;
-        }
-        if page["ok"] != true
-            || !page["peer"]["address"].is_object()
-            || (self.personal.peer["address"].is_object()
-                && page["peer"]["address"] != self.personal.peer["address"])
-        {
-            self.reset_personal_view(false);
-            return Err("invalid_personal_page".into());
-        }
         if !self.install_page(&page, older) {
             return Ok(());
         }
@@ -336,6 +331,32 @@ impl App {
         }
         self.composer.disconnected = false;
         Ok(())
+    }
+
+    async fn read_personal_page(
+        &mut self,
+        client: &AdminClient,
+        older: bool,
+    ) -> Result<Option<Value>> {
+        // Subscribe before reading so a quick reply cannot get lost.
+        if self.personal.stream.is_none() {
+            self.personal.stream = Some(client.subscribe_personal().await?);
+        }
+        let mut req = json!({"action":"personal.list","to":self.personal.peer["address"]});
+        if older {
+            let Some(before) = self.personal.next else {
+                return Ok(None);
+            };
+            req["before"] = json!(before);
+        }
+        let mut page = client.secretary(req).await?;
+        Thread::check_page(&page, &self.personal.peer["address"])?;
+        if !older && page["peer"]["address"] == self.personal.peer["address"] {
+            self.personal.reading.fill_gap(&self.personal.turns, &mut page, |before| {
+                client.secretary(json!({"action":"personal.list","to":self.personal.peer["address"],"before":before}))
+            }).await?;
+        }
+        Ok(Some(page))
     }
 
     fn sync_personal_panel(&mut self, keep_focus: bool) {
@@ -712,16 +733,7 @@ impl App {
                 let page = client
                     .secretary(json!({"action":"personal.list","to":to}))
                     .await?;
-                if page["ok"] != true
-                    || !page["peer"]["address"].is_object()
-                    || (!to.is_null() && page["peer"]["address"] != to)
-                {
-                    return Err("personal_recipient_changed".into());
-                }
-                self.personal.switch(&page, &mut self.composer.draft);
-                if !self.install_page(&page, false) {
-                    return Ok(());
-                }
+                self.personal.switch(&page, &to, &mut self.composer.draft)?;
                 self.mark_personal_seen(&client).await?;
                 self.composer.disconnected = false;
                 self.notice.clear();
