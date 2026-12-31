@@ -1190,3 +1190,68 @@ fn final_handoff_keeps_partial_reviews_and_independent_work_open() {
     assert_eq!(receipt(&s.db, "p-root").unwrap()["status"], "generating");
     assert_eq!(count(&s.db, "order_dispatch"), 1);
 }
+
+#[test]
+fn dispatch_v2_readonly_write_grant_does_not_consume_the_item_on_validation_failure() {
+    let (mut s, t, spec) = setup();
+    let mut invalid = spec.clone();
+    invalid["write_scope"] = json!({"mode":"restricted","allow":["src"]});
+    let req = tool(&t, &invalid);
+    assert_eq!(
+        s.secretary(&req).unwrap_err().code(),
+        "read_only_goal_has_writes"
+    );
+    for name in [
+        "chat_calls",
+        "chat_requests",
+        "dispatch_call_items",
+        "dispatch_items",
+        "order_dispatch",
+    ] {
+        assert_eq!(count(&s.db, name), 0, "{name}");
+    }
+    let corrected = tool(&t, &spec);
+    let pending = s.secretary(&corrected).unwrap().value;
+    assert_eq!(pending["state"], "needs_review");
+    let clash = s.secretary(&req).unwrap().value;
+    assert_eq!(clash["reason"], "dispatch_item_changed");
+    assert_eq!(clash["operation_id"], pending["operation_id"]);
+    let done = approve_dispatch(&mut s, &pending);
+    assert!(done["goal"].is_string(), "{done}");
+    let replay = s.secretary(&corrected).unwrap().value;
+    assert_eq!(replay["goal"], done["goal"]);
+    assert_eq!(replay["replay"], true);
+    assert_eq!(count(&s.db, "order_dispatch"), 1);
+    assert_eq!(count(&s.db, "chat_requests"), 1);
+}
+
+#[test]
+fn dispatch_v2_readonly_write_grant_in_batch_cannot_leave_a_dangling_dependency() {
+    let (mut s, t, mut spec) = manager_setup();
+    spec.as_object_mut().unwrap().remove("action");
+    let mut parent = spec.clone();
+    parent["item"] = json!(2);
+    let mut child = spec.clone();
+    child["item"] = json!(1);
+    child["after"] = json!([{"item":2,"receipt":"submitted"}]);
+    let corrected = tool(&t, &json!({"action":"create","items":[child,parent]}));
+    let mut invalid = corrected.clone();
+    invalid["args"]["items"][1]["write_scope"] = json!({"mode":"restricted","allow":["src"]});
+    assert_eq!(
+        s.secretary(&invalid).unwrap_err().code(),
+        "read_only_goal_has_writes"
+    );
+    for name in [
+        "chat_calls",
+        "chat_requests",
+        "dispatch_call_items",
+        "dispatch_items",
+        "order_dispatch",
+    ] {
+        assert_eq!(count(&s.db, name), 0, "{name}");
+    }
+    let ok = s.secretary(&corrected).unwrap().value;
+    assert!(ok["items"][1]["goal"].is_string(), "{ok}");
+    assert_eq!(count(&s.db, "dispatch_call_items"), 2);
+    assert_eq!(count(&s.db, "order_dispatch"), 1);
+}

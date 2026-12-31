@@ -754,6 +754,11 @@ fn register(
     if !t["assignment_capability"].is_null() {
         return conflict("assignment_intake_required");
     }
+    // A read-only item with positive write paths is malformed. Reject
+    // the call transaction before reserving a new item. A sibling may
+    // already refer to this number, so none of the batch may survive
+    // the shape error. Earlier operations keep their replay checks.
+    spec.write_scope.check_work_kind(spec.work_kind)?;
     let operation = mint_random_hex(16)?;
     map_call(call, source, "root", spec.item, &operation)?;
     Ok(Ok(operation))

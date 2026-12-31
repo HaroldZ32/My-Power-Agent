@@ -34,7 +34,7 @@ fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
         &["mode"],
     );
     scope["type"] = json!(["object", "null"]);
-    scope["description"] = json!("Additional user limits on relative paths. Restricted requires an allow or exclude subtree. Omit when unspecified. Exclusions are inherited.");
+    scope["description"] = json!("Limits on writes only. For read_only omit this field and preserve the inspection scope in outcome. Restricted requires an allow or exclude subtree. Exclusions are inherited.");
     let mut properties = json!({
         "item":number(),"after":{"type":["array","null"],"items":dep},
         "outcome":text(),"work_kind":WorkKind::schema(),
@@ -47,7 +47,7 @@ fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
     properties["after"]["description"] =
         json!("Required receipts from registered operations or items in this batch.");
     properties["outcome"]["description"] = json!("Only the requested result for this item.");
-    properties["work_kind"]["description"] = json!("read_only requests a report or investigation without edits and omits write_scope. change requests modifications. Keep explicit file limits in write_scope.");
+    properties["work_kind"]["description"] = json!("read_only requests a report or investigation without edits. change requests modifications and uses write_scope for explicit write limits.");
     properties["dispatch"]["default"] = json!(Dispatch::Execute);
     properties["route"]["default"] = json!(Route::Appointed);
     properties["route"]["description"] = json!("Use appointed by default. Select leader only when the human explicitly requests direct dispatch.");

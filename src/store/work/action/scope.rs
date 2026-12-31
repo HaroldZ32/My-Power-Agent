@@ -128,6 +128,10 @@ impl WriteScope {
             (Mode::Unrestricted, false) => return invalid("conflicting_write_scope"),
             _ => (),
         }
+        self.check_work_kind(kind)
+    }
+
+    pub(in crate::store::work) fn check_work_kind(&self, kind: WorkKind) -> Result<()> {
         if kind == WorkKind::ReadOnly && !self.allow.is_empty() {
             return invalid("read_only_goal_has_writes");
         }
