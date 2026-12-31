@@ -170,3 +170,56 @@ fn dispatch_v2_office_ambiguous_profile_pins_its_revision() {
         }
     }
 }
+
+#[test]
+fn reviewed_leave_rechecks_the_appointment_after_the_turn_drops_rename_history() {
+    for changed in [false, true] {
+        let (mut s, t, _) = setup_v2(true);
+        let identity = address::person(&s.db, "8382").unwrap().address.identity;
+        let refs = json!({"people":[{"id":"8382","identity":identity,"renamed":true}]});
+        let key = field(&t, "request_id").unwrap();
+        s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.recent_references',json(?)) WHERE request_id=?",
+            params![refs.to_string(),key]).unwrap();
+        let mut req = tool(
+            &t,
+            &json!({"action":"leave","project":"delta","person":identity}),
+        );
+        req["tool"] = json!("chat_person");
+        let card = s.secretary(&req).unwrap().value;
+        assert_eq!(card["state"], "needs_review", "{card}");
+        let q = requests::get(&s.db, field(&card, "request").unwrap()).unwrap();
+        assert_eq!(q["effect"]["reference_diff"]["renamed"], true);
+        assert_eq!(q["effect"]["person"]["identity"], identity);
+        finish(
+            &s.db,
+            &json!({"action":"personal.finish","request_id":key,"attempt":t["starts"],
+            "answer":mint_random_hex(8).unwrap()}),
+        )
+        .unwrap();
+        assert!(receipt(&s.db, key).unwrap()["recent_references"].is_null());
+        assert_eq!(approve_dispatch(&mut s, &card)["state"], "executing");
+        if changed {
+            s.db.execute("UPDATE work_boards SET body=json_set(body,'$.appointments.8382',?) WHERE project='delta'",
+                [mint_random_hex(12).unwrap()]).unwrap();
+        }
+        let apply = json!({"action":"personal.perform","id":card["request"]});
+        let done = s.secretary(&apply).unwrap().value;
+        assert_eq!(
+            done["state"],
+            if changed { "obsolete" } else { "done" },
+            "{done}"
+        );
+        if !changed {
+            assert_eq!(s.secretary(&apply).unwrap().value["state"], "done");
+        }
+        let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
+        let b = Board::load(&s.db, &p).unwrap();
+        assert_eq!(b.appointments.contains_key("8382"), changed);
+        assert_eq!(b.leader.as_deref(), Some("8381"));
+        assert_eq!(
+            address::person(&s.db, "8382").unwrap().address.identity,
+            identity
+        );
+        assert!(receipt(&s.db, key).unwrap()["recent_references"].is_null());
+    }
+}
