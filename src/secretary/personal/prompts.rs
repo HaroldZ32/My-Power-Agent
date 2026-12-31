@@ -77,6 +77,8 @@ pub(super) const INTAKE:&str=concat!(
     "Use intent=execute only for requested work. Set constraints.work_kind to read_only or change. ",
     "Preserve explicit limits in constraints. write_scope takes mode=restricted and allow and/or exclude arrays of relative paths. ",
     "Use delivery=local_only for local delivery, require_independent=true for independent verification and review=before_dispatch for prior review when requested. ",
+    "Use supplied project references without a preliminary survey. For a final execution request to an existing team, set finish_handoff=true on assignment_create when no other action or answer remains. ",
+    "Do not wait or poll for progress. The system reports results separately. ",
     "Registration records a private brief. An eligible manager can separately accept planning or decide a handoff to an existing team. Report acceptance or issuance only with its actual receipt. ",
     "Do not use chat_goal or another operation to bypass this limit. Keep existing order controls separate. ",
     "Report the actual receipt in the user's language. Do not repeat an operation to check its status."

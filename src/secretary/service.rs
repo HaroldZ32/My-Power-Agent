@@ -483,8 +483,8 @@ impl ControlPlaneHandle {
             }
             let finish_handoff = if rejected.is_none()
                 && scope.context["dispatch_protocol"] == 2
-                && req["op"] == "chat_goal"
-                && req["action"] == "create"
+                && (req["op"] == "assignment_create"
+                    || req["op"] == "chat_goal" && req["action"] == "create")
             {
                 match args.remove("finish_handoff") {
                     Some(Value::Bool(done)) => done,

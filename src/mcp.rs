@@ -1970,6 +1970,20 @@ mod tests {
                 ] {
                     assert_eq!(offered.contains(&name), intake);
                 }
+                for tool in list.iter().filter(|t| {
+                    t["name"]
+                        .as_str()
+                        .is_some_and(agent_channel::store::is_assignment_tool)
+                }) {
+                    let fields = &tool["inputSchema"]["properties"];
+                    assert_eq!(
+                        fields["finish_handoff"]["type"] == "boolean",
+                        tool["name"] == "assignment_create"
+                    );
+                    assert!(fields["items"]["items"]["properties"]
+                        .get("finish_handoff")
+                        .is_none());
+                }
                 if let Some(goal) = list.iter().find(|t| t["name"] == "chat_goal") {
                     let desc = goal["description"].as_str().unwrap();
                     let schema = &goal["inputSchema"];

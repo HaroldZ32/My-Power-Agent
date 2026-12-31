@@ -119,15 +119,61 @@ pub(super) fn retire(db: &Connection, r: &Record) -> Result<()> {
         .retire_assignment(db, &r.id, r.revision, &r.operation)
 }
 
-pub(super) fn advance(db: &Connection, r: &Record, f: &Facts) -> Result<bool> {
+// A local registration receipt is safe only when the unchanged execution
+// batch can proceed without a question, review or another secretary action.
+// Never reserve, disclose or issue from this read path.
+pub(in crate::store::work) fn handoff_receipt(
+    db: &Connection,
+    result: &Value,
+) -> Result<Option<String>> {
+    let items = result["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(result));
+    let mut lines = Vec::new();
+    for item in items {
+        if item["state"] != "registered" {
+            return Ok(None);
+        }
+        let r = facts::load(db, field(item, "assignment_ref")?)?;
+        if item["revision"] != r.revision
+            || item["operation_id"] != r.operation
+            || r.dispatch.is_some()
+            || !r.reviews.is_empty()
+        {
+            return Ok(None);
+        }
+        let Some((_, limits)) = eligible(db, &r, &r.facts(db)?)? else {
+            return Ok(None);
+        };
+        if limits["create"]["review"] == "before_dispatch" {
+            return Ok(None);
+        }
+        lines.push(format!("{} · {}", item["item"], r.id));
+    }
+    Ok((!lines.is_empty()).then(|| {
+        format!(
+            "已登记，待经理决定 · Registered, awaiting manager decision\n{}",
+            lines.join("\n")
+        )
+    }))
+}
+
+fn eligible(db: &Connection, r: &Record, f: &Facts) -> Result<Option<(Binding, Value)>> {
     if route(r, f) != Some(Route::Manager) || f.flight != InFlight::None {
-        return Ok(false);
+        return Ok(None);
     }
     let b = binding(db, r)?;
-    let limits = match proposal(db, r, &b) {
-        Ok(limits) => limits,
-        Err(Error::Conflict(_) | Error::Request(_) | Error::NotFound(_)) => return Ok(false),
-        Err(e) => return Err(e),
+    match proposal(db, r, &b) {
+        Ok(limits) => Ok(Some((b, limits))),
+        Err(Error::Conflict(_) | Error::Request(_) | Error::NotFound(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+pub(super) fn advance(db: &Connection, r: &Record, f: &Facts) -> Result<bool> {
+    let Some((b, limits)) = eligible(db, r, f)? else {
+        return Ok(false);
     };
     let attempt = mint_random_hex(16)?;
     if !b
