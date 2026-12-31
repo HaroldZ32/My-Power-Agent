@@ -368,6 +368,13 @@ pub(in crate::store::work::personal::requests) fn native_args(call: &Call<'_>) -
     if input.insert("project".to_owned(), json!(name)).is_some() {
         return invalid("unexpected_project");
     }
+    // Reject out-of-variant fields here, before native model-setting
+    // validation. Never strip a constraint to make a proposal fit.
+    if input.keys().any(|key| {
+        !matches!(key.as_str(), "action" | "project" | "note") && !fields.contains(&key.as_str())
+    }) {
+        return invalid("invalid_order_control_fields");
+    }
     if fields.contains(&"order") && !board.orders.iter().any(|o| call.args["order"] == o.id) {
         return conflict("unknown_order");
     }

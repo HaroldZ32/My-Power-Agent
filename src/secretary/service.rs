@@ -569,6 +569,12 @@ impl ControlPlaneHandle {
                         "choice_conflict"=>"Keep the approved constraints and selected candidate_ref and choice_list_version. Ask for a missing choice with chat_question.",
                         _=>"Use only the current staffing draft and project. Check the draft revision and correct the rejected fields."
                     });
+                } else if e.code()=="invalid_order_control_fields" && req["op"]=="chat_order"
+                    && scope.role == ServiceRole::Secretary {
+                    if let Some(fields)=progress::order_control_fields(&args["action"]) {
+                        err["allowed_fields"]=json!(fields);
+                        err["recovery_hint"]=json!("Use only the listed fields for this action. Use board_version from project progress. Preserve every requested constraint. If unsupported, explain the limitation instead of dropping it.");
+                    }
                 } else if e.code()=="missing_dispatch" {
                     err["recovery_hint"]=json!("Set dispatch on each goal. hold creates a paused order, execute permits work, register creates a draft. Review controls approval before creation, not release.");
                 } else if let Some(hint)=progress::intake_hint(req["op"].as_str().unwrap_or_default(),e.code()){

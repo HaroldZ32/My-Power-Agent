@@ -526,3 +526,53 @@ fn dispatch_v2_governance_keeps_content_and_protects_knowledge_paths() {
     assert_eq!(reply["items"][0]["entry"]["content"], entry["content"]);
 }
 mod control;
+
+#[test]
+fn dispatch_v2_reviewed_order_revise_rejects_extra_fields_before_one_approval() {
+    let (mut s, t, spec) = setup();
+    let order = reviewed_goal(&mut s, &tool(&t, &spec))["goal"].clone();
+    let board = |s: &Store| {
+        Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "delta").unwrap().unwrap(),
+        )
+        .unwrap()
+    };
+    let base = board(&s);
+    let index = base.index(order.as_str().unwrap()).unwrap();
+    let acceptance = mint_random_hex(16).unwrap();
+    let mut req = tool(
+        &t,
+        &json!({"action":"revise","project_ref":spec["project_ref"],
+       "order_id":order,"board_version":base.version,"acceptance":acceptance}),
+    );
+    req["tool"] = json!("chat_order");
+    let before = count(&s.db, "chat_requests");
+    for (key, value) in [
+        ("revision", json!(1)),
+        ("scope", json!(mint_random_hex(16).unwrap())),
+        ("automatic", json!(true)),
+    ] {
+        let mut bad = req.clone();
+        bad["args"][key] = value;
+        assert_eq!(
+            s.secretary(&bad).unwrap_err().code(),
+            "invalid_order_control_fields"
+        );
+    }
+    assert_eq!(count(&s.db, "chat_requests"), before);
+    let card = s.secretary(&req).unwrap().value;
+    assert_eq!(card["state"], "needs_review", "{card}");
+    assert_eq!(board(&s).version, base.version);
+    do_review(&mut s, &card, Value::Null);
+    let updated = board(&s);
+    assert_eq!(updated.orders[index].acceptance, acceptance);
+    assert_eq!(updated.orders[index].outcome, base.orders[index].outcome);
+    assert_eq!(updated.orders[index].scope, base.orders[index].scope);
+    assert!(updated.orders[index].run.is_none());
+    let replay = s.secretary(&req).unwrap().value;
+    assert_eq!(replay["request"], card["request"]);
+    assert_eq!(replay["replay"], true);
+    assert_eq!(replay["state"], "done");
+    assert_eq!(board(&s).version, updated.version);
+}
