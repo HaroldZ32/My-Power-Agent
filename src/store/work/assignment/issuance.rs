@@ -91,8 +91,31 @@ fn proposal(db: &Connection, r: &Record, b: &Binding) -> Result<Value> {
 }
 
 pub(super) fn retire(db: &Connection, r: &Record) -> Result<()> {
-    binding(db, r)?
-        .item()
+    // Retiring a known, ineffective attempt revokes authority. Loss of
+    // the original host or cancellation of its turn must not prevent it.
+    // Still require the exact sealed assignment, item and operation. The
+    // item writer separately excludes unknown results and existing roots.
+    let b = db
+        .query_row(
+            "SELECT a.bound_uid,a.source_id,a.item-1 FROM assignments a
+        JOIN dispatch_call_items m ON m.assignment_ref=a.id AND m.source_id=a.source_id
+          AND m.item=a.item AND m.operation_id=a.operation_id AND m.protocol=3 AND m.op_kind='root'
+        JOIN dispatch_sources s ON s.id=a.source_id AND s.sealed=1 AND s.request=a.origin_turn
+          AND s.issuer=a.issuer AND s.device=a.device AND s.audience=a.audience
+        WHERE a.id=? AND a.revision=? AND a.operation_id=? AND a.bound_uid=?
+          AND a.withdrawn_ms IS NULL AND a.issuer='0' AND a.device='local'",
+            params![r.id, r.revision, r.operation, r.uid],
+            |row| {
+                Ok(Binding {
+                    uid: row.get(0)?,
+                    source: row.get(1)?,
+                    slot: row.get::<_, i64>(2)? as u64,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(stale)?;
+    b.item()
         .retire_assignment(db, &r.id, r.revision, &r.operation)
 }
 

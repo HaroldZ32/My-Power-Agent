@@ -458,3 +458,72 @@ fn assignment_manager_reply_survives_pause_between_send_and_submit() {
     );
     verify(&s);
 }
+
+#[test]
+fn assignment_abandoned_sources_permit_retirement_but_never_issue() {
+    for change in ["cancel", "move"] {
+        for withdraw in [false, true] {
+            let (mut s, t) = lab(true, true);
+            let rec = create(&mut s, &t, 1, false);
+            assert!(advance(&mut s));
+            let old = ticket(&mut s);
+            if change == "move" {
+                s.db.execute(
+                    "UPDATE temp.assignment_installation SET node=?",
+                    [mint_random_hex(16).unwrap()],
+                )
+                .unwrap();
+            }
+            let later = next(&mut s, &t);
+            if change == "cancel" {
+                s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.reason','cancelled') WHERE request_id=?",[t["request_id"].as_str().unwrap()]).unwrap();
+            }
+            let out = edit(&mut s, &later, &rec, withdraw).unwrap();
+            assert_eq!(out["revision"], 2);
+            assert_eq!(out["operation_id"], rec["operation_id"]);
+            assert!(tool(&mut s, &old, "manager_submit", &submit(&old)).is_err());
+            assert!(!advance(&mut s));
+            assert_eq!(count(&s,"SELECT count(*) FROM dispatch_attempts WHERE action='manager' AND state='cancelled'"),1);
+            assert_eq!(orders(&s), 0);
+            verify(&s);
+        }
+    }
+}
+
+#[test]
+fn assignment_one_off_goal_cannot_transfer_a_staffing_brief_or_upgrade_old_intake() {
+    for capability in ["manager_plan", "intake", assignment::CAPABILITY] {
+        let (mut s, t) = lab(true, false);
+        let uid = knowledge::uid(&s.db, "delta").unwrap();
+        let mut req = dispatch_v2::tool(
+            &t,
+            &json!({"item":1,"goal":mint_random_hex(12).unwrap(),"intent":"staff"}),
+        );
+        req["tool"] = json!("assignment_create");
+        s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.assignment_capability',?) WHERE request_id=?",
+            params![capability,t["request_id"].as_str()]).unwrap();
+        let rec = s.secretary(&req).unwrap().value;
+        let later = next(&mut s, &t);
+        let mut binding = dispatch_v2::tool(
+            &later,
+            &json!({"item":1,"assignment_ref":rec["assignment_ref"],
+            "expected_revision":1,"changes":{"project_ref":uid}}),
+        );
+        binding["tool"] = json!("assignment_revise");
+        let result = s.secretary(&binding);
+        let current = capability == assignment::CAPABILITY;
+        if current {
+            assert_eq!(result.unwrap().value["revision"], 2);
+        } else {
+            assert_eq!(result.unwrap_err().code(), "assignment_project_unavailable");
+        }
+        let detail = view(&mut s, &rec);
+        assert_eq!(detail["revision"], if current { 2 } else { 1 });
+        assert!(detail["leader"].is_null());
+        assert!(!advance(&mut s));
+        assert_eq!(count(&s, "SELECT count(*) FROM assignment_plans"), 0);
+        assert_eq!(count(&s, "SELECT count(*) FROM dispatch_items"), 0);
+        assert_eq!(orders(&s), 0);
+        verify(&s);
+    }
+}

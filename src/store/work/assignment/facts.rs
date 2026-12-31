@@ -168,6 +168,20 @@ impl Record {
                 original["leader"] != *id || original["appointment"] != *term
             });
         let local = origin(db)?;
+        if self.ceiling["capability"] == CAPABILITY {
+            authorized &= db
+                .prepare(
+                    "SELECT 1 FROM assignment_revisions r
+                JOIN personal_turns t ON t.request_id=r.turn AND t.identity=?1
+                WHERE r.assignment_id=?2 AND r.revision IN (1,?3) AND r.origin_node=?4
+                  AND t.body->>'reason' IS NOT 'cancelled' AND t.body->>'cancelling' IS NOT 1
+                GROUP BY r.assignment_id HAVING count(*)=CASE WHEN ?3=1 THEN 1 ELSE 2 END",
+                )?
+                .exists(params![self.audience, self.id, self.revision, local])?;
+            if self.directory_only() && (self.intent == Intent::Staff || self.needs_appointment) {
+                authorized = false;
+            }
+        }
         Ok(Facts {
             intent: self.intent,
             root: self.order.is_some(),

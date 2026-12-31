@@ -26,6 +26,7 @@ fn route(db: &Connection, r: &Record, f: &Facts) -> Result<Option<Route>> {
         r.ceiling["capability"].as_str(),
         Some("manager_plan" | CAPABILITY)
     ) || r.authority["capability"] != r.ceiling["capability"]
+        || r.directory_only()
         || r.constraints["route"] == "leader"
         || !r.sources.is_empty()
     {

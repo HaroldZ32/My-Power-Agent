@@ -184,6 +184,7 @@ impl Input<'_> {
                 .filter(|p| {
                     p["goal_only"] != true
                         || self.turn["assignment_capability"] == CAPABILITY
+                            && r.authority["capability"] == CAPABILITY
                             && self.turn["business_reads"] == true
                 })
                 .find(|p| p["project_ref"] == id)
@@ -216,6 +217,13 @@ impl Input<'_> {
                     )
                     .optional()?
                 };
+                // A later one-off reference cannot convert a previously
+                // privileged project into a standing grant or hide the brief.
+                if frozen["goal_only"] == true
+                    && prior.as_ref().is_some_and(|p| p["goal_only"] != true)
+                {
+                    return conflict("assignment_project_unavailable");
+                }
                 r.needs_appointment = prior
                     .as_ref()
                     .is_none_or(|p| !p["leader"].is_string() || !p["appointment"].is_string());
