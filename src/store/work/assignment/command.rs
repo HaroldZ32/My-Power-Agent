@@ -500,7 +500,6 @@ fn receipt(r: &Record, op: &str, revision: i64, item: i64, kind: &str, intent: V
     }
     if r.revision == revision
         && r.ceiling["capability"] == CAPABILITY
-        && r.project.is_some()
         && r.uid.is_none()
         && r.creation.is_none()
         && !r.withdrawn
@@ -508,8 +507,14 @@ fn receipt(r: &Record, op: &str, revision: i64, item: i64, kind: &str, intent: V
         && r.intent != Intent::Record
         && r.order.is_none()
     {
-        reply["next"] = json!({"tool":"chat_project","action":"create","project":r.project,
-            "assignment_ref":r.id,"expected_revision":revision,"approval_required":true});
+        if let Some(project) = &r.project {
+            reply["next"] = json!({"tool":"chat_project","action":"create","project":project,
+                "assignment_ref":r.id,"expected_revision":revision,"approval_required":true});
+        } else {
+            reply["blocked"] = json!(Block::ProjectRequired);
+            reply["next"] = json!({"tool":"assignment_revise","assignment_ref":r.id,
+                "expected_revision":revision,"clarify_if_missing":"chat_question"});
+        }
     }
     reply
 }
