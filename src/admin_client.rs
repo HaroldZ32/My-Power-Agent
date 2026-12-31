@@ -192,6 +192,7 @@ pub struct AdminClient {
     transport: Transport,
     concurrent_probes: Arc<AtomicBool>,
     service_wait: Option<watch::Sender<bool>>,
+    ordered_views: bool,
 }
 
 // An interrupted request can be dropped mid-await. Resume the client's
@@ -334,6 +335,7 @@ impl AdminClient {
         Ok(Self {
             concurrent_probes: Default::default(),
             service_wait: None,
+            ordered_views: false,
             transport: Transport::Http {
                 base_url,
                 token: token.filter(|t| !t.trim().is_empty()),
@@ -347,6 +349,7 @@ impl AdminClient {
         Self {
             concurrent_probes: Default::default(),
             service_wait: None,
+            ordered_views: false,
             transport: Transport::Unix { socket_path },
         }
     }
@@ -516,6 +519,7 @@ impl AdminClient {
         Ok(Self {
             concurrent_probes: Default::default(),
             service_wait: None,
+            ordered_views: false,
             transport: Transport::Standalone {
                 router,
                 _storage: std::sync::Arc::new(storage),
@@ -660,6 +664,14 @@ impl AdminClient {
                     connect.await
                 }
                 .map_err(|e| format!("failed to connect to {}: {e}", socket_path.display()))?;
+                // Negotiate metadata outside business arguments, fingerprints
+                // and probe keys. Older daemons ignore these query fields.
+                let path = match (self.ordered_views, path) {
+                    (true, "/api/v1/direct") => "/api/v1/direct?ordered=1",
+                    (true, "/api/v1/contacts") => "/api/v1/contacts?ordered=1",
+                    (true, "/api/v1/conversation") => "/api/v1/conversation?ordered=1",
+                    _ => path,
+                };
                 Self::send_unix(stream, method, path, body, header).await
             }
             Transport::Standalone { router, .. } => {
@@ -1315,6 +1327,15 @@ impl AdminClient {
     pub async fn subscribe_briefings(&self) -> Result<ProjectEventStream, String> {
         self.event_stream("/api/v1/secretary/briefings/events".into())
             .await
+    }
+
+    pub fn ordered_views(mut self) -> Self {
+        self.ordered_views = true;
+        self
+    }
+
+    pub async fn subscribe_views(&self) -> Result<ProjectEventStream, String> {
+        self.event_stream("/api/v1/personal/views".into()).await
     }
 
     pub async fn subscribe_personal(&self) -> Result<ProjectEventStream, String> {

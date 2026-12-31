@@ -32,6 +32,16 @@ struct Page {
 }
 
 impl Navigation {
+    pub(super) fn invalidate(&mut self) {
+        self.back.clear();
+        self.positions = Default::default();
+        self.stream = None;
+        self.seq = 0;
+        if let Some(origin) = &mut self.origin {
+            origin.disconnect_views();
+        }
+    }
+
     pub(super) fn reset_conversation(&mut self) {
         self.positions[0] = Position::default();
     }

@@ -1,158 +1,11 @@
-//! One cursor for the currently authorized local conversation. Switching
-//! addresses drops the old view. An epoch is opaque, never a sortable ID.
 use super::*;
-
-#[derive(Default)]
-pub(super) struct Cursor {
-    epoch: Option<String>,
-    floor: u64,
-    displayed: Option<(u64, String)>,
-    legacy: bool,
-    blocked: bool,
-    deadline: Option<i64>,
-}
-
-#[derive(PartialEq, Debug)]
-enum Decision {
-    Apply,
-    Ignore,
-    Read,
-    Reset,
-}
-
-fn stamp(value: &Value) -> Option<(&str, u64)> {
-    let epoch = value["view_epoch"].as_str().filter(|v| !v.is_empty())?;
-    let seq = value["snapshot_seq"].as_u64().filter(|v| *v > 0)?;
-    Some((epoch, seq))
-}
-
-fn unmarked(value: &Value) -> bool {
-    value.get("view_epoch").is_none() && value.get("snapshot_seq").is_none()
-}
-
-fn now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
-
-impl Cursor {
-    pub(super) fn from_page(page: &Value) -> Result<Self> {
-        let mut cursor = Self::default();
-        if cursor.page(page, false) != Decision::Apply {
-            return Err("personal_view_expired".into());
-        }
-        Ok(cursor)
-    }
-
-    fn page(&mut self, value: &Value, older: bool) -> Decision {
-        let deadline = value["view_until_ms"].as_i64();
-        if deadline.is_some_and(|end| end <= now()) {
-            return Decision::Reset;
-        }
-        let Some((epoch, seq)) = stamp(value) else {
-            if !unmarked(value) || self.epoch.is_some() || (older && !self.legacy) {
-                return Decision::Reset;
-            }
-            self.legacy = true;
-            self.blocked = false;
-            return Decision::Apply;
-        };
-        if self.legacy || self.epoch.as_deref().is_some_and(|e| e != epoch) {
-            return Decision::Reset;
-        }
-        if older {
-            // A history fetch cannot establish a session, move the
-            // current cursor, or provide a replacement approval list.
-            return if self.displayed.is_some() && seq >= self.floor {
-                Decision::Apply
-            } else {
-                Decision::Ignore
-            };
-        }
-        if let Some((shown, digest)) = &self.displayed {
-            if *shown == seq {
-                return if sha256_hex(&value.to_string()) == *digest {
-                    Decision::Ignore
-                } else {
-                    Decision::Reset
-                };
-            }
-        }
-        if seq < self.floor {
-            return if self
-                .displayed
-                .as_ref()
-                .is_some_and(|(seen, _)| *seen >= self.floor)
-            {
-                Decision::Ignore
-            } else {
-                Decision::Read
-            };
-        }
-        self.epoch = Some(epoch.into());
-        self.displayed = Some((seq, sha256_hex(&value.to_string())));
-        self.floor = seq;
-        self.blocked = false;
-        self.deadline = deadline;
-        Decision::Apply
-    }
-
-    fn changed(&mut self, event: &Value) -> Decision {
-        if event["reset"] == true {
-            return Decision::Reset;
-        }
-        let Some((epoch, seq)) = stamp(event) else {
-            return if self.legacy || !unmarked(event) {
-                Decision::Reset
-            } else {
-                Decision::Read
-            };
-        };
-        if self.epoch.as_deref() != Some(epoch) {
-            return Decision::Reset;
-        }
-        if seq <= self.floor && event["refresh"] != true {
-            return Decision::Ignore;
-        }
-        self.floor = self.floor.max(seq);
-        Decision::Read
-    }
-
-    // A receipt can settle a durable outbox entry even after navigation.
-    // Only a full authorized read may establish a new display context.
-    pub(super) fn receipt(&mut self, item: &Value) -> bool {
-        if self.blocked || self.expired() {
-            return false;
-        }
-        let Some((epoch, seq)) = stamp(item) else {
-            return self.epoch.is_none() && unmarked(item);
-        };
-        if self.epoch.as_deref() != Some(epoch) {
-            return false;
-        }
-        self.floor = self.floor.max(seq);
-        self.displayed.as_ref().is_some_and(|(n, _)| seq > *n)
-    }
-
-    pub(super) fn ordered(&self) -> bool {
-        self.epoch.is_some()
-    }
-
-    pub(super) fn expired(&self) -> bool {
-        self.deadline.is_some_and(|d| d <= now())
-    }
-}
+use crate::console::snapshot::{now, Cursor, Decision};
 
 impl App {
     pub(in crate::console) fn reset_personal_view(&mut self, reload: bool) {
         let thread = &mut self.personal;
         thread.revision += 1;
-        thread.cursor = Cursor {
-            blocked: true,
-            ..Default::default()
-        };
+        thread.cursor = Cursor::blocked(None);
         thread.outbox.suspend(reload);
         // A board write also rotates the home epoch. Keep only an opaque
         // lookup key. The receipt and new page must both pass live checks.
@@ -195,10 +48,7 @@ impl App {
                 self.reset_personal_view(true);
                 // A hint may fence older responses, never grant display
                 // access. Only the new full list unblocks the view.
-                if let Some((epoch, seq)) = stamp(event) {
-                    self.personal.cursor.epoch = Some(epoch.to_owned());
-                    self.personal.cursor.floor = seq;
-                }
+                self.personal.cursor = Cursor::blocked(Some(event));
             }
             _ => {}
         }

@@ -402,6 +402,7 @@ fn build_router_inner(
         .route("/api/v1/direct", post(direct_request))
         .route("/api/v1/direct/events", get(direct_events))
         .route("/api/v1/personal/events", get(personal_events))
+        .route("/api/v1/personal/views", get(local_view_events))
         .route("/api/v1/secretary/briefings/events", get(briefing_events))
         .route("/api/v1/director", post(director_request))
         .route("/api/v1/secretary",post(secretary_request))
@@ -1592,8 +1593,60 @@ fn private_signal(state: AdminState, kind: &'static str) -> Result<Response, Api
         .into_response())
 }
 
+// A view stamp belongs to the delivery of a response. Preserve the original
+// shape (including exact replay equality) for unmodified API consumers.
+#[derive(Deserialize)]
+struct LocalView {
+    ordered: Option<u8>,
+}
+
+impl LocalView {
+    fn response(&self, mut value: Value, local: bool) -> Json<Value> {
+        if !local || self.ordered != Some(1) {
+            if let Some(map) = value.as_object_mut() {
+                map.remove("view_epoch");
+                map.remove("snapshot_seq");
+            }
+        }
+        Json(with_ok(value))
+    }
+}
+
+// No user text or business data on the shared invalidation channel.
+async fn local_view_events(State(state): State<AdminState>) -> Result<Response, ApiError> {
+    use futures_util::StreamExt;
+    if state.mode != "live-unix" || state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("personal_local_only".into()).into());
+    }
+    let views = require_control(&state)?.event_bus().subscribe_home();
+    let stream = futures_util::stream::unfold(
+        (views, state.shutdown),
+        |(mut views, mut shutdown)| async move {
+            tokio::select! {
+                _=wait_for_shutdown(&mut shutdown)=>return None,
+                change=views.changed()=>change.ok()?,
+            }
+            let data = json!({"kind":"view_changed","seq":0,"project_name":"",
+                "timestamp_ms":crate::orchestrator::now_ms(),"payload":views.borrow_and_update().clone()});
+            Some((
+                Ok::<_, Infallible>(
+                    Event::default()
+                        .event("view_changed")
+                        .data(data.to_string()),
+                ),
+                (views, shutdown),
+            ))
+        },
+    );
+    let hello = futures_util::stream::once(async { Ok(Event::default().comment("connected")) });
+    Ok(Sse::new(hello.chain(stream))
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
 async fn direct_request(
     State(state): State<AdminState>,
+    Query(view): Query<LocalView>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     if state.mode != "live-unix" || state.bearer_token.is_some() {
@@ -1602,11 +1655,12 @@ async fn direct_request(
     let result = require_control(&state)?
         .work(crate::store::WorkCommand::Direct { request })
         .await?;
-    Ok(Json(with_ok(result)))
+    Ok(view.response(result, true))
 }
 
 async fn contacts_request(
     State(state): State<AdminState>,
+    Query(view): Query<LocalView>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     if state.mode != "live-unix" || state.bearer_token.is_some() {
@@ -1615,7 +1669,7 @@ async fn contacts_request(
     let result = require_control(&state)?
         .work(crate::store::WorkCommand::Contacts { request })
         .await?;
-    Ok(Json(with_ok(result)))
+    Ok(view.response(result, true))
 }
 
 async fn people_request(
