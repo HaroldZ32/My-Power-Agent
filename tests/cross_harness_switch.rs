@@ -4863,6 +4863,16 @@ async fn paused_appointments_start_only_on_resume_and_never_after_stop() {
     h.cp.set_project_status(project, "paused").await.unwrap();
     h.cp.set_project_status(project, "active").await.unwrap();
     assert_eq!(ctrl.start_host_attempts.lock().unwrap().len(), 1);
+    // A runtime change is not a restart, even in an active project
+    // and with a registered harness override.
+    let switched =
+        h.cp.switch_agent("2", Some(HarnessKind::Codex), None, None)
+            .await
+            .unwrap();
+    assert_eq!(switched.harness.as_deref(), Some("codex"));
+    assert_eq!(switched.lifecycle_status, "stopped");
+    assert!(switched.host_session_id.is_none() && switched.pid.is_none());
+    assert_eq!(ctrl.start_host_attempts.lock().unwrap().len(), 1);
     let started = h.cp.restart_agent("2").await.unwrap();
     assert!(started.host_session_id.is_some());
     assert_eq!(ctrl.start_host_attempts.lock().unwrap().len(), 2);

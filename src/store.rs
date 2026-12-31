@@ -5422,14 +5422,13 @@ impl Store {
         let was_stopped = existing.lifecycle_status == "stopped";
         // Changing model configuration must not turn a manual stop into
         // permission for a later project resume to start a host.
-        let next_status = if proj.status == "paused" {
-            if was_degraded_or_failed {
-                "paused".to_owned()
+        let next_status = if was_degraded_or_failed {
+            if proj.status == "paused" {
+                "paused"
             } else {
-                existing.lifecycle_status.clone()
+                "idle"
             }
-        } else if was_degraded_or_failed || was_stopped {
-            "idle".to_owned()
+            .to_owned()
         } else {
             existing.lifecycle_status.clone()
         };

@@ -225,7 +225,7 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
             lines.push(
                 if imp["status"] == "stopped" {
                     tr("  Changes configuration only · a manually stopped host needs an explicit restart",
-                       "  仅更新配置 · 手动停止的宿主须明确重启，恢复项目时不会启动")
+                       "  仅更新配置 · 保持手动停止，须明确重启宿主")
                 } else if e["target"]["status"] == "paused" {
                     tr(
                         "  Paused project · changes the runtime and defers startup until resume",
