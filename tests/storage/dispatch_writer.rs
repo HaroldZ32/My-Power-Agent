@@ -365,7 +365,7 @@ fn mapped() -> Fixture {
           ('api','0','dev','t','b','api-session','{"kind":"create"}',1,1);
         INSERT INTO secretary_requests VALUES
           ('api-op','dev-key','{"kind":"create"}','{"dispatch_protocol":2,"source_id":"api","issuer":"0","device":"dev","request_id":"t","session":"api-session","audience":"b"}',1);
-        INSERT INTO dispatch_call_items VALUES
+        INSERT INTO dispatch_call_items(source_id,protocol,op_kind,item,operation_id,call_id,api_ref,question_id) VALUES
           ('s',2,'root',1,'op1','call',NULL,'root'),
           ('s',2,'root',2,'op2','second',NULL,NULL),
           ('s',2,'root',3,'op3','second',NULL,NULL),
@@ -392,7 +392,7 @@ fn v25_mapping_is_unique_per_root_and_verified_beyond_foreign_keys() {
     ] {
         assert!(
             db.execute(
-                &format!("INSERT INTO dispatch_call_items VALUES({row})"),
+                &format!("INSERT INTO dispatch_call_items(source_id,protocol,op_kind,item,operation_id,call_id,api_ref,question_id) VALUES({row})"),
                 []
             )
             .is_err(),
@@ -451,7 +451,7 @@ fn writer_60_migration_is_atomic_and_does_not_reassign_a_rescheduled_turn() {
     drop(db);
     assert_eq!(
         f.report("storage-migrate")["databases"][0]["min_writer"],
-        60
+        CURRENT_WRITER
     );
     let db = Connection::open(&f.mailbox).unwrap();
     assert_eq!(
@@ -520,7 +520,7 @@ fn writer_60_checks_draft_card_and_control_ownership_beyond_foreign_keys() {
         INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
           VALUES('card','a','ss','t','team','plan',1,'k','obsolete',3,5,
             '{"operation_id":"team-op","root_question_id":"card","audience":"human:0","format":"staffing.seats.v1","draft_ref":"d","draft_revision":1}');
-        INSERT INTO dispatch_call_items VALUES('s',2,'chat_staffing:hire',1,'team-op','team',NULL,'card');
+        INSERT INTO dispatch_call_items(source_id,protocol,op_kind,item,operation_id,call_id,api_ref,question_id) VALUES('s',2,'chat_staffing:hire',1,'team-op','team',NULL,'card');
         INSERT INTO staffing_drafts(draft_ref,draft_revision,source_id,op_kind,item,identity,session,audience,
           parent_turn,instance,operation_id,root_question_id,format,phase,seats,selections,patch_digest,created_ms)
           VALUES('d',1,'s','chat_staffing:hire',1,'a','ss','human:0','t','app-instance','team-op','card',
@@ -556,5 +556,266 @@ fn writer_60_checks_draft_card_and_control_ownership_beyond_foreign_keys() {
         assert!(!f.run("storage-check").status.success(), "{change}");
         open().execute_batch(undo).unwrap();
     }
+    f.report("storage-check");
+}
+
+pub(super) fn writer_60_with_gaps() -> Fixture {
+    let f = mapped();
+    let db = Connection::open(&f.mailbox).unwrap();
+    // The old table may have holes. A copy in logical key order alone
+    // would silently renumber rows used by the offline restore journal.
+    db.execute(
+        "UPDATE dispatch_call_items SET rowid=97 WHERE operation_id='op1'",
+        [],
+    )
+    .unwrap();
+    previous_writer(&db, 60);
+    f
+}
+
+pub(super) fn mappings(db: &Connection) -> Vec<String> {
+    let mut stmt = db.prepare("SELECT json_array(rowid,source_id,protocol,op_kind,item,operation_id,call_id,api_ref,question_id)
+        FROM dispatch_call_items ORDER BY rowid").unwrap();
+    stmt.query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn writer_61_preserves_old_evidence_and_rolls_back_the_entire_rebuild() {
+    let f = writer_60_with_gaps();
+    let open = || Connection::open(&f.mailbox).unwrap();
+    let before = mappings(&open());
+    assert_eq!(before.len(), 4);
+    let schema = |db: &Connection| -> Vec<String> {
+        db.prepare(
+            "SELECT json_array(type,name,sql) FROM sqlite_schema
+             WHERE tbl_name LIKE 'assignment%' OR tbl_name='dispatch_call_items' ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    };
+    let old = schema(&open());
+    open()
+        .execute_batch(
+            "CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format
+        WHEN new.min_writer=61 BEGIN SELECT RAISE(ABORT,'stop'); END;",
+        )
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+    assert_eq!(mappings(&open()), before);
+    assert_eq!(schema(&open()), old);
+    assert_eq!(f.report("storage-check")["databases"][0]["min_writer"], 60);
+    open().execute("DROP TRIGGER stop", []).unwrap();
+    assert_eq!(
+        f.report("storage-migrate")["databases"][0]["min_writer"],
+        61
+    );
+    assert_eq!(before, mappings(&open()));
+    let fresh = Fixture::new();
+    fresh.report("storage-migrate");
+    assert_eq!(
+        schema(&open()),
+        schema(&Connection::open(&fresh.mailbox).unwrap())
+    );
+    assert!(!open()
+        .prepare("PRAGMA foreign_key_check")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    f.report("storage-migrate");
+    assert_eq!(before, mappings(&open()));
+}
+
+#[test]
+fn writer_61_refuses_partial_ledgers_and_mixed_dispatch_proofs() {
+    let f = mapped();
+    let db = Connection::open(&f.mailbox).unwrap();
+    for row in [
+        "'s',3,'root',4,'other','call',NULL,NULL,'a'",
+        "'s',3,'root',4,'other',NULL,'api-op',NULL,'a'",
+        "'s',3,'root',4,'other',NULL,NULL,'leaf','a'",
+        "'s',3,'root',4,'other',NULL,NULL,NULL,NULL",
+        "'s',3,'hire',4,'other',NULL,NULL,NULL,'a'",
+        "'s',2,'root',4,'other','call',NULL,NULL,'a'",
+    ] {
+        db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        assert!(
+            db.execute(
+                &format!("INSERT INTO dispatch_call_items VALUES({row})"),
+                []
+            )
+            .is_err(),
+            "{row}"
+        );
+    }
+    for change in [
+        "DROP INDEX assignment_due",
+        "DROP TABLE assignment_hosts",
+        "CREATE TRIGGER drift AFTER INSERT ON assignment_plans BEGIN SELECT 1; END",
+        "UPDATE mpa_format SET min_writer=60",
+        "INSERT INTO dispatch_call_items VALUES('s',3,'root',4,'other',NULL,NULL,NULL,'ghost')",
+    ] {
+        let broken = mapped();
+        Connection::open(&broken.mailbox)
+            .unwrap()
+            .execute_batch(&format!("PRAGMA foreign_keys=OFF; {change}"))
+            .unwrap();
+        let before = broken.snapshot();
+        for action in ["storage-check", "storage-migrate"] {
+            assert!(!broken.run(action).status.success(), "{change}");
+        }
+        assert_eq!(before, broken.snapshot(), "{change}");
+    }
+}
+
+pub(super) fn with_assignments() -> Fixture {
+    let f = mapped();
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute_batch(r#"
+        BEGIN;
+        INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
+            VALUES('a','new','d','done','{"dispatch_protocol":2,"session":"ss","text":"opaque","source":"local_human_composer","to":{"identity":"a"}}',3,3);
+        UPDATE personal_turns SET body=json_set(body,'$.origin_node',lower(hex(zeroblob(16))),
+            '$.local_sources',json_array('/private/source')) WHERE request_id IN ('t','new');
+        INSERT INTO dispatch_sources VALUES('only','0','local','new','a','ss','opaque',1,3);
+        INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES
+            ('a1','ss','t','assignment_create','k','{}','{}',3),
+            ('a2','ss','new','assignment_create','k','{}','{}',3),
+            ('old-hire','ss','t','chat_staffing','k','{}','{}',1);
+        INSERT INTO dispatch_call_items(source_id,protocol,op_kind,item,operation_id,call_id)
+            VALUES('s',2,'chat_staffing:hire',4,'hire','old-hire');
+        INSERT INTO assignments(id,source_id,item,operation_id,issuer,device,audience,origin_turn,
+            needs_appointment,authority,revision,created_ms)
+            VALUES('aa','s',4,'op5','0','local','a','t',1,'{}',1,3),
+                  ('ab','only',1,'op6','0','local','a','new',1,'{}',1,3);
+        INSERT INTO assignment_revisions(assignment_id,revision,kind,turn,item,call_id,digest,origin_node,
+            intent,goal,constraints_json,sources,review_refs,authority,paused,created_ms)
+            SELECT id,1,'create',origin_turn,item,CASE id WHEN 'aa' THEN 'a1' ELSE 'a2' END,
+                lower(hex(zeroblob(32))),lower(hex(zeroblob(16))),'record','q','{}',
+                json_array(json_object('kind','local','origin_node',lower(hex(zeroblob(16))),
+                  'locator',json_object('turn',origin_turn,'version',1,'index',1),'digest',NULL)),
+                '[]','{}',0,3 FROM assignments;
+        INSERT INTO dispatch_call_items(source_id,protocol,op_kind,item,operation_id,assignment_ref)
+            SELECT source_id,3,'root',item,operation_id,id FROM assignments;
+        INSERT INTO assignment_outbox(kind,dedup,assignment_id,target,version,state,due_ms)
+            SELECT 'advance',id,id,'{}',1,'pending',3 FROM assignments;
+        COMMIT;"#).unwrap();
+    f
+}
+
+#[test]
+fn writer_61_checks_each_assignment_origin_in_pure_and_mixed_sources() {
+    let f = with_assignments();
+    let report = f.report("storage-check");
+    assert_eq!(report["counts"]["assignments"], 2);
+    assert_eq!(report["counts"]["dispatch_items"], 1);
+    assert_eq!(report["counts"]["dispatch_call_items"], 7);
+    assert_eq!(report["counts"]["dispatch_attempts"], 0);
+    for change in [
+        "UPDATE dispatch_sources SET sealed=0 WHERE id='only'",
+        "UPDATE assignments SET device='unknown' WHERE id='aa'",
+        "UPDATE assignment_revisions SET sources=json_set(sources,'$[0].locator.path','/private/source')",
+        "UPDATE assignment_revisions SET sources=json_set(sources,'$[0].locator.turn','t') WHERE assignment_id='ab'",
+        "UPDATE assignment_revisions SET sources=json_set(sources,'$[0].locator.version',2)",
+        "UPDATE assignment_revisions SET sources=json_set(sources,'$[0].locator.index',2)",
+        "UPDATE assignment_revisions SET sources=json_set(sources,'$[0].origin_node','another')",
+        "UPDATE assignment_revisions SET sources=json_set(sources,'$[0].digest','unverified')",
+        "UPDATE personal_turns SET body=json_remove(body,'$.origin_node') WHERE request_id='new'",
+        "UPDATE assignments SET authority='{\"other\":true}' WHERE id='ab'",
+        "UPDATE dispatch_call_items SET item=8 WHERE assignment_ref='aa'",
+        "UPDATE dispatch_call_items SET operation_id='old' WHERE assignment_ref='ab'",
+        "UPDATE assignment_revisions SET turn='new',call_id='a2' WHERE assignment_id='aa'",
+        "UPDATE chat_calls SET session='other' WHERE id='a1'",
+        "UPDATE assignment_revisions SET call_id='old-hire' WHERE assignment_id='aa'",
+        "UPDATE personal_turns SET body=json_set(body,'$.source','order_result') WHERE request_id='new'",
+        "DELETE FROM dispatch_call_items WHERE assignment_ref='aa'",
+        "DELETE FROM dispatch_call_items WHERE assignment_ref='ab'",
+        "INSERT INTO dispatch_items VALUES('s',3,'uid','op5','{\"dispatch_protocol\":2}')",
+        "INSERT INTO dispatch_items VALUES('s',4,'uid','op5','{\"dispatch_protocol\":3}')",
+    ] {
+        let broken = with_assignments();
+        Connection::open(&broken.mailbox).unwrap().execute_batch(&format!("PRAGMA foreign_keys=OFF; {change}")).unwrap();
+        let before = broken.snapshot();
+        assert!(!broken.run("storage-check").status.success(),"{change}");
+        assert!(agent_channel::store::Store::open(&broken.mailbox,16,Default::default()).is_err(),"{change}");
+        assert_eq!(before,broken.snapshot(),"{change}");
+    }
+}
+
+pub(super) fn with_planning_ledger() -> Fixture {
+    let f = with_assignments();
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute_batch(r#"
+        PRAGMA foreign_keys=ON;
+        BEGIN;
+        INSERT INTO assignment_plans(assignment_id,purpose,revision,generation,manager,manager_epoch,
+            lease_epoch,node_id,attempt_id,valid_until_ms) VALUES('aa','planning',1,1,'mgr',2,3,'node','try',9);
+        INSERT INTO assignment_attempts(attempt_id,assignment_id,purpose,revision,generation,node_id,lease_epoch,
+            manager,manager_epoch,session,created_ms) VALUES('try','aa','planning',1,1,'node',3,'mgr',2,'ss2',4);
+        INSERT INTO assignment_hosts(host_ref,attempt_id,assignment_id,purpose,node_id,phase,permit_ms)
+            VALUES('host','try','aa','planning','node','permitted',5);
+        INSERT INTO assignment_outbox(kind,dedup,assignment_id,target,version,state,due_ms)
+            VALUES('plan','plan','aa','{}',1,'pending',4),
+                  ('notify','notify','aa','{}',1,'pending',4),
+                  ('stop','stop','aa','{}',1,'pending',4);
+        COMMIT;"#).unwrap();
+    f
+}
+
+#[test]
+fn writer_61_separates_node_authority_from_process_release_and_outbox_leases() {
+    let f = with_planning_ledger();
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    for change in [
+        "UPDATE assignment_plans SET node_id='different'",
+        "UPDATE assignment_plans SET manager_epoch=3",
+        "UPDATE assignment_plans SET lease_epoch=4",
+        "UPDATE assignment_plans SET generation=2",
+        "UPDATE assignment_hosts SET node_id='different'",
+        "UPDATE assignment_hosts SET phase='released',released_ms=7",
+        "UPDATE assignment_hosts SET phase='running'",
+        "UPDATE assignment_outbox SET state='leased',holder='x',lease_epoch=1,lease_version=1,attempt_id='try' WHERE kind='advance'",
+        "UPDATE assignment_outbox SET state='leased',holder='x',lease_epoch=1,lease_version=2,attempt_id='try' WHERE kind='stop'",
+        "INSERT INTO assignment_outbox(kind,dedup,assignment_id,target,version,state,due_ms) VALUES('advance','next','aa','{}',2,'pending',7)"
+    ] {
+        assert!(db.execute(change,[]).is_err(),"{change}");
+    }
+    db.execute_batch(
+        "BEGIN;
+        UPDATE assignment_attempts SET revoked_ms=7 WHERE attempt_id='try';
+        UPDATE assignment_plans SET generation=2,attempt_id=NULL,node_id=NULL,valid_until_ms=NULL;
+        COMMIT;",
+    )
+    .unwrap();
+    assert!(db
+        .prepare("SELECT 1 FROM assignment_hosts WHERE released_ms IS NULL")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    // A consumer with only the migration installed must not pick up,
+    // delete, or reset external deliveries even on a live open.
+    drop(db);
+    drop(agent_channel::store::Store::open(&f.mailbox, 16, Default::default()).unwrap());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM assignment_outbox WHERE state='pending' AND kind!='advance'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        3
+    );
+    assert!(db
+        .prepare("SELECT 1 FROM assignment_hosts WHERE phase='permitted' AND released_ms IS NULL")
+        .unwrap()
+        .exists([])
+        .unwrap());
     f.report("storage-check");
 }

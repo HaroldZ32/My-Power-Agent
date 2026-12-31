@@ -679,8 +679,12 @@ fn register(
             spec.item=item;
             return Ok(Err(replay(db,t,spec,&op)?))
         }
+        if db.prepare("SELECT 1 FROM dispatch_call_items WHERE source_id=? AND protocol!=2 AND op_kind='root'")?.exists([source])? {
+            return conflict("assignment_item_reserved");
+        }
         spec.item=db.query_row("SELECT coalesce(max(item),0)+1 FROM dispatch_call_items WHERE source_id=? AND op_kind='root'",[source],|r|r.get(0))?;
-    }else if let Some(op)=db.query_row("SELECT operation_id FROM dispatch_call_items WHERE source_id=? AND op_kind='root' AND item=?",params![source,spec.item],|r|r.get::<_,String>(0)).optional()?{
+    }else if let Some((op,chat))=db.query_row("SELECT operation_id,protocol=2 AND call_id IS NOT NULL FROM dispatch_call_items WHERE source_id=? AND op_kind='root' AND item=?",params![source,spec.item],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()?{
+        if !chat { return conflict("assignment_item_reserved"); }
         return Ok(Err(replay(db,t,spec,&op)?))
     }
     let operation = mint_random_hex(16)?;

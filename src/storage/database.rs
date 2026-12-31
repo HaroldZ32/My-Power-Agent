@@ -103,7 +103,9 @@ pub(crate) const EXPERIMENTAL_WRITER: i64 = 58;
 pub(crate) const AUTONOMY_WRITER: i64 = 59;
 pub(crate) mod staffing;
 pub(crate) const STAFFING_SEATS_WRITER: i64 = 60;
-pub(crate) const MAILBOX_WRITER: i64 = STAFFING_SEATS_WRITER;
+pub(crate) mod assignments;
+pub(crate) const ASSIGNMENT_WRITER: i64 = 61;
+pub(crate) const MAILBOX_WRITER: i64 = ASSIGNMENT_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -382,6 +384,7 @@ impl Database {
             // Mapping checks join the conversation and secretary ledgers.
             // Validate those schemas first so missing dependencies report
             // an unsupported mailbox format, not a raw SQLite lookup error.
+            assignments::verify(db, min_writer)?;
             dispatch::verify(db, min_writer)?;
             staffing::verify(db, min_writer)?;
             // Writer 54 may predate the optional, independent draft table.

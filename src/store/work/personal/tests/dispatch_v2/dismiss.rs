@@ -99,7 +99,7 @@ fn v2_matter_dismiss_reviews_the_exact_private_record_and_replays_once() {
     assert_eq!(closed["closed_reason"], "dismissed");
     assert_eq!(count(&s.db, "chat_requests"), 1);
     assert_eq!(count(&s.db, "order_dispatch"), before);
-    database::dispatch::verify(&s.db, 59).unwrap();
+    database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
 }
 
 #[test]

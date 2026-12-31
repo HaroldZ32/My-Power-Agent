@@ -84,6 +84,35 @@ pub(crate) const CALL_ITEMS: &str = "CREATE TABLE dispatch_call_items(
        OR (call_id IS NULL AND api_ref IS NOT NULL AND question_id IS NULL))
 )";
 
+// Append assignment_ref. Offline restores fingerprint the original column
+// prefix and rowid. Each proof belongs to exactly one protocol.
+const MAPPED_ITEMS: &str = "CREATE TABLE dispatch_call_items(
+    source_id TEXT NOT NULL REFERENCES dispatch_sources(id),
+    protocol INTEGER NOT NULL CHECK(protocol IN (2,3)),
+    op_kind TEXT NOT NULL CHECK(length(op_kind)>0),
+    item INTEGER NOT NULL CHECK(typeof(item)='integer' AND item>0),
+    operation_id TEXT NOT NULL UNIQUE,
+    call_id TEXT REFERENCES chat_calls(id),
+    api_ref TEXT,
+    question_id TEXT UNIQUE REFERENCES chat_requests(id),
+    assignment_ref TEXT UNIQUE REFERENCES assignments(id),
+    PRIMARY KEY(source_id,op_kind,item),
+    FOREIGN KEY(assignment_ref,source_id,item,operation_id) REFERENCES assignments(id,source_id,item,operation_id),
+    CHECK((protocol=2 AND assignment_ref IS NULL AND call_id IS NOT NULL AND api_ref IS NULL)
+       OR (protocol=2 AND assignment_ref IS NULL AND call_id IS NULL AND api_ref IS NOT NULL AND question_id IS NULL)
+       OR (protocol=3 AND op_kind='root' AND assignment_ref IS NOT NULL AND call_id IS NULL AND api_ref IS NULL AND question_id IS NULL))
+)";
+
+pub(crate) fn upgrade_mappings(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    verify(tx, STAFFING_SEATS_WRITER)?;
+    tx.execute("ALTER TABLE dispatch_call_items RENAME TO mappings_60", [])?;
+    tx.execute(MAPPED_ITEMS, [])?;
+    tx.execute("INSERT INTO dispatch_call_items(rowid,source_id,protocol,op_kind,item,operation_id,call_id,api_ref,question_id)
+        SELECT rowid,source_id,protocol,op_kind,item,operation_id,call_id,api_ref,question_id FROM mappings_60", [])?;
+    tx.execute("DROP TABLE mappings_60", [])?;
+    verify(tx, ASSIGNMENT_WRITER)
+}
+
 const WAIT_INDEX:&str="CREATE INDEX IF NOT EXISTS order_attempt_wait ON order_attempts(uid,order_id,retry_ms) WHERE state='unknown' OR retry_ms IS NOT NULL";
 
 pub(crate) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -115,7 +144,12 @@ pub(crate) fn verify(db: &Connection, writer: i64) -> rusqlite::Result<()> {
     let mapping: Option<String> = sql
         .query_row(["dispatch_call_items"], |r| r.get(0))
         .optional()?;
-    if mapping.as_deref() != (writer >= AUTONOMY_WRITER).then_some(CALL_ITEMS) {
+    let expected = if writer >= ASSIGNMENT_WRITER {
+        MAPPED_ITEMS
+    } else {
+        CALL_ITEMS
+    };
+    if mapping.as_deref() != (writer >= AUTONOMY_WRITER).then_some(expected) {
         return Err(incompatible("invalid dispatch ledger: dispatch_call_items"));
     }
     let mut triggers = db.prepare(
@@ -135,7 +169,7 @@ pub(crate) fn verify(db: &Connection, writer: i64) -> rusqlite::Result<()> {
         }
     }
     if writer >= AUTONOMY_WRITER {
-        verify_mappings(db)?;
+        verify_mappings(db, writer >= ASSIGNMENT_WRITER)?;
     }
     Ok(())
 }
@@ -143,7 +177,7 @@ pub(crate) fn verify(db: &Connection, writer: i64) -> rusqlite::Result<()> {
 // A foreign key alone cannot distinguish a valid retry from a pointer into a
 // different conversation. Check immutable facts only. Live roles, attempts,
 // approvals and policy are rechecked when an operation is actually performed.
-fn verify_mappings(db: &Connection) -> rusqlite::Result<()> {
+fn verify_mappings(db: &Connection, assignments: bool) -> rusqlite::Result<()> {
     let invalid_chat = db
         .prepare(
             "SELECT 1 FROM dispatch_call_items m
@@ -202,10 +236,19 @@ fn verify_mappings(db: &Connection) -> rusqlite::Result<()> {
     } else {
         ""
     };
+    let (mapped, protocols) = if assignments {
+        self::verify_assignment_mappings(db)?;
+        (
+            "(m.call_id IS NOT NULL OR m.assignment_ref IS NOT NULL)",
+            "IN (2,3)",
+        )
+    } else {
+        ("m.call_id IS NOT NULL", "=2")
+    };
     let missing = db.prepare(&format!(
         "SELECT 1 FROM dispatch_sources s JOIN personal_turns t ON t.request_id=s.request
          WHERE s.issuer='0' AND s.device='local' AND t.body->>'dispatch_protocol'=2
-         AND NOT EXISTS(SELECT 1 FROM dispatch_call_items m WHERE m.source_id=s.id AND m.call_id IS NOT NULL)
+         AND NOT EXISTS(SELECT 1 FROM dispatch_call_items m WHERE m.source_id=s.id AND {mapped})
          {staged}
          UNION ALL
          SELECT 1 FROM secretary_requests a WHERE a.body->>'dispatch_protocol'=2
@@ -215,12 +258,64 @@ fn verify_mappings(db: &Connection) -> rusqlite::Result<()> {
          UNION ALL
          SELECT 1 FROM dispatch_items i LEFT JOIN dispatch_call_items m
              ON m.source_id=i.source AND m.op_kind='root' AND m.item=i.slot+1
-         WHERE (i.constraints_json->>'dispatch_protocol'=2
+         WHERE (i.constraints_json->>'dispatch_protocol' {protocols}
                 OR EXISTS(SELECT 1 FROM dispatch_call_items x WHERE x.source_id=i.source))
-         AND (m.operation_id IS NOT i.evidence OR i.constraints_json->>'dispatch_protocol' IS NOT 2)"
+         AND (m.operation_id IS NOT i.evidence OR i.constraints_json->>'dispatch_protocol' IS NOT m.protocol)"
     ))?.exists([])?;
     if missing {
         return Err(incompatible("missing dispatch item binding"));
+    }
+    Ok(())
+}
+
+// The first revision binds the actual human turn. Later edits can come from
+// a new session, but never from a different identity or a synthetic result.
+fn verify_assignment_mappings(db: &Connection) -> rusqlite::Result<()> {
+    let invalid = db.prepare(
+        "SELECT 1 FROM assignments a
+         JOIN dispatch_sources s ON s.id=a.source_id
+         LEFT JOIN dispatch_call_items m ON m.assignment_ref=a.id
+         LEFT JOIN assignment_revisions first ON first.assignment_id=a.id AND first.revision=1
+         LEFT JOIN assignment_revisions current ON current.assignment_id=a.id AND current.revision=a.revision
+         LEFT JOIN personal_turns t ON t.request_id=a.origin_turn
+         LEFT JOIN dispatch_items i ON i.source=a.source_id AND i.slot=a.item-1
+         WHERE m.protocol IS NOT 3 OR m.op_kind IS NOT 'root' OR m.source_id IS NOT a.source_id
+            OR m.item IS NOT a.item OR m.operation_id IS NOT a.operation_id
+            OR m.call_id IS NOT NULL OR m.api_ref IS NOT NULL OR m.question_id IS NOT NULL
+            OR first.turn IS NOT a.origin_turn OR first.item IS NOT a.item
+            OR first.authority IS NOT a.authority
+            OR (current.kind='withdraw')!=(a.withdrawn_ms IS NOT NULL)
+            OR s.sealed!=1 OR s.issuer!='0' OR s.device!='local'
+            OR a.issuer!=s.issuer OR a.device!=s.device OR a.audience!=s.audience
+            OR s.request!=a.origin_turn OR s.audience IS NOT t.identity
+            OR s.session IS NOT t.body->>'session' OR s.original IS NOT t.body->>'text'
+            OR (i.source IS NOT NULL AND (i.uid IS NOT a.bound_uid
+                OR i.constraints_json->>'assignment_ref' IS NOT a.id
+                OR i.constraints_json->>'project_ref' IS NOT i.uid
+                OR NOT EXISTS (SELECT 1 FROM assignment_revisions bound
+                    WHERE bound.assignment_id=a.id AND bound.revision=i.constraints_json->>'assignment_revision'
+                      AND bound.kind!='withdraw' AND (bound.revision=a.revision OR (
+                        NOT EXISTS (SELECT 1 FROM order_dispatch o WHERE o.source=i.source AND o.slot=i.slot)
+                        AND NOT EXISTS (SELECT 1 FROM dispatch_actions x JOIN dispatch_attempts y
+                            USING(action,operation,attempt) WHERE x.source=i.source AND x.slot=i.slot
+                            AND y.state NOT IN ('unsent','cancelled')))))))
+         UNION ALL
+         SELECT 1 FROM assignment_revisions r
+         JOIN assignments a ON a.id=r.assignment_id
+         LEFT JOIN personal_turns t ON t.request_id=r.turn
+         LEFT JOIN chat_calls c ON c.id=r.call_id
+         WHERE t.identity IS NOT a.audience OR t.body->>'$.to.identity' IS NOT a.audience
+            OR t.body->>'source' IS NOT 'local_human_composer' OR t.body->>'dispatch_protocol' IS NOT 2
+            OR t.body->>'parent_turn' IS NOT NULL OR t.body->>'resume_id' IS NOT NULL
+            OR t.body->>'result_event' IS NOT NULL OR t.body->>'origin_node' IS NOT r.origin_node
+            OR r.revision>a.revision OR (r.kind='withdraw' AND r.revision!=a.revision)
+            OR (r.revision>1 AND NOT EXISTS(SELECT 1 FROM assignment_revisions prior
+                 WHERE prior.assignment_id=a.id AND prior.revision=r.revision-1))
+            OR (r.call_id IS NOT NULL AND (c.turn IS NOT r.turn OR c.session IS NOT t.body->>'session'
+                OR c.tool IS NOT ('assignment_'||r.kind)))"
+    )?.exists([])?;
+    if invalid {
+        return Err(incompatible("invalid assignment source or revision"));
     }
     Ok(())
 }

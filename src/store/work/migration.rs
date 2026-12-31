@@ -2,6 +2,9 @@
 //! This never calls the scheduler, recovers a run or rewrites a work board.
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone)]
 pub(super) struct Decision {
     pub(super) intent: String,
@@ -303,7 +306,7 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> Result<()> {
     let writer: i64 = tx.query_row("SELECT min_writer FROM mpa_format WHERE slot=1", [], |r| {
         r.get(0)
     })?;
-    if writer == database::STAFFING_SEATS_WRITER {
+    if writer == database::MAILBOX_WRITER {
         // The common before_write check has already verified the live schema.
         return Ok(());
     }
@@ -320,13 +323,27 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> Result<()> {
         {
             return conflict("unexpected_mailbox_writer");
         }
-    } else if writer != database::AUTONOMY_WRITER {
+    } else if !matches!(
+        writer,
+        database::AUTONOMY_WRITER | database::STAFFING_SEATS_WRITER
+    ) {
         return conflict("unexpected_mailbox_writer");
     }
-    database::staffing::install(&tx)?;
+    if writer < database::STAFFING_SEATS_WRITER {
+        database::staffing::install(&tx)?;
+        if tx.execute(
+            "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer=?",
+            params![database::STAFFING_SEATS_WRITER, database::AUTONOMY_WRITER],
+        )? != 1
+        {
+            return conflict("unexpected_mailbox_writer");
+        }
+    }
+    database::assignments::install(&tx)?;
+    database::dispatch::upgrade_mappings(&tx)?;
     if tx.execute(
         "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer=?",
-        params![database::STAFFING_SEATS_WRITER, database::AUTONOMY_WRITER],
+        params![database::ASSIGNMENT_WRITER, database::STAFFING_SEATS_WRITER],
     )? != 1
     {
         return conflict("unexpected_mailbox_writer");
