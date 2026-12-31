@@ -217,6 +217,13 @@ impl App {
     pub(super) fn install_page(&mut self, page: &Value, older: bool) -> bool {
         match self.personal.cursor.page(page, older) {
             Decision::Apply => {
+                if !older
+                    && self.personal.peer["address"]["role"] == "leader"
+                    && self.personal.peer["address"] != page["peer"]["address"]
+                {
+                    self.personal.outbox.suspend(false);
+                    self.personal.change_contact(page, &mut self.composer.draft);
+                }
                 self.personal.set_page(page, older);
                 true
             }

@@ -256,3 +256,56 @@ async fn navigation_routes_receipts_without_opening_a_suspended_panel() {
     assert_eq!(old.personal.outbox.queues[&key()].saved.messages.len(), 1);
     assert_eq!(jobs.len(), 1);
 }
+
+#[tokio::test]
+async fn leader_refresh_only_follows_own_issued_term_and_parks_old_draft() {
+    let root = tempfile::tempdir().unwrap();
+    let mut jobs = Jobs::new();
+    let old = json!({"role":"leader","id":"7","identity":"p","project":"d","instance":"i","term":"before"});
+    let mut next = old.clone();
+    next["term"] = json!("issued");
+    let turn = json!({"seq":4,"request_id":"own","to":old,"dispatch_role":"leader","status":"done","issued_term":"issued"});
+    let fresh = json!({"ok":true,"peer":{"address":next},"items":[turn],"view_epoch":"daemon","snapshot_seq":2});
+    let start = || {
+        let mut app = app_at(root.path());
+        app.personal.peer = json!({"address":old});
+        app.personal.turns =
+            vec![json!({"seq":4,"request_id":"own","to":old,"status":"generating"})];
+        app.composer.draft.local_sources.push("private".into());
+        app
+    };
+    {
+        let mut app = start();
+        app.outbox_event(Event::Page(0, old.clone(), Ok(fresh.clone())), &mut jobs)
+            .unwrap();
+        assert_eq!(app.personal.peer["address"], next);
+        assert_eq!(app.personal.turns[0]["status"], "done");
+        assert!(app.composer.draft.local_sources.is_empty());
+        assert_eq!(
+            app.personal.drafts[&old.to_string()].local_sources,
+            ["private"]
+        );
+        assert!(Thread::check_page(&fresh, &old).is_err());
+    }
+    for (ptr, bad) in [
+        ("/peer/address/identity", "other"),
+        ("/peer/address/id", "8"),
+        ("/peer/address/instance", "other"),
+        ("/peer/address/term", "later"),
+        ("/items/0/dispatch_role", "manager"),
+        ("/items/0/to/term", "different"),
+        ("/items/0/request_id", "another"),
+    ] {
+        let mut app = start();
+        let mut forged = fresh.clone();
+        *forged.pointer_mut(ptr).unwrap() = json!(bad);
+        assert!(
+            app.outbox_event(Event::Page(0, old.clone(), Ok(forged)), &mut jobs)
+                .is_err(),
+            "{ptr}"
+        );
+        assert_eq!(app.personal.peer["address"], old);
+        assert!(app.personal.turns.is_empty());
+        assert_eq!(app.composer.draft.local_sources, ["private"]);
+    }
+}
