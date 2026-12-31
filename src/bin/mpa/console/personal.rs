@@ -334,6 +334,10 @@ fn decision_notice(reply: &Value) -> &'static str {
             "Project changed · nothing sent · verify again",
             "项目已变化 · 未投递，请重新核实",
         ),
+        "superseded" if reply["draft_revision"].is_i64() => tr(
+            "Seat updated · review the new draft",
+            "席位已调整 · 请核对新版草案",
+        ),
         "replaced" => tr("Review changed details", "前提已变 · 请核对新版"),
         "executing" => tr("Paused · Ctrl+O for steps", "办理暂停 · Ctrl+O 查看步骤"),
         "cancelled" => tr("Cancelled", "已取消"),

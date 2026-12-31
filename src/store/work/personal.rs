@@ -21,6 +21,7 @@ pub(in crate::store) use requests::plans::project::{
     delete_chat_plan_step, invalidate_deleted_project_records, read_chat_plan_step,
     record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,
 };
+pub(super) use requests::plans::seats::manager as manager_seats;
 pub(super) use requests::plans::{inquiry, message, perform};
 pub(super) use requests::platform;
 pub(super) use requests::v2::{

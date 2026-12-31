@@ -54,7 +54,7 @@ fn pending(db: &Connection) -> Result<Value> {
             WHERE h.released_ms IS NULL AND a.manager=p.manager)",[PURPOSE],|r|Ok(json!({"due_ms":r.get::<_,Option<i64>>(0)?})))?)
 }
 
-fn claim(tx: &Transaction<'_>, time: i64) -> Result<Value> {
+fn claim(tx: &Transaction<'_>, time: i64, env: &Value) -> Result<Value> {
     let node = origin(tx)?;
     let until = time + LEASE_MS;
     let Some(lease) = delivery::claim_known(tx, "plan", &node, time, until)? else {
@@ -86,6 +86,7 @@ fn claim(tx: &Transaction<'_>, time: i64) -> Result<Value> {
         job=json!({"ticket":ticket,"version":version,"context":{"author":manager,"epoch":ticket["manager_epoch"],
             "assignment_ref":r.id,"revision":r.revision,"project":r.project,"project_ref":r.uid,
             "can_clarify":r.ceiling["capability"]==CAPABILITY,"answers":questions::replies(tx,&r)?.answers,
+            "staffing":staffing::catalog(tx,&r,env)?,
             "goal":r.goal,"intent":r.intent,"constraints":r.constraints,"leader":facts::leader(tx,field(&r.authority["project"],"project_ref")?)?.map(|p|p.0)}});
     }
     if !delivery::confirm(
@@ -109,19 +110,37 @@ fn claim(tx: &Transaction<'_>, time: i64) -> Result<Value> {
 fn submit(db: &Connection, t: &Value, r: &Record, req: &Value, time: i64) -> Result<Value> {
     let args = &req["args"];
     let clarify = args["decision"] == "clarify" && r.ceiling["capability"] == CAPABILITY;
+    let propose = args["decision"] == "propose" && r.ceiling["capability"] == CAPABILITY;
     models::check_fields(
         args,
-        &["assignment_ref", "revision", "decision", "questions"],
+        &[
+            "assignment_ref",
+            "revision",
+            "decision",
+            "questions",
+            "seats",
+        ],
     )?;
     if req["actor"] != t["manager"]
         || args["assignment_ref"] != r.id
         || args["revision"] != r.revision
-        || (!clarify && (args["decision"] != "accept" || args.get("questions").is_some()))
+        || (!clarify
+            && !propose
+            && (args["decision"] != "accept"
+                || r.ceiling["capability"] == CAPABILITY
+                    && req["platform"]["installed"].is_array()))
+        || clarify != args.get("questions").is_some()
+        || propose != args.get("seats").is_some()
     {
         return invalid("invalid_planning_receipt");
     }
     let mut receipt = json!({"accepted":true,"manager":t["manager"],"epoch":t["manager_epoch"],"revision":r.revision,
         "accepted_ms":time,"gap":if facts::leader(db,field(&r.authority["project"],"project_ref")?)?.is_none(){"missing_leader"}else{"staffing"}});
+    if propose {
+        receipt["proposal"] = staffing::propose(db, t, r, req)?;
+        receipt["gap"] = json!("pending_approval");
+        outbox::register(db, &r.id)?;
+    }
     if clarify {
         receipt["questions"] = json!(questions::ask(db, t, r, args, time)?);
         receipt["gap"] = json!("unanswered");
@@ -149,7 +168,7 @@ pub(in crate::store::work) fn runtime(tx: &Transaction<'_>, req: &Value) -> Resu
     match phase {
         "recover" => return host::recover(tx, req["after"].as_str().unwrap_or_default(), time),
         "pending" => return pending(tx),
-        "claim" => return claim(tx, time),
+        "claim" => return claim(tx, time, &req["platform"]),
         "host_running" | "host_stopping" | "host_reconcile" | "host_exit" | "gone" => {
             return host::event(tx, phase, req, time)
         }

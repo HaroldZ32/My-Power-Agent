@@ -686,6 +686,12 @@ impl App {
                             "Clarification closed. Revise the assignment to continue.",
                             "提问已关闭，需要继续时请修订交办。",
                         ),
+                        "pending_approval" => tr(
+                            "Review manager proposal in Pending",
+                            "请在待办逐席核对总经理提案",
+                        ),
+                        "staffing_stopped" => tr("Proposal closed", "提案已关闭"),
+                        "incomplete_staffing" => tr("Check appointments", "任职待核实"),
                         "staffing" => tr("Staffing pending", "待配置团队"),
                         other => matter_progress::reason(other),
                     };

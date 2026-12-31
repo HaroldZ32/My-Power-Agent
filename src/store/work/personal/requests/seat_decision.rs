@@ -128,6 +128,9 @@ pub(super) fn check(card: &Value, req: &Value) -> Result<()> {
         {
             return conflict("stale_review");
         }
+        if card["manager_proposal"] == true {
+            check_proposal(card, req)?;
+        }
         return Ok(());
     }
     if card["kind"] != "question"
@@ -193,10 +196,66 @@ pub(super) fn fields(card: &Value, req: &Value, allowed: &[&str]) -> Result<()> 
         return models::check_fields(req, allowed);
     }
     let mut fields = allowed.to_vec();
+    if card["manager_proposal"] == true
+        && matches!(req["decision"].as_str(), Some("approve" | "edit"))
+    {
+        fields.retain(|k| matches!(*k, "action" | "id" | "revision" | "decision"));
+        fields.extend([
+            "assignment_ref",
+            "assignment_revision",
+            "draft_ref",
+            "draft_revision",
+            "proposal_revision",
+            if req["decision"] == "approve" {
+                "approved_seats"
+            } else {
+                "seat_choice"
+            },
+        ]);
+    }
     match req["decision"].as_str() {
         Some("approve" | "edit") => fields.push("presented_format"),
         Some("answer") => fields.extend(["presented_format", "seat_ref", "field", "list_version"]),
         _ => {}
     }
     models::check_fields(req, &fields)
+}
+
+// The rendered roster is a single staffing decision. Every seat must be
+// explicitly included, in the exact version shown. A changed headcount,
+// role or scope is a revised assignment for the manager.
+pub(in crate::store::work::personal) fn check_proposal(card: &Value, req: &Value) -> Result<()> {
+    let e = &card["effect"];
+    for k in [
+        "draft_ref",
+        "draft_revision",
+        "assignment_ref",
+        "assignment_revision",
+    ] {
+        if !card[k].is_null() && req[k] == card[k] {
+            continue;
+        }
+        return conflict("stale_manager_proposal");
+    }
+    if req["proposal_revision"] != e["proposal"]["proposal_revision"]
+        || !req["proposal_revision"].is_i64()
+    {
+        return conflict("stale_manager_proposal");
+    }
+    match req["decision"].as_str() {
+        Some("approve") => {
+            let seats = e["people"]
+                .as_array()
+                .ok_or_else(|| Error::Conflict("review_each_seat".into()))?
+                .iter()
+                .map(|p| field(p, "seat_ref"))
+                .collect::<Result<Vec<_>>>()?;
+            if seats.is_empty() || req["approved_seats"] != json!(seats) {
+                return conflict("review_each_seat");
+            }
+        }
+        Some("edit") if req["seat_choice"].is_object() => (),
+        _ => return conflict("revise_assignment_required"),
+    }
+    Ok(())
 }

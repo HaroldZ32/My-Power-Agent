@@ -50,9 +50,16 @@ pub(super) fn tools(role: &str, enabled: bool, plans: bool) -> Vec<Value> {
     }
     let reference = json!({"type":"string","minLength":1});
     if role == PLANNING {
+        let profile = json!({"type":"object","additionalProperties":false,"required":["profile_id","revision"],
+            "properties":{"profile_id":reference,"revision":{"type":"integer","minimum":1}}});
+        let seats = json!({"type":"array","minItems":1,"items":{"type":"object","additionalProperties":false,
+            "required":["role","title","profile_id","revision"],"properties":{
+            "role":{"type":"string","enum":["leader","member"]},"title":reference,
+            "person_ref":reference,"profile_id":reference,"revision":{"type":"integer","minimum":1},
+            "alternatives":{"type":"array","maxItems":8,"items":profile}}}});
         return if plans {
-            vec![mcp_tool("manager_submit","Accept planning for this assignment and revision. When can_clarify is true, clarify may request missing decisions from the original human. This cannot appoint staff, issue orders or approve work.",
-             &["assignment_ref","revision","decision"],json!({"assignment_ref":reference,"revision":{"type":"integer","minimum":1},"decision":{"type":"string","enum":["accept","clarify"]},
+            vec![mcp_tool("manager_submit","Propose seats from staffing.profiles for human review. Use person_ref only to transfer an eligible candidate. Omit it for a new hire. Alternatives must meet the same constraints. Accept planning only for briefs without staffing. When can_clarify is true, clarify may request missing decisions from the original human. This cannot appoint staff, issue orders or approve work.",
+             &["assignment_ref","revision","decision"],json!({"assignment_ref":reference,"revision":{"type":"integer","minimum":1},"decision":{"type":"string","enum":["accept","clarify","propose"]},"seats":seats,
              "questions":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,
                 "required":["question"],"properties":{"question":{"type":"string","minLength":1,"maxLength":2048},
                 "choices":{"type":"array","maxItems":8,"items":{"type":"string","minLength":1,"maxLength":256}}}}}}),false)]

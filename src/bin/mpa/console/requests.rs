@@ -2,6 +2,7 @@
 //! pasted input and pointer activation have separate paths.
 use super::*;
 mod plans;
+mod roster;
 mod workplace;
 use agent_channel::secretary::{staffing_protocol::FORMAT as SEAT_FORMAT, DIRECT_REVIEW_FORMAT};
 use agent_channel::theme::{ACCENT, GOLD, INK, MUTED};
@@ -420,6 +421,9 @@ impl Panel {
             {
                 return None;
             }
+            if self.proposal() {
+                return self.roster_binding();
+            }
         } else if r["kind"] != "question"
             || !r["seat_ref"].is_string()
             || !r["field"].is_string()
@@ -456,6 +460,7 @@ impl Panel {
     }
     fn custom_allowed(&self) -> bool {
         !self.fixed_review()
+            && !self.proposal()
             && !self.project_review()
             && !self.executing()
             && !self.permission()
@@ -470,6 +475,9 @@ impl Panel {
 
     fn options(&self) -> Vec<String> {
         if self.plan() {
+            if self.proposal() && !self.executing() {
+                return self.roster_options();
+            }
             if self.project_review() && !self.executing() {
                 let mut options = match self.request["effect"]["board_mode"].as_str() {
                     Some("optional") => vec![
@@ -578,7 +586,7 @@ impl Panel {
         if choice == "approve" && self.request["effect"]["share_project"] == true {
             req["share_project"] = json!(true);
         }
-        if choice == "edit" {
+        if choice == "edit" && !self.proposal() {
             req["text"] = json!(self.custom.as_ref().map(|e| e.text.trim()))
         }
         if choice == "answer" {
@@ -592,6 +600,9 @@ impl Panel {
             && self.presented == self.seat_binding()
         {
             req["presented_format"] = json!(SEAT_FORMAT);
+            if self.proposal() {
+                self.roster_decision(&mut req);
+            }
             if choice == "answer" {
                 req["seat_ref"] = self.request["seat_ref"].clone();
                 req["field"] = self.request["field"].clone();
@@ -627,6 +638,7 @@ impl Panel {
                 }
                 if self.plan()
                     && !self.fixed_review()
+                    && !self.proposal()
                     && !self.project_review()
                     && !self.executing()
                     && index == 1
@@ -669,6 +681,9 @@ impl Panel {
                 .then(|| self.send(if self.plan() { "edit" } else { "answer" }));
         }
         let index = self.selection?;
+        if self.proposal() && !self.executing() {
+            return self.select_seat(index);
+        }
         let len = self.options().len();
         if self.plan() {
             if self.project_review() && !self.executing() {

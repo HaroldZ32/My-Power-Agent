@@ -379,7 +379,8 @@ impl ControlPlaneHandle {
             }
             let result = self
                 .secretary_store(json!({"action":"assignment.runtime","phase":"submit",
-                "actor":agent,"ticket":ticket,"version":scope.version,"args":args}))
+                "actor":agent,"ticket":ticket,"version":scope.version,"args":args,
+                "platform":self.plan_platform().await}))
                 .await;
             return Some(match result {
                 Ok(reply) => {

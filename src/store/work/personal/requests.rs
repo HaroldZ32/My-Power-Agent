@@ -242,6 +242,10 @@ pub(super) fn expire(db: &Connection) -> Result<()> {
     }
     for (id, revision) in expired {
         let request = get(db, &id)?;
+        if request["manager_proposal"] == true {
+            assignment::staffing::register(db, &request)?;
+            continue;
+        }
         if assignment::questions::is_card(&request) {
             assignment::questions::register(db, &request)?;
             continue;
@@ -1013,6 +1017,15 @@ fn answer(body: &Value, req: &Value) -> Result<Value> {
 pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     let request = get(db, field(req, "id")?)?;
     seat_decision::check(&request, req)?;
+    let mut clean;
+    let env = &req["seat_platform"];
+    let req = if request["manager_proposal"] == true && req["decision"] == "edit" {
+        clean = req.clone();
+        clean.as_object_mut().unwrap().remove("seat_platform");
+        &clean
+    } else {
+        req
+    };
     // The public channel always supplies this field (null for legacy clients).
     // Keep decision identity stable for replay of already completed requests.
     let mut decision;
@@ -1122,6 +1135,8 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         let parent = receipt(db, field(&request, "turn")?)?;
         items::check(db, &request, &parent)?;
         if seat_decision::formatted(&request)
+            // The manager's editor checks the draft as it loads it.
+            && !(request["manager_proposal"]==true && action=="edit")
             && !request["decision"].is_object()
             && matches!(action, "answer" | "edit" | "approve")
         {
@@ -1162,6 +1177,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         if request["effect"]["workspace_mode"] == "managed_snapshot" {
             release_empty_reservations(db)?;
         }
+        assignment::staffing::register(db, &request)?;
         matters::sync_decision(db, &request, "cancel", &result)?;
         return Ok(result);
     }
@@ -1204,6 +1220,9 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         result["state"] = json!("deferred");
         matters::sync_decision(db, &request, "defer", &result)?;
         return Ok(result);
+    }
+    if request["manager_proposal"] == true && (action != "approve" || expired) {
+        return plans::seats::manager::respond(db, &request, req, env);
     }
     if assignment::questions::is_card(&request) {
         let reply = match action {

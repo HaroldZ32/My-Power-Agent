@@ -31,7 +31,7 @@ fn origin(v: &Value) -> &'static str {
     }
 }
 
-fn effort(v: &Value) -> String {
+pub(super) fn effort(v: &Value) -> String {
     if let Some(level) = v["effort"].as_str() {
         return view::visible(level);
     }
@@ -100,6 +100,28 @@ pub(super) fn picker_roster(rows: &[Value]) -> String {
 
 fn staffing(e: &Value, lines: &mut Vec<String>) {
     let t = &e["target"];
+    let proposal = &e["proposal"];
+    if proposal.is_object() {
+        lines.push(format!(
+            "{} #{} / {} · {} v{} · {} v{} · {} v{}",
+            tr("Manager", "总经理"),
+            label(&proposal["manager"]),
+            proposal["manager_epoch"],
+            label(&proposal["assignment_ref"]),
+            proposal["assignment_revision"],
+            tr("Proposal", "提案"),
+            proposal["proposal_revision"],
+            tr("Draft", "草案"),
+            e["draft_revision"]
+        ));
+        lines.push(format!(
+            "{} · {} · {}",
+            label(&proposal["project_ref"]),
+            label(&proposal["goal"]),
+            view::visible(&proposal["limits"].to_string())
+        ));
+        lines.push(tr("Review each seat with Enter, then approve. Changes to scope or headcount need a revised assignment. No work will be issued.","按 Enter 逐席勾选后批准。调整范围或人数请修订原交办。此次不派工。").into());
+    }
     let changes = items(&e["personnel_changes"])
         .iter()
         .filter_map(|change| Some((change["id"].as_str()?, change)))

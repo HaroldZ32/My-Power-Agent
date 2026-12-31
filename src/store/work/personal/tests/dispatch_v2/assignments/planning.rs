@@ -1,5 +1,6 @@
 //! Protocol tests use opaque goals and persisted host lifecycle evidence.
 use super::*;
+mod proposals;
 mod questions;
 
 pub(super) fn online(s: &mut Store, enabled: bool) {

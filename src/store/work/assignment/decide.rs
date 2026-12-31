@@ -69,6 +69,7 @@ pub(super) struct Facts {
     pub sources_ready: bool,
     pub board_required: bool,
     pub staffing_done: bool,
+    pub proposal: Option<Block>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
@@ -98,6 +99,7 @@ pub(super) enum Block {
     ManagerChanged,
     LeaderChanged,
     IncompleteStaffing,
+    StaffingStopped,
     ReviewRequired,
     SourceUnavailable,
     BoardApprovalRequired,
@@ -178,6 +180,9 @@ pub(super) fn decide(f: &Facts) -> Step {
     }
     if !f.sources_ready {
         return Wait(SourceUnavailable);
+    }
+    if let Some(block) = f.proposal {
+        return Wait(block);
     }
     if f.partial {
         return Wait(IncompleteStaffing);
