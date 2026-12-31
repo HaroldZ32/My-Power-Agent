@@ -265,6 +265,63 @@ fn direct_manager_catalog_and_store_exclude_appointments_and_arbitrary_candidate
 }
 
 #[test]
+fn direct_manager_hold_keeps_the_member_reference_and_reports_the_blocker() {
+    let mut s = officer(2);
+    let t = open(&mut s);
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let members = invoke(
+        &mut s,
+        &t,
+        "chat_lookup",
+        json!({"view":"people","project_ref":uid}),
+    )
+    .unwrap();
+    let member = members["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "8382")
+        .unwrap();
+    let args = json!({"action":"create","project_ref":uid,"outcome":mint_random_hex(16).unwrap(),
+        "assignee_ref":member["assignee_ref"],"dispatch":"hold","work_kind":"read_only"});
+    let data = s
+        .secretary(
+            &json!({"action":"personal.tool","request_id":t["request_id"],"attempt":t["starts"],
+          "actor":t["to"]["id"],"tool":"chat_goal","args":args,"finish_handoff":true}),
+        )
+        .unwrap()
+        .value;
+    assert_eq!(data["handoff_finished"], true, "{data}");
+    assert_eq!(data["execution"], "hold");
+    assert_eq!(data["claimed"], false);
+    let before = receipt(&s.db, field(&t, "request_id").unwrap()).unwrap();
+    let message = field(&before, "answer").unwrap();
+    assert!(
+        message.contains("LOCKED") && message.contains("hold") && !message.contains("READY"),
+        "{message}"
+    );
+    recover(&s.db).unwrap();
+    let b = board(&s.db);
+    assert_eq!(b.orders.len(), 1);
+    let order = &b.orders[0];
+    assert_eq!(data["goal"], order.id);
+    assert_eq!(order.owner, "8381");
+    assert_eq!(
+        order.dispatch_scope.as_ref().unwrap().assignee.as_deref(),
+        Some("8382")
+    );
+    assert_eq!(count(&s.db, "SELECT count(*) FROM chat_requests"), 0);
+    assert_eq!(
+        count(
+            &s.db,
+            "SELECT count(*) FROM dispatch_actions WHERE action='manager'"
+        ),
+        0
+    );
+    assert_eq!(count(&s.db, "SELECT count(*) FROM work_runs"), 0);
+}
+
+#[test]
 fn direct_manager_goal_goes_to_the_leader_and_never_reserves_its_own_office() {
     for level in [0, 1, 2] {
         let mut s = officer(level);

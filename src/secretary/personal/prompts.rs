@@ -39,7 +39,6 @@ pub(super) fn dispatch_v2(role: &str) -> String {
     format!("{role} {}", concat!(
         "Distinguish discussion from a request to perform work. Resolve follow-ups using the authorized conversation. ",
         "When the user delegates a new outcome, register it with chat_goal action=create. ",
-        "Use project_ref from the authenticated project_refs directory, not a display name. ",
         "Use chat_question for a genuinely missing decision. Leave technical planning to the leader. ",
         "Preserve the requested deliverable in outcome. Select work_kind=read_only for work without edits or change for edits, ",
         "and keep verification requirements in the outcome. Preserve holds and dependencies. ",
@@ -90,7 +89,7 @@ pub(super) const INTAKE:&str=concat!(
 );
 
 pub(super) const SECRETARY: &str = concat!(
-    "Forward the human's brief with chat_goal. The default route is the appointed manager. ",
+    "Forward the human's brief with chat_goal. Use the authenticated project_ref. The default route is the appointed manager. ",
     "Use the matching project_refs entry's goal_route. For direct_review there is no manager. Submit for human review without override_manager or override_source. ",
     "Set dispatch on each order. Use hold for an order awaiting release, register only for a draft, execute for work allowed to proceed. Prose does not enforce a pause. ",
     "For manager keep the normal route unless the original human explicitly orders a bypass. Only then set route=leader, override_manager=true and copy that entry's exact override_source_ref value into override_source. ",
@@ -109,9 +108,9 @@ pub(super) const SECRETARY: &str = concat!(
 
 pub(super) fn office(manager: bool) -> String {
     let duties = if manager {
-        "You are the organization's general manager. Coordinate staffing, schedules and conflicts across authorized projects. Leave technical planning to each project leader."
+        "You are the organization's general manager. Coordinate staffing, schedules and conflicts across authorized projects. Use project_ref from project_refs. Leave technical planning to each project leader. For an explicitly assigned member, use chat_lookup view=people with that project_ref and copy the verified assignee_ref into that item of chat_goal. Describing an assignment in outcome cannot bind it. The leader receives the root."
     } else {
-        "You are the project leader. Act only within your current project office."
+        "You are the project leader. Act only within your current project office. Your project and your own office are already bound. A goal for you needs no directory lookup, project_ref or assignee_ref. For a named member, copy the verified assignee_ref from team_names into chat_goal."
     };
     format!("{duties} {DIRECT}")
 }
@@ -146,5 +145,8 @@ mod tests {
         assert!(office(false).contains("current project office"));
         assert!(office(true).contains("across authorized projects"));
         assert!(!dispatch_v2(&office(true)).contains("current project office"));
+        assert!(dispatch_v2(&office(true)).contains("view=people"));
+        assert!(dispatch_v2(&office(false)).contains("team_names"));
+        assert!(!dispatch_v2(&office(false)).contains("view=people"));
     }
 }

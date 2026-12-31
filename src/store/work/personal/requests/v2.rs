@@ -775,6 +775,12 @@ fn handoff_receipt(result: &Value) -> Option<String> {
             } else {
                 item["goal"].as_str()?
             };
+            if state == "READY" {
+                if let Some(reason) = item["blocked"].as_str() {
+                    let intent = item["execution"].as_str().unwrap_or("blocked");
+                    return Some(format!("{id} · LOCKED · {intent} · {reason}"));
+                }
+            }
             Some(format!("{id} · {state}"))
         })
         .collect::<Option<Vec<_>>>()?;
