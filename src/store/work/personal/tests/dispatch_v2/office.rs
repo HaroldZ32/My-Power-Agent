@@ -160,6 +160,144 @@ fn do_review(s: &mut Store, card: &Value, platform: Value) {
 }
 
 #[test]
+fn dispatch_v2_reviewed_order_uses_the_progress_reference_and_replays_the_old_key() {
+    let (mut s, t, spec) = setup();
+    let order = reviewed_goal(&mut s, &tool(&t, &spec))["goal"].clone();
+    assert!(order.is_string());
+    let board = |s: &Store| {
+        Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "delta").unwrap().unwrap(),
+        )
+        .unwrap()
+    };
+    let base = board(&s);
+    let mut req = tool(
+        &t,
+        &json!({"action":"cancel","project_ref":spec["project_ref"],
+       "order_id":order,"board_version":base.version}),
+    );
+    req["tool"] = json!("chat_order");
+    let before = count(&s.db, "chat_requests");
+    let mut bad = req.clone();
+    bad["args"]["order"] = json!(mint_random_hex(16).unwrap());
+    assert_eq!(
+        s.secretary(&bad).unwrap_err().code(),
+        "conflicting_order_references"
+    );
+    bad = req.clone();
+    bad["args"]["board_version"] = json!(base.version + 1);
+    assert_eq!(
+        s.secretary(&bad).unwrap_err().code(),
+        "board_version_changed"
+    );
+    bad = req.clone();
+    bad["args"]["order_id"] = json!(mint_random_hex(16).unwrap());
+    assert_eq!(s.secretary(&bad).unwrap_err().code(), "unknown_order");
+    assert_eq!(count(&s.db, "chat_requests"), before);
+    let card = s.secretary(&req).unwrap().value;
+    assert_eq!(card["state"], "needs_review", "{card}");
+    let mut legacy = req.clone();
+    legacy["args"].as_object_mut().unwrap().remove("order_id");
+    legacy["args"]["order"] = order.clone();
+    assert_eq!(
+        s.secretary(&legacy).unwrap().value["request"],
+        card["request"]
+    );
+    assert_eq!(board(&s).version, base.version);
+    do_review(&mut s, &card, Value::Null);
+    let changed = board(&s);
+    assert_eq!(
+        changed.orders[changed.index(order.as_str().unwrap()).unwrap()].state,
+        "CANCELLED"
+    );
+    for r in [req, legacy] {
+        let done = s.secretary(&r).unwrap().value;
+        assert_eq!(done["request"], card["request"]);
+        assert_eq!(done["state"], "done");
+        assert_eq!(done["replay"], true);
+    }
+    assert_eq!(count(&s.db, "chat_requests"), before + 1);
+    assert_eq!(board(&s).version, changed.version);
+}
+
+#[test]
+fn dispatch_v2_reviewed_order_stale_sibling_has_a_terminal_receipt_and_batch_is_atomic() {
+    let (mut s, t, mut spec) = setup();
+    let mut goals = Vec::new();
+    for item in 1..=4 {
+        spec["item"] = json!(item);
+        spec["outcome"] = json!(mint_random_hex(16).unwrap());
+        let order = reviewed_goal(&mut s, &tool(&t, &spec))["goal"].clone();
+        assert!(order.is_string());
+        goals.push(order);
+    }
+    let board = |s: &Store| {
+        Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "delta").unwrap().unwrap(),
+        )
+        .unwrap()
+    };
+    let before = board(&s);
+    let cancel = |n: usize| {
+        let mut req = tool(
+            &t,
+            &json!({"action":"cancel","item":n+1,"project_ref":spec["project_ref"],
+            "order_id":goals[n],"board_version":before.version}),
+        );
+        req["tool"] = json!("chat_order");
+        req
+    };
+    let first = s.secretary(&cancel(0)).unwrap().value;
+    let second = s.secretary(&cancel(1)).unwrap().value;
+    assert_eq!(first["state"], "needs_review");
+    assert_eq!(second["state"], "needs_review");
+    do_review(&mut s, &first, Value::Null);
+    let after = board(&s);
+    let q = requests::get(&s.db, field(&second, "request").unwrap()).unwrap();
+    let approval=s.secretary(&json!({"action":"personal.decide","id":q["id"],"decision":"approve","revision":q["revision"],"review_id":q["review_id"]})).unwrap().value;
+    assert_eq!(approval["state"], "executing");
+    let stale = s
+        .secretary(&json!({"action":"personal.perform","id":q["id"],"resume":true}))
+        .unwrap()
+        .value;
+    assert_eq!(stale["state"], "obsolete", "{stale}");
+    assert_eq!(stale["reason"], "board_version_changed");
+    assert_eq!(stale["confirmed"], false);
+    assert_eq!(stale["result"]["cancelled_count"], 0);
+    assert_eq!(stale["result"]["unexecuted_count"], 1);
+    assert_eq!(s.secretary(&cancel(1)).unwrap().value["state"], "obsolete");
+    assert_eq!(board(&s).version, after.version);
+    let mut batch = tool(
+        &t,
+        &json!({"action":"clear_queue","project_ref":spec["project_ref"],
+        "board_version":after.version,"orders":[goals[1],goals[2]]}),
+    );
+    batch["tool"] = json!("chat_order");
+    let mut wrong = batch.clone();
+    wrong["args"]["orders"][1] = json!(mint_random_hex(8).unwrap());
+    assert_eq!(s.secretary(&wrong).unwrap_err().code(), "unknown_order");
+    let count_before = count(&s.db, "chat_requests");
+    let card = s.secretary(&batch).unwrap().value;
+    assert_eq!(card["state"], "needs_review", "{card}");
+    assert_eq!(board(&s).version, after.version);
+    do_review(&mut s, &card, Value::Null);
+    let end = board(&s);
+    assert_eq!(end.version, after.version + 1);
+    for (i, id) in goals.iter().enumerate() {
+        let order = &end.orders[end.index(id.as_str().unwrap()).unwrap()];
+        assert_eq!(order.state, if i == 3 { "READY" } else { "CANCELLED" });
+    }
+    let replay = s.secretary(&batch).unwrap().value;
+    assert_eq!(replay["state"], "done");
+    assert_eq!(replay["replay"], true);
+    assert_eq!(replay["request"], card["request"]);
+    assert_eq!(board(&s).version, end.version);
+    assert_eq!(count(&s.db, "chat_requests"), count_before + 1);
+}
+
+#[test]
 fn dispatch_v2_native_board_control_requires_current_board_and_review() {
     let (mut s, t, spec) = setup();
     let board = |s: &Store| {

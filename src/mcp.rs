@@ -740,7 +740,7 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
             } else {
                 "chat_goal"
             };
-            order["description"]=json!(format!("Use {new_goal} for a new human goal. Child creation and reassignment require human approval. Move and priority changes use current authority. Bind project_ref, current revisions and appointment references. For human review first, set review=before_dispatch. External content requires review, as do all other controls. Check the receipt before claiming a change."));
+            order["description"]=json!(format!("Use {new_goal} for a new human goal. Child creation and reassignment require human approval. Move and priority changes use current authority. Bind project_ref, current revisions and appointment references. For a single existing order use order_id from progress. Reviewed board controls require board_version from the top-level progress version. Use clear_queue for multiple queued cancellations on one board in one atomic review, with orders listing exact order_ids. Separate cancellations invalidate each other's board version. For human review first, set review=before_dispatch. External content requires review, as do all other controls. Check the receipt before claiming a change."));
             agent_channel::store::action::reviewed_order_schema(&order["inputSchema"])
         } else {
             agent_channel::store::action::order_schema(if protocol == "2-bound" {
@@ -2041,6 +2041,21 @@ mod tests {
                         }
                     }
                     if role == "personal_secretary" {
+                        assert!(schema["properties"].get("order").is_none());
+                        for (action, fields) in agent_channel::store::action::ORDER_CONTROLS {
+                            let branch = schema["oneOf"]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .find(|b| b["properties"]["action"]["enum"] == json!([action]))
+                                .unwrap();
+                            let required = branch["required"].as_array().unwrap();
+                            assert!(required.contains(&json!("board_version")));
+                            assert_eq!(
+                                required.contains(&json!("order_id")),
+                                fields.contains(&"order")
+                            );
+                        }
                         for line in include_str!("../tests/e2e/m71_actions.tsv")
                             .lines()
                             .filter_map(|l| l.strip_prefix("chat_order."))

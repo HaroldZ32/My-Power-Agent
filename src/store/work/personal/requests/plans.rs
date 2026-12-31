@@ -3118,6 +3118,18 @@ pub(in crate::store::work) fn perform(
         Err(_) if r["format"] == seats::FORMAT => {
             return seats::obsolete(tx, &r, "plan_conditions_changed", &Value::Null)
         }
+        // The v2 adapter verifies the board before the native preview. A
+        // changed version can never become current again. Existing effects
+        // were reconciled above. Reuse the order invalidation receipt.
+        Err(e)
+            if !issuing
+                && call.tool == "chat_order"
+                && r["reviewed_operation"] == true
+                && e.code() == "board_version_changed"
+                && summary(tx, id)?.is_empty() =>
+        {
+            Preview::Unavailable("board_version_changed")
+        }
         other => other?,
     };
     let effect = match checked {

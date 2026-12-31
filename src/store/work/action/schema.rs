@@ -222,17 +222,26 @@ pub const ORDER_CONTROLS: &[(&str, &[&str])] = &[
 
 pub fn reviewed_order_schema(native: &Value) -> Value {
     let mut schema = order_schema(Entry::Directory);
+    schema["properties"]["order_id"]["description"] = json!("Exact order_id from progress for a single existing order. Never use its display title or position.");
+    schema["properties"]["board_version"]["description"] = json!("Top-level version from this project's current progress page, distinct from an order revision.");
     for (action, fields) in ORDER_CONTROLS {
         let mut keys = json!({"project_ref":{},"board_version":{},"item":{},"note":{}});
         let mut required = vec!["project_ref", "board_version"];
         for &field in fields.iter().chain(std::iter::once(&"note")) {
+            // Use the same external field as progress, move and reassign.
+            let field = if field == "order" { "order_id" } else { field };
             keys[field] = json!({});
             if schema["properties"][field].is_null() {
                 schema["properties"][field] = native["properties"][field].clone();
             }
             if matches!(
                 field,
-                "order" | "question_id" | "integration_id" | "scope_id" | "automatic" | "approve"
+                "order_id"
+                    | "question_id"
+                    | "integration_id"
+                    | "scope_id"
+                    | "automatic"
+                    | "approve"
             ) {
                 required.push(field);
             }
@@ -246,5 +255,6 @@ pub fn reviewed_order_schema(native: &Value) -> Value {
             .unwrap()
             .push(branch(&keys, &[action], &required));
     }
+    schema["properties"]["orders"]["description"] = json!("For clear_queue use one array of exact order_ids for all selected queued orders in this project. Omit only for a request covering the entire eligible queue.");
     schema
 }
