@@ -638,6 +638,25 @@ impl App {
                             .message(format!("#{seq} {}", tr("Reply", "答复"))),
                     );
                 }
+                for handoff in items(&turn["assignment_handoffs"]) {
+                    let gap = if handoff["gap"] == "missing_leader" {
+                        tr("Leader needed", "尚缺负责人")
+                    } else {
+                        tr("Staffing pending", "待配置团队")
+                    };
+                    sections.push(Section::new(
+                        format!("{id}/handoff/{}", text(&handoff["assignment_ref"])),
+                        format!(
+                            "{} · {} {} · {} #{} · {gap}",
+                            visible(text(&handoff["project"])),
+                            tr("Item", "分项"),
+                            handoff["item"],
+                            tr("Planning accepted by manager", "规划已由总经理接手"),
+                            visible(text(&handoff["manager"]))
+                        ),
+                        accent,
+                    ));
+                }
                 for followup in items(&turn["followups"]) {
                     let reply = followup["answer"]
                         .as_str()

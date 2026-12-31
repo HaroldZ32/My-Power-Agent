@@ -218,3 +218,35 @@ pub(in crate::store::work) fn check_evidence(
     }
     Ok(())
 }
+
+// A manager can accept after the secretary has already replied. Keep the
+// answer intact and render later receipts separately on the original turn.
+pub(in crate::store::work) fn handoffs(
+    db: &Connection,
+    audience: &str,
+    turns: &mut [Value],
+) -> Result<()> {
+    let mut q=db.prepare("SELECT a.id,a.item FROM assignments a
+        JOIN assignment_plans p ON p.assignment_id=a.id AND p.revision=a.revision AND p.purpose='manager_plan'
+        JOIN assignment_attempts t ON t.attempt_id=p.attempt_id AND t.receipt->>'accepted'=1
+        WHERE a.issuer='0' AND a.device='local' AND a.audience=? AND a.origin_turn=? AND a.withdrawn_ms IS NULL
+        ORDER BY a.item LIMIT 16")?;
+    for turn in turns {
+        let mut rows = q.query(params![audience, field(turn, "request_id")?])?;
+        let mut receipts = Vec::new();
+        while let Some(row) = rows.next()? {
+            let current = facts::load(db, &row.get::<_, String>(0)?)?;
+            if current.visible(db, audience)? {
+                let summary = project(db, &current, false)?;
+                if summary["handoff"]["accepted"] == true {
+                    receipts.push(json!({"item":row.get::<_,i64>(1)?,"assignment_ref":current.id,"project":current.project,
+                        "revision":current.revision,"manager":summary["assigned_to"],"gap":summary["blocked"]}));
+                }
+            }
+        }
+        if !receipts.is_empty() {
+            turn["assignment_handoffs"] = json!(receipts);
+        }
+    }
+    Ok(())
+}

@@ -1,4 +1,4 @@
-//! The terminal is absent. Drive the actual three secretary watchers with
+//! The terminal is absent. Drive the actual secretary watchers with
 //! a paused Tokio timer and the same thread's store clock. All worker traffic
 //! goes through this channel, including any accidental periodic reads.
 use super::*;
@@ -60,13 +60,19 @@ async fn exercise() {
             else {
                 panic!("unexpected host or other worker request")
             };
-            let action = field(&request, "action").unwrap().to_owned();
+            let mut action = field(&request, "action").unwrap().to_owned();
+            if action == "assignment.runtime" {
+                action.push('/');
+                action.push_str(field(&request, "phase").unwrap());
+            }
             assert!(
                 matches!(
                     action.as_str(),
                     "tick"
                         | "personal.reconcile"
                         | "manager.queue"
+                        | "assignment.runtime/recover"
+                        | "assignment.runtime/pending"
                         | "dispatch.resume"
                         | "personal.host_pending"
                 ),
@@ -89,6 +95,21 @@ async fn exercise() {
     for action in ["tick", "personal.reconcile", "manager.queue"] {
         assert!(init.iter().any(|a| a == action), "{init:?}");
     }
+    let planning = init
+        .iter()
+        .filter(|a| a.starts_with("assignment.runtime/"))
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    // Startup reconciliation and discovery may read once. The hour-by-hour
+    // checks below reject every recurring read, including both of these.
+    assert!(
+        matches!(
+            planning.as_slice(),
+            ["assignment.runtime/recover"]
+                | ["assignment.runtime/recover", "assignment.runtime/pending"]
+        ),
+        "{planning:?}"
+    );
     let start = tokio::time::Instant::now();
     let mut child = String::new();
     for step in 0..4 {

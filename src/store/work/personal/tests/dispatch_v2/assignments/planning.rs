@@ -128,6 +128,11 @@ fn assignment_planning_needs_a_named_authenticated_receipt_and_survives_restart(
     let mut s = Store::open(&path, 32, Default::default()).unwrap();
     drain(&mut s);
     assert_eq!(detail(&mut s, &id)["handoff"], accepted);
+    let chat = list(&s.db, &json!({})).unwrap();
+    assert_eq!(
+        chat["items"][0]["assignment_handoffs"][0]["manager"],
+        "8921"
+    );
     assert_eq!(detail(&mut s, &id)["state"], "accepted_by_manager");
     assert!(call(&mut s, "claim", &Value::Null).unwrap().is_null());
     no_work(&s);

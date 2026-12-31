@@ -26,7 +26,7 @@ pub(super) use command::{can_intake, consumed_answer, execute, Input};
 pub(in crate::store) use node::install;
 pub(super) use node::origin;
 pub(super) use outbox::{invalidate, Scope};
-pub(super) use view::{check_evidence, page};
+pub(super) use view::{check_evidence, handoffs, page};
 
 #[cfg(test)]
 mod tests;

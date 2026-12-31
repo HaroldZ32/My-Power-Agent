@@ -244,6 +244,9 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
         None
     };
     turns.reverse();
+    if contact.address.role == "secretary" {
+        assignment::handoffs(db, &contact.address.identity, &mut turns)?;
+    }
     let mut view = json!({"peer":contact, "items":turns, "next":next});
     if contact.address.role == "secretary" && before == i64::MAX {
         view["assignment_alerts"] = assignment::alerts(db, &contact.address.identity)?;
