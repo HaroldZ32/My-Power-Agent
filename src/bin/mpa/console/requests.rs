@@ -1393,7 +1393,19 @@ fn assignment_creation_draws_and_commits_distinct_board_choices() {
             .iter()
             .map(|c| c.symbol())
             .collect::<String>();
-        for shown in ["receipt-765", "milestone-11", "scope-12", "8921", "cloud"] {
+        assert!(
+            !screen.contains(tr("Dispatch assignment", "交办派发")),
+            "{screen}"
+        );
+        assert!(!screen.contains(tr("Recipient", "经办人")), "{screen}");
+        for shown in [
+            "receipt-765",
+            "milestone-11",
+            "scope-12",
+            "8921",
+            "cloud",
+            tr("Team planning", "团队规划"),
+        ] {
             assert!(screen.contains(shown), "{screen}");
         }
         for i in 0..panel.options().len() {

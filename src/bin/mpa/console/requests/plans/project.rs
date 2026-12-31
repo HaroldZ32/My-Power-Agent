@@ -42,7 +42,12 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                     tr("Assignment", "交办"),
                     label(&e["assignment_ref"]),
                     e["assignment_revision"],
-                    label(&e["assignment_intent"])
+                    match text(&e["assignment_intent"]) {
+                        "staff" => tr("Team planning", "团队规划").into(),
+                        "create" => tr("Create only", "仅建项").into(),
+                        "execute" => tr("Execution requested", "请求执行").into(),
+                        _ => label(&e["assignment_intent"]),
+                    }
                 ));
                 lines.push(format!(
                     "  {} {}",
@@ -52,7 +57,15 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
                 lines.push(format!(
                     "  {} {}",
                     tr("Limits", "约束"),
-                    view::visible(&e["assignment_limits"].to_string())
+                    match e["assignment_limits"].as_object() {
+                        Some(limits) if limits.is_empty() => tr("None", "无").into(),
+                        Some(limits)
+                            if limits.len() == 1 && limits.contains_key("restrictions") =>
+                        {
+                            label(&e["assignment_limits"]["restrictions"])
+                        }
+                        _ => view::visible(&e["assignment_limits"].to_string()),
+                    }
                 ));
                 if e["manager"].is_string() {
                     lines.push(format!(
