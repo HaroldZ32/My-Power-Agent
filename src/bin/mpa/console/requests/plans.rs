@@ -686,6 +686,11 @@ fn describe(r: &Value, actionable: bool) -> String {
                     tr("File changes within scope", "按所列范围写入")
                 }
             ));
+            lines.push(format!(
+                "{} · {}",
+                tr("Project path limit", "项目路径上限"),
+                view::visible(&x["inbound"].to_string())
+            ));
             if let Ok(choice) = serde_json::from_value(r["decision"]["execution"]["choice"].clone())
             {
                 lines.push(format!(

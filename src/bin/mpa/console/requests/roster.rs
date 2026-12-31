@@ -258,7 +258,7 @@ fn assignment_proposal_execution_choice_is_visible_separate_and_bound_to_this_dr
     e["people"][0]["id"] = json!("8123");
     e["target"]["leader"] = json!("8123");
     e["proposal"]["execution"] = json!({"format":agent_channel::secretary::APPOINTMENT_CONSENT_FORMAT,
-        "operation_id":"op2","origin_turn":"origin987","source":"local_human_composer"});
+        "operation_id":"op2","origin_turn":"origin987","source":"local_human_composer","inbound":["."],"goal_only":false});
     e["proposal"]["turn"] = json!("t");
     e["proposal"]["limits"] = json!({"work_kind":"read_only","delivery":"local_only"});
     let draw = |p: &mut Panel, w, h| {

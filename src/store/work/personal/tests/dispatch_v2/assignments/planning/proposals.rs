@@ -36,7 +36,15 @@ fn offer(s: &mut Store) -> Value {
     let mut invalid = req.clone();
     invalid["args"]["seats"][1]["revision"] = json!(2);
     assert!(s.secretary(&invalid).is_err());
-    assert_eq!(count(&s.db, "chat_requests"), 0);
+    assert_eq!(
+        s.db.query_row(
+            "SELECT count(*) FROM chat_requests WHERE body->>'manager_proposal'=1",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
     let result = s.secretary(&req).unwrap().value;
     assert!(s.secretary(&req).is_err());
     call(s, "host_exit", &job).unwrap();
@@ -284,4 +292,60 @@ fn assignment_proposal_consent_is_separate_exact_and_atomic() {
         drain(&mut s);
         no_work(&s);
     }
+}
+
+#[test]
+fn assignment_first_appointment_turn_queued_before_upgrade_has_no_consent_control() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("box");
+    let mut s = configured(&path, true, false);
+    let key = mint_random_hex(8).unwrap();
+    let mut input = message(&s.db, &key);
+    input["text"] = json!(mint_random_hex(8).unwrap());
+    input["dispatch_protocol"] = json!(2);
+    s.secretary(&input).unwrap();
+    s.db.execute("UPDATE personal_turns SET body=json_remove(body,'$.appointment_consent_format') WHERE request_id=?",[&key]).unwrap();
+    let t = launch(&s.db, &key).unwrap();
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    s.secretary(&create(&t, &json!({"project_ref":uid}), 1))
+        .unwrap();
+    let q = offer(&mut s);
+    assert!(q["effect"]["proposal"].get("execution").is_none());
+    let mut fake = approve(&q);
+    fake["execution"] = json!({"choice":"execute"});
+    assert!(s.secretary(&fake).is_err());
+    assert_eq!(
+        s.secretary(&approve(&q)).unwrap().value["state"],
+        "executing"
+    );
+    no_work(&s);
+}
+
+#[test]
+fn assignment_first_appointment_competing_choices_commit_exactly_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("box");
+    let (mut s, _, _) = empty(&path, true);
+    let q = offer(&mut s);
+    let mut other = Store::open(&path, 32, Default::default()).unwrap();
+    let start = std::sync::Barrier::new(2);
+    let mut execute = approve(&q);
+    execute["execution"]["choice"] = json!("execute");
+    let team = approve(&q);
+    let winner = std::thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            start.wait();
+            s.secretary(&execute).is_ok()
+        });
+        start.wait();
+        let second = other.secretary(&team).is_ok();
+        assert_ne!(first.join().unwrap(), second);
+        second
+    });
+    let saved = requests::get(&s.db, field(&q, "id").unwrap()).unwrap();
+    assert_eq!(
+        saved["decision"]["execution"],
+        (if winner { &team } else { &execute })["execution"]
+    );
+    no_work(&s);
 }

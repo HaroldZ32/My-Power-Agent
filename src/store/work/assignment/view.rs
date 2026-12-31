@@ -86,6 +86,26 @@ fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
         "review_required":f.review,"work_kind":r.constraints["work_kind"],"delivery":r.constraints["delivery"],
         "order_id":r.order,"leader":leader,"assigned_to":Value::Null,
         "effect":if r.order.is_some(){"issued"}else if r.withdrawn{"withdrawn"}else if r.revision==1{"registered"}else{"revised"}});
+    if f.authorized
+        && !f.root
+        && r.needs_appointment
+        && r.ceiling["appointment_consent_format"].is_string()
+    {
+        entry["execution_change"] = if f.project == Binding::Changed {
+            json!("project")
+        } else if f.manager_changed {
+            json!("manager")
+        } else {
+            f.personnel["change"].clone()
+        };
+    }
+    if f.authorized && f.staffing_done {
+        let choice = &f.personnel["appointments"]["execution"]["choice"];
+        if choice.is_string() {
+            entry["execution_choice"] = choice.clone();
+            entry["paused"] = json!(f.paused || choice == "defer");
+        }
+    }
     if let Some(receipt) = &r.created {
         entry["creation"] = json!({"operation_id":r.creation,"revision":receipt.revision,
             "project":receipt.project,"project_ref":receipt.uid,"state":receipt.state,"verified":receipt.verified,
@@ -290,9 +310,17 @@ pub(in crate::store::work) fn handoffs(
                         "verified":proof.verified,"changed":proof.changed,"gap":summary["blocked"]}));
                     }
                 }
-                if summary["handoff"]["accepted"] == true {
+                if current.order.is_some()
+                    && current.needs_appointment
+                    && summary["claimed"].is_boolean()
+                    && current.ceiling["appointment_consent_format"].is_string()
+                {
                     receipts.push(json!({"item":row.get::<_,i64>(1)?,"assignment_ref":current.id,"project":current.project,
-                        "revision":current.revision,"manager":summary["assigned_to"],"gap":if summary["intent"]=="staff" && summary["state"]=="complete" {json!("staffing_complete")}else{summary["blocked"].clone()}}));
+                        "revision":current.revision,"order_id":current.order,"claimed":summary["claimed"]}));
+                } else if summary["handoff"]["accepted"] == true {
+                    receipts.push(json!({"item":row.get::<_,i64>(1)?,"assignment_ref":current.id,"project":current.project,
+                        "revision":current.revision,"manager":summary["assigned_to"],"execution_choice":summary["execution_choice"],
+                        "state":summary["state"],"execution_change":summary["execution_change"],"gap":if summary["intent"]=="staff" && summary["state"]=="complete" {json!("staffing_complete")}else{summary["blocked"].clone()}}));
                 }
             }
         }

@@ -146,11 +146,17 @@ pub(in crate::store::work::personal) fn snapshot(db: &Connection, card: &Value) 
     if appointments.is_empty() || old["leader"].is_null() && !seen.contains(leader) {
         return conflict(RECONCILE);
     }
-    Ok(
-        json!({"request":card["id"],"review_id":card["review_id"],"draft_ref":card["draft_ref"],"draft_revision":card["draft_revision"],
+    let mut verified = json!({"request":card["id"],"review_id":card["review_id"],"draft_ref":card["draft_ref"],"draft_revision":card["draft_revision"],
         "operation_id":card["operation_id"],"assignment_ref":card["assignment_ref"],"assignment_revision":card["assignment_revision"],
-        "project_ref":uid,"leader":head,"seats":appointments}),
-    )
+        "project_ref":uid,"leader":head,"seats":appointments});
+    if old.get("execution").is_some() {
+        seat_decision::check_proposal(card, &card["decision"])?;
+        // Commit this exact choice with the actual appointments. A subsequent
+        // edit to either side must not turn a narrower choice into execution.
+        verified["execution"] = card["decision"]["execution"].clone();
+        verified["grant"] = old["execution"].clone();
+    }
+    Ok(verified)
 }
 
 // Never manufacture an appointment for historic cards from today's team.
@@ -177,6 +183,13 @@ pub(in crate::store::work) fn inspect(db: &Connection, id: &str) -> Result<Value
         return conflict(RECONCILE);
     }
     seat_decision::check_proposal(&q, &q["decision"])?;
+    if proof.get("execution").is_some() {
+        if q["decision"]["id"] != q["id"] || q["decision"]["revision"] != q["revision"] {
+            return conflict(RECONCILE);
+        }
+        staffing_history::verify(db, &q, &receipt(db, field(&q, "turn")?)?)?;
+        linked::verify_execution(db, &q)?;
+    }
     let steps = summary(db, id)?;
     let done = q["state"] == "done";
     let mut expected = usize::from(done);
@@ -222,6 +235,12 @@ pub(in crate::store::work) fn inspect(db: &Connection, id: &str) -> Result<Value
     if done {
         let saved = read_step(db, id, "team")?.ok_or_else(|| Error::Conflict(RECONCILE.into()))?;
         let current = snapshot(db, &q)?;
+        if saved["appointments"].is_object()
+            && saved["appointments"] == q["receipt"]["result"]["appointments"]
+            && saved["appointments"] != current
+        {
+            return conflict("staffing_appointment_changed");
+        }
         if d.phase != "applied"
             || q["receipt"]["confirmed"] != true
             || q["receipt"]["state"] != "done"

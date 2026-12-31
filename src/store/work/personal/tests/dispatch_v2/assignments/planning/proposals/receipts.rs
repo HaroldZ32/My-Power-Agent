@@ -35,14 +35,21 @@ fn verify_contact(s: &mut Store, request: &mut Value, p: &Value) {
 }
 
 fn hire(path: &Path) -> (Store, Value) {
-    let (mut s, _, _) = empty(path, true);
+    let (s, _, _) = empty(path, true);
+    finalize_team(path, s, "team_only", true)
+}
+fn finalize_team(path: &Path, mut s: Store, choice: &str, edit: bool) -> (Store, Value) {
     let q = offer(&mut s);
-    let next = s.secretary(&change(&q)).unwrap().value;
-    let q = requests::get(&s.db, next["request"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        s.secretary(&approve(&q)).unwrap().value["state"],
-        "executing"
-    );
+    let q = if edit {
+        let next = s.secretary(&change(&q)).unwrap().value;
+        let q = requests::get(&s.db, next["request"].as_str().unwrap()).unwrap();
+        q
+    } else {
+        q
+    };
+    let mut consent = approve(&q);
+    consent["execution"]["choice"] = json!(choice);
+    assert_eq!(s.secretary(&consent).unwrap().value["state"], "executing");
     let mut request = run(&q);
     let people = q["effect"]["people"].as_array().unwrap();
     for (i, p) in people.iter().enumerate() {
@@ -68,6 +75,12 @@ fn hire(path: &Path) -> (Store, Value) {
         assert_eq!(facts["seats"][i]["identity"], p["reference"]);
         assert_eq!(facts["seats"][i]["profile"], p["runtime"]["binding"]);
         assert!(facts["seats"][i]["appointment"].is_string());
+    }
+    // Lose the process immediately after commit, before the advance.
+    no_work(&s);
+    if choice != "team_only" {
+        drop(s);
+        return (Store::open(path, 32, Default::default()).unwrap(), q);
     }
     s = restart(s, path);
     let after = detail(&mut s, &q["assignment_ref"]);
@@ -192,4 +205,164 @@ fn assignment_seat_receipts_revised_roster_retains_only_previous_unissued_hires(
     assert_eq!(seats[0]["runtime"]["binding"]["profile_id"], "other");
     assert_eq!(count(&s.db, "chat_plan_steps"), 0);
     no_work(&s);
+}
+
+fn queue(s: &mut Store, phase: &str, t: &Value) -> Value {
+    s.secretary(&json!({"action":"manager.queue","phase":phase,"ticket":t}))
+        .unwrap()
+        .value
+}
+fn authorize_goal(s: &mut Store, t: &Value) -> Result<Value> {
+    Ok(s.secretary(&json!({"action":"manager.queue","phase":"tool","ticket":t,"actor":"8921","tool":"manager_submit",
+        "args":{"operation_id":t["operation_id"],"assignee_ref":t["assignee_ref"],"recommendation":"needs_review"}}))?.value)
+}
+fn decision(s: &mut Store, q: &Value) -> Value {
+    let id = &q["assignment_ref"];
+    for _ in 0..2 {
+        drain(s);
+    }
+    let d = detail(s, id);
+    let jobs = queue(s, "pending", &Value::Null);
+    assert_eq!(jobs.as_array().unwrap().len(), 1, "{jobs} {d}");
+    assert_eq!(jobs[0]["operation_id"], d["operation_id"]);
+    let info = queue(s, "inspect", &jobs[0]);
+    let t = &info["ticket"];
+    assert_eq!(t["assignment_ref"], *id);
+    assert_eq!(t["agent"], q["effect"]["target"]["leader"]);
+    assert_eq!(count(&s.db, "order_dispatch"), 0);
+    queue(s, "send", t);
+    t.clone()
+}
+
+#[test]
+fn assignment_first_appointment_recovers_into_one_manager_decision_then_one_root() {
+    for fresh in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("box");
+        let initial = if fresh {
+            projects::new_execution(&path)
+        } else {
+            empty(&path, true).0
+        };
+        let (mut s, q) = finalize_team(&path, initial, "execute", !fresh);
+        let t = decision(&mut s, &q);
+        authorize_goal(&mut s, &t).unwrap();
+        drop(s);
+        let mut s = Store::open(&path, 32, Default::default()).unwrap();
+        s.secretary(&json!({"action":"recover_turns"})).unwrap();
+        let done = queue(&mut s, "finish", &t);
+        assert!(done["update"]["goal"].is_string(), "{done}");
+        assert_eq!(queue(&mut s, "finish", &t)["replay"], true);
+        drain(&mut s);
+        let d = detail(&mut s, &q["assignment_ref"]);
+        assert_eq!(d["state"], "issued", "{d}");
+        assert_eq!(d["assigned_to"], t["agent"]);
+        assert_eq!(d["claimed"], false);
+        let mut turns = [json!({"request_id":q["turn"]})];
+        assignment::handoffs(
+            &s.db,
+            field(&q["requester"], "identity").unwrap(),
+            &mut turns,
+        )
+        .unwrap();
+        assert_eq!(
+            turns[0]["assignment_handoffs"][0]["order_id"],
+            d["order_id"]
+        );
+        assert_eq!(count(&s.db, "order_dispatch"), 1);
+        assert_eq!(count(&s.db, "chat_requests"), 2);
+        assert_eq!(count(&s.db, "work_runs"), 0);
+        database::dispatch::verify(&s.db, database::MAILBOX_WRITER).unwrap();
+        database::assignments::verify(&s.db, database::MAILBOX_WRITER).unwrap();
+    }
+}
+
+#[test]
+fn assignment_first_appointment_narrower_choices_cannot_reserve_after_restart() {
+    for choice in ["team_only", "record", "defer"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("box");
+        let (mut s, q) = finalize_team(&path, empty(&path, true).0, choice, false);
+        drain(&mut s);
+        let d = detail(&mut s, &q["assignment_ref"]);
+        assert_eq!(d["execution_choice"], choice, "{d}");
+        assert_eq!(d["paused"], choice == "defer");
+        if choice == "record" {
+            assert_eq!(d["state"], "registered");
+        }
+        no_work(&s);
+    }
+}
+
+#[test]
+fn assignment_first_appointment_offline_notifies_once_before_dispatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("box");
+    let (mut s, q) = finalize_team(&path, empty(&path, true).0, "execute", false);
+    online(&mut s, false);
+    drain(&mut s);
+    let alerts = |s: &Store| list(&s.db, &json!({})).unwrap()["assignment_alerts"].clone();
+    let first = alerts(&s);
+    assert_eq!(first[0]["assignment_ref"], q["assignment_ref"], "{first}");
+    assert_eq!(
+        detail(&mut s, &q["assignment_ref"])["blocked"],
+        "manager_offline"
+    );
+    s = restart(s, &path);
+    assert_eq!(alerts(&s), first);
+    assert_eq!(
+        s.db.query_row(
+            "SELECT count(*) FROM assignment_outbox WHERE kind='notify' AND receipt->>'inbox'=1",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    online(&mut s, true);
+    drain(&mut s);
+    assert_eq!(alerts(&s), json!([]));
+    decision(&mut s, &q);
+}
+
+#[test]
+fn assignment_first_appointment_fences_drift_before_and_after_manager_submit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("box");
+    let (mut s, q) = finalize_team(&path, empty(&path, true).0, "execute", false);
+    let t = decision(&mut s, &q);
+    let saved =
+        s.db.query_row("SELECT constraints_json FROM dispatch_items", [], |r| {
+            stored_json(r.get(0)?)
+        })
+        .unwrap();
+    let leader = field(&t, "agent").unwrap();
+    for sql in [
+        "UPDATE work_boards SET body=json_set(body,'$.appointments.'||?1,'reappointed')",
+        "UPDATE secretary_service SET policy=json_set(policy,'$.snapshots.delta',json_object('digest','fixture','write_paths',json_array('narrow'))) WHERE ?1 IS NOT NULL",
+        "UPDATE person_profiles SET identity='replacement' WHERE agent=?1",
+        "UPDATE chat_requests SET decision=json_set(decision,'$.execution.choice','team_only') WHERE body->>'manager_proposal'=1 AND ?1 IS NOT NULL",
+        "UPDATE assignment_attempts SET revoked_ms=1 WHERE purpose='manager_plan' AND ?1 IS NOT NULL",
+        "UPDATE secretary_service SET bindings='{}' WHERE ?1 IS NOT NULL",
+        "UPDATE assignment_revisions SET goal='changed' WHERE ?1 IS NOT NULL"
+    ]{
+        let tx=s.db.transaction().unwrap();
+        assert_eq!(tx.execute(sql,[leader]).unwrap(),1);
+        assert!(assignment::issuance::validate(&tx,field(&t,"operation_id").unwrap(),&saved,false).is_err(),"{sql}");
+        tx.rollback().unwrap();
+    }
+    authorize_goal(&mut s, &t).unwrap();
+    s.db.execute(
+        "UPDATE work_boards SET body=json_set(body,'$.appointments.'||?1,'reappointed')",
+        [leader],
+    )
+    .unwrap();
+    let _ = s.secretary(&json!({"action":"manager.queue","phase":"finish","ticket":t}));
+    drain(&mut s);
+    assert_eq!(count(&s.db, "order_dispatch"), 0);
+    assert_eq!(count(&s.db, "dispatch_actions"), 1);
+    assert_eq!(
+        detail(&mut s, &q["assignment_ref"])["execution_change"],
+        "appointment"
+    );
 }

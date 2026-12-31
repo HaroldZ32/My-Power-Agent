@@ -298,6 +298,10 @@ pub fn appointment_decision(
     let valid = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
     (x["format"] == super::APPOINTMENT_CONSENT_FORMAT
         && x["source"] == "local_human_composer"
+        && x["inbound"]
+            .as_array()
+            .is_some_and(|paths| paths.iter().all(valid))
+        && x["goal_only"].is_boolean()
         && valid(&x["operation_id"])
         && valid(&x["origin_turn"])
         && valid(&p["turn"])

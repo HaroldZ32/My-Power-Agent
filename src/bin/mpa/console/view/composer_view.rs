@@ -677,7 +677,58 @@ impl App {
                     ));
                 }
                 for handoff in items(&turn["assignment_handoffs"]) {
+                    if let Some(order) = handoff["order_id"].as_str() {
+                        sections.push(Section::new(
+                            format!("{id}/handoff/{}", text(&handoff["assignment_ref"])),
+                            format!(
+                                "{} · {} {} · {} · {}",
+                                visible(text(&handoff["project"])),
+                                tr("Item", "分项"),
+                                handoff["item"],
+                                visible(order),
+                                if handoff["claimed"] == true {
+                                    tr("Claimed", "已领取")
+                                } else {
+                                    tr("Issued, awaiting claim", "已派发，待领取")
+                                }
+                            ),
+                            accent,
+                        ));
+                        continue;
+                    }
                     let gap = match text(&handoff["gap"]) {
+                        _ if handoff["execution_change"] == "project" => tr(
+                            "Project instance changed. Execution frozen.",
+                            "项目实例已变，原开工许可已冻结",
+                        ),
+                        _ if handoff["execution_change"] == "manager" => tr(
+                            "Manager term changed. Execution frozen.",
+                            "总经理任期已变，原开工许可已冻结",
+                        ),
+                        _ if handoff["execution_change"] == "appointment" => tr(
+                            "Appointments changed. Execution frozen.",
+                            "任命记录已变，原开工许可已冻结",
+                        ),
+                        _ if handoff["execution_change"] == "scope" => tr(
+                            "Goal or scope changed. Execution frozen.",
+                            "目标或权限范围已变，原开工许可已冻结",
+                        ),
+                        "reconcile" => tr(
+                            "Check the original receipts before continuing",
+                            "请先核对原回执，暂不继续",
+                        ),
+                        "dispatch_reserved" => {
+                            tr("Awaiting the manager's decision", "已预约，待总经理决定")
+                        }
+                        "paused" => tr("Execution on hold", "暂缓执行"),
+                        "" if handoff["execution_choice"] == "record" => tr(
+                            "Appointments verified. Goal recorded only.",
+                            "任职已核实，目标仅登记",
+                        ),
+                        "" if handoff["execution_choice"] == "execute" => tr(
+                            "Appointments verified. Awaiting manager decision.",
+                            "任职已核实，待总经理决定",
+                        ),
                         "missing_leader" => tr("Leader needed", "尚缺负责人"),
                         "unanswered" => {
                             tr("Manager questions in Pending", "总经理提问待答，请查看待办")
