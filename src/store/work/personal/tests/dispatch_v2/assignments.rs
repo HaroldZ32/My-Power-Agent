@@ -773,3 +773,48 @@ fn assignment_field_errors_allow_the_same_item_to_be_corrected_without_reserving
     assert_eq!(count(&s.db, "assignments"), 1);
     assert_eq!(count(&s.db, "order_dispatch"), 0);
 }
+
+#[test]
+fn assignment_receipt_requires_a_project_for_delegation_and_resumes_the_same_item() {
+    for intent in ["record", "staff", "execute", "create"] {
+        let (mut s, t, spec) = setup();
+        let mut request = create(&t, &spec, 1);
+        let args = request["args"].as_object_mut().unwrap();
+        args.remove("project_ref");
+        args.insert("intent".into(), json!(intent));
+        let receipt = s.secretary(&request).unwrap().value;
+        assert_eq!(receipt["state"], "registered");
+        planning::drain(&mut s);
+        assert_eq!(count(&s.db, "assignment_attempts"), 0);
+        assert_eq!(count(&s.db, "work_orders"), 0);
+        if intent == "record" {
+            assert!(receipt.get("blocked").is_none());
+            assert!(receipt.get("next").is_none());
+            continue;
+        }
+        assert_eq!(receipt["blocked"], "project_required");
+        let next = &receipt["next"];
+        assert_eq!(next["tool"], "assignment_revise");
+        assert_eq!(next["assignment_ref"], receipt["assignment_ref"]);
+        assert_eq!(next["expected_revision"], 1);
+        let q = ask(&mut s, &t);
+        let leaf = resume(&mut s, &t, &q);
+        let revision = invoke(
+            &leaf,
+            "assignment_revise",
+            &json!({
+                "item":1, "assignment_ref":next["assignment_ref"], "expected_revision":1,
+                "changes":{"project_ref":spec["project_ref"]}
+            }),
+        );
+        let bound = s.secretary(&revision).unwrap().value;
+        assert_eq!(bound["operation_id"], receipt["operation_id"]);
+        assert_eq!(bound["assignment_ref"], receipt["assignment_ref"]);
+        assert_eq!(bound["revision"], 2);
+        assert!(bound.get("next").is_none());
+        assert!(bound.get("blocked").is_none());
+        assert_eq!(count(&s.db, "assignments"), 1);
+        assert_eq!(count(&s.db, "assignment_revisions"), 2);
+        assert_eq!(count(&s.db, "work_orders"), 0);
+    }
+}

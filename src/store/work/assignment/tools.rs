@@ -33,6 +33,7 @@ pub fn assignment_tools() -> Vec<Value> {
         "goal":{"type":"string","minLength":1},"constraints":{"type":"object","additionalProperties":false,"properties":limits},
         "paused":{"type":"boolean"},"source_indices":{"type":"array","description":"Ordered selection from this user turn. With local attachments explicitly select the indices per new goal, or [] for none. On revisions omission preserves the prior selection.","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":32}}
     }});
+    delta["properties"]["project_ref"]["description"] = json!("Authenticated reference of the existing project for this item. Staffing and work need a project before handoff.");
     let mut item = delta.clone();
     item["properties"]["item"] = number.clone();
     item["required"] = json!(["item", "goal", "intent"]);

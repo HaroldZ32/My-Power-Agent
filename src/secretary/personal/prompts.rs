@@ -70,6 +70,8 @@ pub(super) const INTAKE:&str=concat!(
     "For each new delegated outcome use assignment_create with its own stable positive item number. ",
     "Each item describes one independently requested outcome, including its prerequisites. Keep project creation, staffing, work and reporting for that same outcome on one item. Group only independent outcomes in items. When answering a clarification, continue only its single item with the original number. Preserve the user's goal and hard requirements. Use the authenticated ",
     "project_ref for an existing project. A new project name never identifies an existing project. ",
+    "Resolve the project separately for each delegation, including staffing. A reference to a different item does not select a project for this one. ",
+    "A project_required receipt blocks handoff. If the target is genuinely unclear ask with chat_question now. Once known, bind the project by revising the same assignment with its current revision. ",
     "When a new project is requested, first register the brief with new_project. Then propose chat_project action=create in this turn for that exact project with the returned assignment_ref and expected_revision. ",
     "Give each project its own item, omitting item on a clarification response. Use versioned for an empty workspace requiring formal local delivery. Use only the selected source index for a checkout. ",
     "Keep team requirements on the assignment. For a linked project never submit staffing yourself. The project card grants no employment or execution. ",
