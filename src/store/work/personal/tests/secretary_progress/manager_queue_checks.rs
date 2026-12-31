@@ -257,7 +257,8 @@ fn later_read(s: &Store) {
           SELECT 'newer',body->>'session',request_id,'chat_lookup','','{}','{}',? FROM personal_turns WHERE request_id='mq-parent'",
           [now_ms()]).unwrap();
     s.db.execute(
-        "UPDATE personal_turns SET body=json_insert(body,'$.review_sources[#]',
+        "UPDATE personal_turns SET body=json_insert(json_set(body,'$.review_required',json('true'),
+        '$.review_sources',json(coalesce(body->'review_sources','[]'))),'$.review_sources[#]',
         json_object('call_id','newer','audience',identity)) WHERE request_id='mq-parent'",
         [],
     )
@@ -582,7 +583,7 @@ fn manager_queue_managed_submission_wakes_dependent_reservation_after_chat_finis
     let mut delegated = req["args"].clone();
     delegated.as_object_mut().unwrap().remove("action");
     delegated["after"] = json!([{"item":1,"receipt":"submitted"}]);
-    let direct = json!({"route":"leader","work_kind":"read_only","project_ref":delegated["project_ref"],
+    let direct = json!({"route":"leader","override_manager":true,"override_source":req["request_id"],"work_kind":"read_only","project_ref":delegated["project_ref"],
         "outcome":mint_random_hex(8).unwrap()});
     req["args"] = json!({"action":"create","items":[direct,delegated]});
     let first = s.secretary(&req).unwrap().value;
@@ -893,6 +894,8 @@ fn secretary_direct_always_requires_one_review_and_never_grants_project_access()
                 };
                 if manager {
                     req["args"]["route"] = json!("leader");
+                    req["args"]["override_manager"] = json!(true);
+                    req["args"]["override_source"] = req["request_id"].clone();
                 }
                 let result = s.secretary(&req).unwrap().value;
                 assert_eq!(result["state"], "needs_review", "{result}");
@@ -907,6 +910,21 @@ fn secretary_direct_always_requires_one_review_and_never_grants_project_access()
                 assert_eq!(orders(&s), 0);
                 assert_eq!(phase(&mut s, "pending", &Value::Null).unwrap(), json!([]));
                 let mut approval = json!({"action":"personal.decide","id":card["id"],"decision":"approve","revision":card["revision"],"review_id":card["review_id"]});
+                if manager {
+                    assert_eq!(card["effect"]["bypassed_manager"], "8921");
+                    assert_eq!(
+                        card["effect"]["manager_epoch"],
+                        director::appointment(&s.db).unwrap()["epoch"]
+                    );
+                    assert_eq!(
+                        s.secretary(&approval).unwrap_err().code(),
+                        "upgrade_client_to_review_plan"
+                    );
+                    assert_eq!(orders(&s), 0);
+                    if decision != "deny" {
+                        approval["presented_format"] = card["effect"]["direct_format"].clone();
+                    }
+                }
                 match decision {
                     "approve" => {
                         let goal = s.secretary(&approval).unwrap().value["goal"].clone();
@@ -955,4 +973,109 @@ fn unauthorized_office_cannot_silently_redirect_a_goal_or_authorize_order_contro
     assert!(s.secretary(&req).is_err());
     assert_eq!(orders(&s), 0);
     assert_eq!(phase(&mut s, "pending", &Value::Null).unwrap(), json!([]));
+}
+
+#[test]
+fn secretary_direct_rejects_route_flag_unbound_source_and_external_material_before_card() {
+    for mode in [
+        "route",
+        "flag",
+        "wrong",
+        "untrusted",
+        "attachment",
+        "office",
+    ] {
+        let (mut s, mut req) = if mode == "office" {
+            ungranted(Some(1))
+        } else {
+            prepare(false)
+        };
+        req["args"]["route"] = json!("leader");
+        if mode != "route" {
+            req["args"]["override_manager"] = json!(true);
+        }
+        if !matches!(mode, "route" | "flag") {
+            req["args"]["override_source"] = if mode == "wrong" {
+                json!(mint_random_hex(16).unwrap())
+            } else {
+                req["request_id"].clone()
+            };
+        }
+        if mode == "untrusted" {
+            new_read(&s);
+        }
+        if mode == "attachment" {
+            s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.local_sources',json_array('/unused')) WHERE request_id=?",[field(&req,"request_id").unwrap()]).unwrap();
+        }
+        let result = s.secretary(&req).unwrap().value;
+        assert_eq!(result["state"], "denied", "{mode} {result}");
+        assert_eq!(
+            result["reason"],
+            if mode == "office" {
+                "manager_not_authorized_for_project"
+            } else {
+                "manager_override_requires_human_source"
+            }
+        );
+        assert_eq!(orders(&s), 0);
+        for table in ["chat_requests", "dispatch_actions", "dispatch_items"] {
+            assert_eq!(
+                s.db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn secretary_direct_rechecks_the_approved_effect_before_resuming_dependencies() {
+    for mode in ["expired_format", "unchanged", "read_before", "read_after"] {
+        let (mut s, mut req) = prepare(false);
+        let uid = req["args"]["project_ref"].clone();
+        let item = |n: i64| {
+            json!({"item":n,"project_ref":uid,"outcome":mint_random_hex(10).unwrap(),"work_kind":"read_only",
+           "route":"leader","override_manager":true,"override_source":req["request_id"]})
+        };
+        let mut second = item(2);
+        second["after"] = json!([{"item":1,"receipt":"approved"}]);
+        req["args"] = json!({"action":"create","items":[item(1),second]});
+        let first = s.secretary(&req).unwrap().value;
+        if mode == "read_before" {
+            later_read(&s);
+        }
+        let delayed = dispatch_v2::approve_dispatch(&mut s, &first["items"][1]);
+        assert_eq!(delayed["state"], "blocked");
+        if mode == "read_after" {
+            later_read(&s);
+        }
+        if mode == "expired_format" {
+            s.db.execute("UPDATE chat_requests SET decision=json_remove(decision,'$.presented_format') WHERE state='done'",[]).unwrap();
+        }
+        dispatch_v2::approve_dispatch(&mut s, &first["items"][0]);
+        s.work_control(WorkCommand::Recover).unwrap();
+        assert_eq!(
+            orders(&s),
+            if mode == "expired_format" { 1 } else { 2 },
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn secretary_direct_stale_disclosure_is_not_a_later_sibling_read() {
+    let (mut s, mut req) = prepare(false);
+    req["args"]["route"] = json!("leader");
+    req["args"]["override_manager"] = json!(true);
+    req["args"]["override_source"] = req["request_id"].clone();
+    let card = s.secretary(&req).unwrap().value;
+    let q = requests::get(&s.db, field(&card, "request").unwrap()).unwrap();
+    assert_eq!(card["state"], "needs_review");
+    later_read(&s);
+    s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.review_sources[0].call_id',?) WHERE request_id='mq-parent'",[field(&q,"call_id").unwrap()]).unwrap();
+    let approval = json!({"action":"personal.decide","decision":"approve","id":q["id"],"revision":q["revision"],
+        "review_id":q["review_id"],"presented_format":q["effect"]["direct_format"]});
+    assert_eq!(s.secretary(&approval).unwrap_err().code(), "stale_review");
+    assert_eq!(orders(&s), 0);
 }

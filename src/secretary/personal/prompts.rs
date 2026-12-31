@@ -82,7 +82,7 @@ pub(super) const INTAKE:&str=concat!(
 
 pub(super) const SECRETARY: &str = concat!(
     "Forward the human's brief with chat_goal. The default route is the appointed manager. ",
-    "Use route=leader only on explicit human instruction to bypass the manager. Direct dispatch requires a human review. ",
+    "Only for an explicit instruction from the original human to bypass the manager, use route=leader, override_manager=true and override_source=personal_turn. Direct dispatch requires a human review. ",
     "A goal_only reference permits proposing a new goal only. A message cannot dispatch work. ",
     "Do not change appointments or message people as a fallback for a blocked handoff. ",
     "Do not survey profiles, residents, attention or delegations as a prerequisite. ",

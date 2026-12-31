@@ -263,10 +263,14 @@ pub(in crate::store::work::personal) fn constraints(
         parent: None,
         plan: None,
     })?;
-    if spec.route == Route::Leader {
-        limits["manager"] = Value::Null;
-    } else if limits["ineligible_manager_epoch"].is_number() {
+    if limits["ineligible_manager_epoch"].is_number() {
         return conflict("manager_not_authorized_for_project");
+    }
+    let secretary = origin["model"]["origin"] == "secretary";
+    if secretary && (limits["manager"].is_null() || spec.route == Route::Leader) {
+        direct_authority(db, origin, spec, &mut limits)?;
+    } else if spec.override_manager.is_some() || spec.override_source.is_some() {
+        return conflict("invalid_dispatch_override");
     }
     if let Some(id) = limits["manager"].as_str() {
         limits["manager_identity"] = json!(address::person(db, id)?.address.identity);
@@ -276,6 +280,54 @@ pub(in crate::store::work::personal) fn constraints(
     limits["review_sources"] = origin["review_sources"].clone();
     limits["reviewed"] = json!(false);
     Ok(limits)
+}
+
+// A route preference never creates authority. Resolve the human source
+// from the sealed item, including during approval and dependency recovery.
+fn direct_authority(
+    db: &Connection,
+    origin: &Value,
+    spec: &Create,
+    limits: &mut Value,
+) -> Result<()> {
+    let office = director::appointment(db)?;
+    if office["agent"].is_null() {
+        if spec.override_manager.is_some()
+            || spec.override_source.is_some()
+            || limits["manager"].is_string()
+        {
+            return conflict("appointment_changed");
+        }
+        limits["vacancy_epoch"] = office["epoch"].clone();
+        return Ok(());
+    }
+    let key = field(origin, "request_id")?;
+    if spec.override_manager!=Some(true) || spec.override_source.as_deref()!=Some(key)
+        || origin["source"]!="local_human_composer" || origin["review_required"]==true
+        || ["review_sources","local_sources"].iter().any(|k|origin[*k].as_array().is_some_and(|a|!a.is_empty()))
+        || origin["to"]["role"]!="secretary" || !origin["resume_id"].is_null()
+        || !origin["parent_turn"].is_null() || limits["manager"]!=office["agent"]
+        || limits["manager_epoch"]!=office["epoch"] || !limits["leader"].is_string()
+        || !db.prepare("SELECT 1 FROM dispatch_sources s JOIN dispatch_call_items m ON m.source_id=s.id
+            JOIN chat_calls c ON c.id=m.call_id AND c.turn=s.request AND c.session=s.session AND c.tool='chat_goal'
+            JOIN personal_turns p ON p.request_id=s.request AND p.identity=s.audience
+            WHERE s.request=? AND s.session=? AND s.audience=? AND s.issuer='0' AND s.device='local' AND s.sealed=1
+            AND m.protocol=2 AND m.op_kind='root' AND m.item=? AND m.question_id IS NULL
+            AND p.body->>'source'='local_human_composer' AND p.body->>'session'=s.session AND s.original=p.body->>'text'")?
+            .exists(params![key,field(origin,"session")?,field(&origin["to"],"identity")?,spec.item])? {
+        return conflict("manager_override_requires_human_source")
+    }
+    limits["bypassed_manager"] = office["agent"].clone();
+    limits["manager"] = Value::Null;
+    Ok(())
+}
+
+fn direct_effect(effect: &mut Value, limits: &Value) {
+    if limits["bypassed_manager"].is_string() {
+        effect["bypassed_manager"] = limits["bypassed_manager"].clone();
+        effect["manager_epoch"] = limits["manager_epoch"].clone();
+        effect["direct_format"] = json!(crate::secretary::DIRECT_REVIEW_FORMAT);
+    }
 }
 
 pub(super) fn source(db: &Connection, parent: &Value) -> Result<String> {
@@ -440,10 +492,11 @@ fn card(call: &Call<'_>, spec: &Create, operation: &str, limits: Option<&Value>)
         ..*call
     };
     let mut result = if let Some(limits) = limits {
-        let effect = json!({"kind":"goal","action":"create","target":{"project":limits["project"],"instance":limits["project_ref"]},
+        let mut effect = json!({"kind":"goal","action":"create","target":{"project":limits["project"],"instance":limits["project_ref"]},
             "input":spec,"dispatcher":limits["manager"],"leader":limits["leader"],
             "secretary_direct":secretary_direct(call.turn, limits),
             "assignee":limits["resolved_assignee"]["agent"]});
+        direct_effect(&mut effect, limits);
         let review = sha256_hex(&json!([operation, effect, limits]).to_string());
         child.ask(
             "plan",
@@ -960,21 +1013,23 @@ pub(in crate::store::work) fn approve_tx(
     if q["dispatch_protocol"] != 2 || q["kind"] != "plan" || q["reviewed_operation"] == true {
         return decide(tx, req).map(ControlOutcome::plain);
     }
+    let mut allowed = vec!["action", "id", "revision", "decision", "review_id"];
     if q["assignment_ref"].is_string() {
-        models::check_fields(
-            req,
-            &[
-                "action",
-                "id",
-                "revision",
-                "decision",
-                "review_id",
-                "presented_format",
-            ],
-        )?;
-    } else {
-        models::check_fields(req, &["action", "id", "revision", "decision", "review_id"])?;
+        allowed.push("presented_format");
+        if req["presented_format"] != crate::secretary::ASSIGNMENT_REVIEW_FORMAT
+            || q["effect"]["assignment_format"] != req["presented_format"]
+        {
+            return conflict("upgrade_client_to_review_plan");
+        }
+    } else if q["limits"]["bypassed_manager"].is_string() {
+        allowed.push("presented_format");
+        if req["presented_format"] != crate::secretary::DIRECT_REVIEW_FORMAT
+            || q["effect"]["direct_format"] != req["presented_format"]
+        {
+            return conflict("upgrade_client_to_review_plan");
+        }
     }
+    models::check_fields(req, &allowed)?;
     if q["revision"] != req["revision"]
         || !req["review_id"].is_string()
         || q["review_id"] != req["review_id"]
@@ -1047,14 +1102,32 @@ pub(in crate::store::work::personal) fn check_sources(
 fn approved_constraints(tx: &Transaction<'_>, parent: &Value, q: &Value) -> Result<Value> {
     let op = field(q, "operation_id")?;
     let spec: Create = decode(q["limits"]["create"].to_string())?;
-    let mut limits = constraints(tx, parent, &spec)?;
-    check_sources(
-        tx,
-        parent,
-        field(q, "call_id")?,
-        &q["limits"]["review_sources"],
-    )?;
-    limits["review_sources"] = q["limits"]["review_sources"].clone();
+    let saved = &q["limits"]["review_sources"];
+    check_sources(tx, parent, field(q, "call_id")?, saved)?;
+    // Validate the original proposal, not a later sibling read. Only
+    // authenticated entries strictly after this call may be set aside.
+    // Keep a bare review flag without such evidence fail-closed.
+    let mut frozen = parent.clone();
+    if spec.override_manager == Some(true)
+        && parent["review_sources"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty())
+        && (saved.is_null() || saved.as_array().is_some_and(Vec::is_empty))
+    {
+        frozen["review_required"] = json!(false);
+        frozen["review_sources"] = saved.clone();
+    }
+    let mut limits = constraints(tx, &frozen, &spec)?;
+    limits["review_sources"] = saved.clone();
+    if limits["bypassed_manager"].is_string()
+        && (q["effect"]["bypassed_manager"] != limits["bypassed_manager"]
+            || q["effect"]["manager_epoch"] != limits["manager_epoch"]
+            || q["effect"]["direct_format"] != crate::secretary::DIRECT_REVIEW_FORMAT
+            || q["decision"].is_object()
+                && q["decision"]["presented_format"] != crate::secretary::DIRECT_REVIEW_FORMAT)
+    {
+        return conflict("stale_review");
+    }
     if q["limits"] != limits
         || q["review_id"] != sha256_hex(&json!([op, q["effect"], limits]).to_string())
     {
