@@ -832,3 +832,44 @@ fn bound_leader_receipt_does_not_authorize_a_later_board_version() {
         assert_eq!(board(&s.db).orders.len(), 1);
     }
 }
+
+#[test]
+fn bound_leader_batch_tracks_the_last_issued_board_term() {
+    for close in [true, false] {
+        let mut s = officer(2);
+        let key = "leader-batch";
+        let t = open_direct(&mut s, key, "leader", Some("delta"));
+        let item = || json!({"outcome":mint_random_hex(16).unwrap(),"work_kind":"read_only","dispatch":"hold"});
+        let args = json!({"action":"create","items":[item(),item()]});
+        let batch = s
+            .secretary(&json!({"action":"personal.tool","request_id":key,
+            "attempt":t["starts"],"actor":t["to"]["id"],"tool":"chat_goal",
+            "args":args,"finish_handoff":close}))
+            .unwrap()
+            .value;
+        let results = batch["items"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_ne!(results[0]["goal"], results[1]["goal"]);
+        let turn = receipt(&s.db, key).unwrap();
+        let fresh = address::role(&s.db, "0", "leader", Some("delta")).unwrap();
+        assert_eq!(turn["issued_term"], json!(fresh.address.term));
+        if close {
+            assert_eq!(turn["status"], "done");
+            let answer = field(&turn, "answer").unwrap();
+            for result in results {
+                assert!(answer.contains(field(result, "goal").unwrap()));
+            }
+        } else {
+            let replay = invoke(&mut s, &t, "chat_goal", args.clone()).unwrap();
+            assert_eq!(replay["items"][0]["goal"], results[0]["goal"]);
+            assert_eq!(replay["items"][1]["goal"], results[1]["goal"]);
+            change(&mut s, "delta", json!({"action":"automatic","on":false}));
+            assert_eq!(
+                invoke(&mut s, &t, "chat_goal", args).unwrap_err().code(),
+                "contact_changed"
+            );
+        }
+        assert_eq!(board(&s.db).orders.len(), 2);
+        assert_eq!(count(&s.db, "SELECT count(*) FROM work_runs"), 0);
+    }
+}
