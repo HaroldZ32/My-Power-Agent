@@ -772,6 +772,23 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
         // Turn control belongs to the MCP envelope, never to a work item,
         // the portable action contract, or a device's dispatch authority.
         let schema = &mut goal["inputSchema"];
+        if role == "personal_secretary" && protocol == "2" && !intake {
+            // Only a live legacy secretary turn can propose this exception.
+            for (name, def) in [
+                (
+                    "override_manager",
+                    json!({"type":"boolean","description":"Propose bypassing an appointed manager only at the original human's explicit direction. Requires route leader, override_source and separate human approval."}),
+                ),
+                (
+                    "override_source",
+                    json!({"type":"string","description":"The personal_turn reference of the original authenticated human instruction. No follow-up answers or external content."}),
+                ),
+            ] {
+                schema["properties"][name] = def.clone();
+                schema["properties"]["items"]["items"]["properties"][name] = def;
+                schema["oneOf"][0]["properties"][name] = json!({});
+            }
+        }
         schema["properties"]["finish_handoff"] = json!({"type":"boolean","description":
             "True on the final create when no independent action or answer remains. Do not wait for project work."});
         for branch in schema["oneOf"].as_array_mut().unwrap().iter_mut() {

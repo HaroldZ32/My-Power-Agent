@@ -105,6 +105,10 @@ pub struct Create {
     pub dispatch: Dispatch,
     pub route: Route,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub override_manager: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub override_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub assignee_ref: Option<String>,
     pub meeting_when: MeetingWhen,
     pub reserve_decision: bool,
@@ -234,6 +238,17 @@ fn decode_item(mut input: Value, index: i64, entry: Entry<'_>, technical: bool) 
                 return invalid("technical_fields_unavailable");
             }
             super::field(&input, name)?;
+        }
+    }
+    if input.get("override_manager").is_some() || input.get("override_source").is_some() {
+        if !matches!(entry, Entry::Directory)
+            || input["route"] != "leader"
+            || input["override_manager"] != true
+        {
+            return invalid("invalid_dispatch_override");
+        }
+        if let Some(reference) = input.get("override_source") {
+            check_ref(reference.as_str().ok_or_else(bad_fields)?)?;
         }
     }
     if let Some(value) = input.get("assignee_ref") {

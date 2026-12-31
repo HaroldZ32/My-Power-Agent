@@ -3,7 +3,7 @@
 use super::*;
 mod plans;
 mod workplace;
-use agent_channel::secretary::staffing_protocol::FORMAT as SEAT_FORMAT;
+use agent_channel::secretary::{staffing_protocol::FORMAT as SEAT_FORMAT, DIRECT_REVIEW_FORMAT};
 use agent_channel::theme::{ACCENT, GOLD, INK, MUTED};
 pub(super) use plans::{receipt, recorded_plan};
 use ratatui::{
@@ -333,6 +333,25 @@ impl Panel {
 
     // Only this version has a renderer. Tie the declaration to what was
     // actually drawn, including the leaf id and the particular choice list.
+    fn direct_binding(&self) -> Option<Value> {
+        let r = &self.request;
+        let effect = &r["effect"];
+        (self.plan()
+            && self.item_review()
+            && self.subject.is_none()
+            && r["native"] != true
+            && r["review_id"].is_string()
+            && effect["secretary_direct"] == true
+            && effect["direct_format"] == DIRECT_REVIEW_FORMAT
+            && effect["manager_epoch"].is_i64()
+            && effect["bypassed_manager"].is_string()
+            && effect["leader"].is_string()
+            && effect["input"]["item"].is_number()
+            && effect["input"]["outcome"].is_string()
+            && effect["target"]["instance"].is_string())
+        .then(|| json!([r["id"], r["revision"], r["review_id"], effect]))
+    }
+
     fn seat_binding(&self) -> Option<Value> {
         let r = &self.request;
         if self.subject.is_some()
@@ -464,6 +483,12 @@ impl Panel {
             || (choice == "edit" && self.item_review())
         {
             req["review_id"] = self.request["review_id"].clone();
+        }
+        if choice == "approve"
+            && self.presented.is_some()
+            && self.presented == self.direct_binding()
+        {
+            req["presented_format"] = json!(DIRECT_REVIEW_FORMAT);
         }
         if choice == "approve" && self.request["effect"]["share_project"] == true {
             req["share_project"] = json!(true);
@@ -780,7 +805,7 @@ impl Panel {
                 tr("An answer grants no authority.", "回答不代表授权。")
             )
         };
-        let binding = self.seat_binding();
+        let binding = self.seat_binding().or_else(|| self.direct_binding());
         let body = if self.transfer == Transfer::Review {
             body
         } else if binding.is_some() && !self.plan() {
@@ -1169,4 +1194,30 @@ fn staffing_effort_question_precedes_scrollable_roster() {
     assert!(!screen.contains("Hire15"));
     panel.scroll = u16::MAX;
     assert!(draw(&mut panel).contains("Hire15"));
+}
+
+#[cfg(test)]
+#[test]
+fn secretary_direct_format_binds_displayed_manager_term_and_effect() {
+    use ratatui::{backend::TestBackend, Terminal};
+    let mut terminal = Terminal::new(TestBackend::new(96, 36)).unwrap();
+    let mut panel = Panel::new(
+        json!({"kind":"plan","id":"q","dispatch_protocol":2,"revision":1,"review_id":"v",
+        "effect":{"kind":"goal","action":"create","secretary_direct":true,"direct_format":DIRECT_REVIEW_FORMAT,
+        "bypassed_manager":"8390","manager_epoch":18,"leader":"8391","target":{"project":"a","instance":"p"},
+        "input":{"item":1,"outcome":"x","dispatch":"execute"}}}),
+    );
+    let sent = |p: &Panel| serde_json::from_str::<Value>(&p.send("approve").1).unwrap();
+    assert!(sent(&panel)["presented_format"].is_null());
+    assert!(plans::review(&panel.request)
+        .lines()
+        .next()
+        .unwrap()
+        .contains("8390"));
+    terminal
+        .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
+        .unwrap();
+    assert_eq!(sent(&panel)["presented_format"], DIRECT_REVIEW_FORMAT);
+    panel.request["effect"]["manager_epoch"] = json!(19);
+    assert!(sent(&panel)["presented_format"].is_null());
 }
