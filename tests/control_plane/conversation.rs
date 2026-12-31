@@ -930,6 +930,12 @@ async fn private_turns_require_a_local_client_and_internal_transitions_are_not_p
     let view = local.secretary(list.clone()).await.unwrap();
     assert_eq!(view["items"], json!([]));
     assert_eq!(view["unavailable"], "service_host_not_configured");
+    let absent = json!({"action":"personal.receipt","request_id":"unknown"});
+    let (status, body) = local.personal_response(&absent).await.unwrap();
+    assert_eq!(status, 404);
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["error"], "unknown_personal_turn");
+    assert!(admin.personal_response(&absent).await.is_err());
     assert!(local.subscribe_personal().await.is_ok());
     assert!(admin.subscribe_personal().await.is_err());
     assert!(admin.secretary(list.clone()).await.is_err());

@@ -6,6 +6,7 @@ use composer::{Choice, Draft, Search};
 mod activity;
 mod evidence;
 pub(super) mod handoff;
+pub(super) mod outbox;
 mod pending;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -36,7 +37,8 @@ pub(super) enum Operation {
     Source,
     ClearSources,
     Send,
-    Update,
+    RetrySend,
+    Discard,
     Interrupt,
     Control,
     Clear,
@@ -68,20 +70,15 @@ pub(super) struct Thread {
     guided: BTreeSet<String>,
     binding: Option<Value>,
     hidden: BTreeMap<String, (i64, BTreeSet<String>)>,
-    retry: BTreeMap<String, Value>,
+    pub outbox: outbox::Outbox,
+    revision: u64,
+    control_id: Option<Value>,
     transfer_review: Option<Value>,
 }
 
 impl Thread {
     fn outgoing(&self, value: &str, sources: &[String]) -> Result<Value> {
         let local = (!sources.is_empty()).then(|| json!(sources));
-        if let Some(old) = self
-            .retry
-            .get(self.identity())
-            .filter(|r| r["text"] == value && r.get("local_sources") == local.as_ref())
-        {
-            return Ok(old.clone());
-        }
         let mut req = json!({"action":"personal.send","dispatch_protocol":2,"to":self.peer["address"],
             "request_id":mint_random_hex(16).map_err(|e|e.to_string())?,
             "text":value,"fingerprint":self.model["fingerprint"]});
@@ -211,6 +208,9 @@ impl Thread {
     }
 
     fn set_page(&mut self, page: &Value, older: bool) {
+        if !older {
+            self.revision += 1;
+        }
         let same_peer = self.peer["address"] == page["peer"]["address"];
         if !same_peer {
             self.reading = reading::Viewport::default();
@@ -231,6 +231,9 @@ impl Thread {
             .merge_page(&mut self.turns, &mut self.next, page, older && same_peer);
         if self.active().is_none() {
             self.live.clear();
+        }
+        if older && same_peer {
+            return;
         }
         self.peer = page["peer"].clone();
         self.model = page["model"].clone();
@@ -300,7 +303,20 @@ impl App {
                 client.secretary(json!({"action":"personal.list","to":self.personal.peer["address"],"before":before}))
             }).await?;
         }
+        if page["ok"] != true || (older && page["peer"]["address"] != self.personal.peer["address"])
+        {
+            return Err("invalid_personal_page".into());
+        }
         self.personal.set_page(&page, older);
+        self.sync_personal_panel(older);
+        if self.personal_home() && self.editing() {
+            self.mark_personal_seen(client).await?;
+        }
+        self.composer.disconnected = false;
+        Ok(())
+    }
+
+    fn sync_personal_panel(&mut self, keep_focus: bool) {
         if self.personal.panel.as_ref().is_some_and(|panel| {
             (panel.request["native"] == true
                 || panel.request["decision"]["decision"] == "manager_advice")
@@ -313,17 +329,14 @@ impl App {
             self.personal.panel = None;
             self.notice = tr("Host request closed", "宿主请求已结束").into();
         }
-        if self.personal_home() && self.editing() {
-            self.mark_personal_seen(client).await?;
-        }
-        self.composer.disconnected = false;
+
         if self.personal_home()
             && self.editing()
             && self.composer.draft.editor.text.is_empty()
             && self.dialog.is_none()
             && self.composer.menu.is_none()
             && self.personal.panel.is_none()
-            && !older
+            && !keep_focus
         {
             if let Some(r) =
                 self.personal.pending.iter().find(|r| {
@@ -334,20 +347,22 @@ impl App {
                 self.personal.panel = Some(requests::Panel::new(r.clone()))
             }
         }
-        Ok(())
     }
 
-    async fn mark_personal_seen(&self, client: &AdminClient) -> Result<()> {
-        if let Some(t) = self
+    fn personal_seen(&self) -> Option<Value> {
+        self
             .personal
             .visible()
             .filter(|v| {
                 v["seen_ms"].is_null()
                     && matches!(v["status"].as_str(), Some("done" | "interrupted"))
             })
-            .last()
-        {
-            client.secretary(json!({"action":"personal.seen","to":self.personal.peer["address"],"through":t["seq"]})).await?;
+            .last().map(|t|json!({"action":"personal.seen","to":self.personal.peer["address"],"through":t["seq"]}))
+    }
+
+    async fn mark_personal_seen(&self, client: &AdminClient) -> Result<()> {
+        if let Some(req) = self.personal_seen() {
+            client.secretary(req).await?;
         }
         Ok(())
     }
@@ -726,7 +741,7 @@ impl App {
                 )
                 .into();
             }
-            Operation::Update | Operation::Older => {}
+            Operation::Older => {}
             Operation::Control => {
                 let mut req: Value = serde_json::from_str(value).map_err(|e| e.to_string())?;
                 if req["to"] != self.personal.peer["address"] {
@@ -763,29 +778,8 @@ impl App {
                     .secretary(json!({"action":"personal.interrupt","request_id":value}))
                     .await?;
             }
-            Operation::Send => {
-                let id = self.personal.identity().to_owned();
-                let req = self
-                    .personal
-                    .outgoing(value, &self.composer.draft.local_sources)?;
-                self.personal.retry.insert(id.clone(), req.clone());
-                let result = match client.secretary(req).await {
-                    Ok(result) => result,
-                    Err(e) => {
-                        // A confirmed rejection made no reservation. A lost response
-                        // must keep the original id until we can reconcile it.
-                        if e.starts_with("HTTP 4") {
-                            self.personal.retry.remove(&id);
-                        }
-                        return Err(e);
-                    }
-                };
-                if result["to"]["identity"] != id {
-                    return Err("personal_recipient_changed".into());
-                }
-                self.personal.retry.remove(&id);
-                self.composer.draft.sent(Action::Write, value);
-                self.personal.reading.follow();
+            Operation::Send | Operation::Discard | Operation::RetrySend => {
+                return Err("outbox_required".into())
             }
         }
         self.load_personal(&client, op == Operation::Older).await
@@ -869,15 +863,21 @@ impl App {
         json!([
             self.personal.peer["address"],
             self.personal.model,
+            self.composer.draft.revision,
             self.composer.draft.editor.text,
             self.composer.draft.local_sources
         ])
     }
 
+    pub(super) fn cancel_transfer(&mut self) {
+        self.personal.transfer_review = None;
+    }
+
     pub(super) fn confirm_personal(&mut self) -> Option<(Op, String)> {
+        let reviewed = self.personal.transfer_review.take();
         if !self.personal_home()
             || self.send_block().is_some()
-            || self.personal.transfer_review.take().as_ref() != Some(&self.current_transfer())
+            || reviewed.as_ref() != Some(&self.current_transfer())
         {
             self.notice = tr(
                 "Recipient or draft changed · review again",
@@ -948,29 +948,22 @@ mod progress_tests {
     use super::*;
 
     #[test]
-    fn dispatch_v2_retry_retains_the_same_protocol_and_request_id() {
-        let mut thread = Thread {
+    fn dispatch_v2_equal_new_messages_have_distinct_request_ids() {
+        let thread = Thread {
             peer: json!({"address":{"identity":"p","role":"secretary"}}),
-            ..Thread::default()
+            ..Default::default()
         };
         let raw = mint_random_hex(16).unwrap();
-        let req = thread.outgoing(&raw, &[]).unwrap();
-        assert_eq!(req["dispatch_protocol"], 2);
-        thread.retry.insert("p".into(), req.clone());
-        assert_eq!(thread.outgoing(&raw, &[]).unwrap(), req);
-        // A lost reply belongs to the request originally sent. Resending
-        // with a new protocol could create work the user never approved.
-        let mut legacy = req.clone();
-        legacy.as_object_mut().unwrap().remove("dispatch_protocol");
-        thread.retry.insert("p".into(), legacy.clone());
-        assert_eq!(thread.outgoing(&raw, &[]).unwrap(), legacy);
-        let source = thread.outgoing(&raw, &["/private/path".into()]).unwrap();
-        assert_eq!(source["text"], raw);
-        assert_eq!(source["local_sources"], json!(["/private/path"]));
-        assert_ne!(source["request_id"], req["request_id"]);
-        let new = thread.outgoing(&mint_random_hex(16).unwrap(), &[]).unwrap();
-        assert_eq!(new["dispatch_protocol"], 2);
-        assert_ne!(new["request_id"], req["request_id"]);
+        let one = thread.outgoing(&raw, &[]).unwrap();
+        assert_eq!(one["dispatch_protocol"], 2);
+        assert_ne!(
+            one["request_id"],
+            thread.outgoing(&raw, &[]).unwrap()["request_id"]
+        );
+        assert_eq!(
+            thread.outgoing(&raw, &["/a".into(), "/b".into()]).unwrap()["local_sources"],
+            json!(["/a", "/b"])
+        );
     }
 
     #[test]

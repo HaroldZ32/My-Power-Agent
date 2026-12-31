@@ -28,6 +28,7 @@ pub(super) struct Composer {
 
 #[derive(Default)]
 pub(super) struct Draft {
+    pub(super) revision: u64,
     pub editor: Editor,
     mention: Option<Mention>,
     // Clipboard, history, and model suggestions require a fresh preview
@@ -59,6 +60,9 @@ impl Draft {
     fn edit(&mut self, apply: impl FnOnce(&mut Editor)) {
         let old = (self.editor.cursor, self.editor.text.len());
         apply(&mut self.editor);
+        if old.1 != self.editor.text.len() {
+            self.revision += 1;
+        }
         if old.1 != self.editor.text.len()
             && matches!(self.mention,
             Some(Mention::Bound{end,..}) if self.editor.cursor.min(old.0) < end)
@@ -97,6 +101,7 @@ impl Draft {
             return;
         }
         self.expire_mention();
+        self.revision += 1;
         let (index, original) = self
             .recalled
             .take()
@@ -125,6 +130,7 @@ impl Draft {
                 self.history.push_front(value.to_owned());
                 self.history.truncate(50);
             }
+            self.revision += 1;
             self.editor = Editor::default();
             self.mention = None;
             self.mode = None;
@@ -600,6 +606,7 @@ impl App {
         let home = self.personal_home();
         let draft = &mut self.composer.draft;
         match key.code {
+            F(4) | F(5) if home => self.outbox_control(key.code == F(5)),
             F(6) if home && self.personal.secretary() && !self.personal.ready.is_empty() => {
                 return Some((Op::Personal(personal::Operation::Ready), String::new()));
             }

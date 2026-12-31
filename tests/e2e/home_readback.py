@@ -135,7 +135,7 @@ def readback(trial, lab, text, model, version):
         tty.say(text)
         first = wait_for("generating")
         key = first["request_id"]
-        trial.frame(tty, "first and only dispatched turn", "Read · Responding")
+        trial.frame(tty, "first and only dispatched turn", "Responding")
         tty.say("/exit")
         trial.frame(tty, "console exited while request was active", "RESTORED=0")
         exited_ms = time.time_ns() // 1_000_000

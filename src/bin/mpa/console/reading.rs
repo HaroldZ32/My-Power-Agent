@@ -61,6 +61,33 @@ struct Row {
     end: usize,
 }
 
+pub(super) async fn fill_interval<F, Fut>(last: i64, page: &mut Value, mut fetch: F) -> Result<()>
+where
+    F: FnMut(i64) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let mut pages = Vec::new();
+    while let Some(before) = page["next"].as_i64().filter(|n| *n > last) {
+        let mut prior = fetch(before).await?;
+        if prior["peer"]["address"] != page["peer"]["address"]
+            || prior["next"].as_i64().is_some_and(|n| n >= before)
+        {
+            return Err("invalid conversation cursor".into());
+        }
+        page["next"] = prior["next"].take();
+        pages.push(prior["items"].take());
+    }
+    if !pages.is_empty() {
+        let mut all = Vec::new();
+        for prior in pages.iter_mut().rev() {
+            all.append(prior.as_array_mut().ok_or("missing previous messages")?);
+        }
+        all.append(page["items"].as_array_mut().ok_or("missing messages")?);
+        page["items"] = Value::Array(all);
+    }
+    Ok(())
+}
+
 impl Viewport {
     pub fn following(&self) -> bool {
         self.anchor.is_none() && self.movement == 0
@@ -92,7 +119,7 @@ impl Viewport {
         &self,
         current: &[Value],
         page: &mut Value,
-        mut fetch: F,
+        fetch: F,
     ) -> Result<()>
     where
         F: FnMut(i64) -> Fut,
@@ -104,26 +131,7 @@ impl Viewport {
         let Some(last) = current.last().and_then(|v| v["seq"].as_i64()) else {
             return Ok(());
         };
-        let mut pages = Vec::new();
-        while let Some(before) = page["next"].as_i64().filter(|n| *n > last) {
-            let mut prior = fetch(before).await?;
-            if prior["peer"]["address"] != page["peer"]["address"]
-                || prior["next"].as_i64().is_some_and(|n| n >= before)
-            {
-                return Err("invalid conversation cursor".into());
-            }
-            page["next"] = prior["next"].take();
-            pages.push(prior["items"].take());
-        }
-        if !pages.is_empty() {
-            let mut all = Vec::new();
-            for prior in pages.iter_mut().rev() {
-                all.append(prior.as_array_mut().ok_or("missing previous messages")?);
-            }
-            all.append(page["items"].as_array_mut().ok_or("missing messages")?);
-            page["items"] = Value::Array(all);
-        }
-        Ok(())
+        fill_interval(last, page, fetch).await
     }
 
     // Keep the already loaded prefix while reading previous pages. The
