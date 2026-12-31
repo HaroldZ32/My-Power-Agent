@@ -1,3 +1,5 @@
+mod home_views;
+pub use home_views::HomeViews;
 mod git_operations;
 mod project_imports;
 pub use git_operations::GitCommand;

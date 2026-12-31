@@ -1,0 +1,137 @@
+//! Read order for the local Unix-socket human's private home view. No
+//! cursor is a capability. The store still resolves each complete address
+//! (including project instance and appointment) on every read and replay.
+use super::*;
+use rusqlite::hooks::Action;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
+
+const DATA: u8 = 1;
+const SCOPE: u8 = 2;
+
+pub struct HomeViews {
+    instance: String,
+    generation: u64,
+    seq: u64,
+    changed: Arc<AtomicU8>,
+}
+
+impl Store {
+    /// Install only on the daemon's single mailbox writer, after migration.
+    /// A rolled-back change may cause a conservative reread, never a
+    /// snapshot of uncommitted data. No polling or persistent cursor table.
+    pub fn observe_home(&mut self) -> Result<HomeViews> {
+        let views = HomeViews {
+            instance: mint_random_hex(16)?,
+            generation: 0,
+            seq: 0,
+            changed: Arc::default(),
+        };
+        let changed = views.changed.clone();
+        self.db.update_hook(Some(
+            move |op: Action, schema: &str, table: &str, _: i64| {
+                if schema != "main" {
+                    return;
+                }
+                // A new chat session alone does not invalidate a first send.
+                // Replacement/revocation first deletes the old session.
+                let flag = match table {
+                    "chat_sessions" if op == Action::SQLITE_INSERT => DATA,
+                    "chat_sessions" | "chat_profiles" | "person_profiles" | "secretary_service"
+                    | "model_profiles" | "model_defaults" | "director_manager"
+                    | "director_devices" | "projects" | "project_instances" | "project_members"
+                    | "work_boards" => SCOPE,
+                    "personal_turns" | "chat_requests" | "chat_calls" | "personal_host_slots" => {
+                        DATA
+                    }
+                    _ => return,
+                };
+                changed.fetch_or(flag, Ordering::Relaxed);
+            },
+        ))?;
+        Ok(views)
+    }
+}
+
+impl HomeViews {
+    pub fn document(command: &ControlCommand) -> bool {
+        let ControlCommand::Work(WorkCommand::Secretary { request }) = command else {
+            return false;
+        };
+        matches!(
+            request["action"].as_str(),
+            Some(
+                "personal.list"
+                    | "personal.receipt"
+                    | "personal.send"
+                    | "personal.legacy_receipt"
+                    | "personal.contacts"
+                    | "personal.profiles"
+                    | "personal.seen"
+                    | "personal.request"
+                    | "personal.decide"
+                    | "personal.perform"
+                    | "personal.pause"
+                    | "personal.control"
+                    | "personal.interrupt"
+                    | "personal.revoke"
+                    | "personal.bind"
+                    | "personal.evidence"
+            )
+        )
+    }
+
+    /// Called once per job, before releasing the serial mailbox worker.
+    /// A single authority change invalidates all contact-specific cursors
+    /// belonging to this home, including cached summaries of other peers.
+    pub fn finish(&mut self, document: Option<&mut Value>) -> Option<Value> {
+        let flags = self.changed.swap(0, Ordering::Relaxed);
+        if flags == 0 && document.is_none() {
+            return None;
+        }
+        if flags & SCOPE != 0 || self.seq == u64::MAX {
+            self.generation += 1;
+            self.seq = 0;
+        }
+        self.seq += 1;
+        let epoch = format!("{}.{}", self.instance, self.generation);
+        if let Some(Value::Object(map)) = document {
+            map.insert("view_epoch".into(), json!(epoch));
+            map.insert("snapshot_seq".into(), json!(self.seq));
+        }
+        (flags != 0).then(|| json!({"view_epoch":epoch,"snapshot_seq":self.seq}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_clock_uses_worker_order_even_when_writes_race_with_reads() {
+        let mut store = Store::open(Path::new(":memory:"), 256, BTreeSet::new()).unwrap();
+        let mut clock = store.observe_home().unwrap();
+        let mut first = json!({});
+        assert_eq!(clock.finish(Some(&mut first)), None);
+        store
+            .db
+            .execute("INSERT INTO chat_sessions VALUES('who','s','f')", [])
+            .unwrap();
+        let mut receipt = json!({});
+        let changed = clock.finish(Some(&mut receipt)).unwrap();
+        assert_eq!(receipt, changed);
+        assert_eq!(receipt["view_epoch"], first["view_epoch"]);
+        assert!(receipt["snapshot_seq"].as_u64() > first["snapshot_seq"].as_u64());
+        assert_eq!(clock.finish(None), None);
+        store
+            .db
+            .execute("DELETE FROM chat_sessions WHERE identity='who'", [])
+            .unwrap();
+        let revoked = clock.finish(None).unwrap();
+        assert_ne!(receipt["view_epoch"], revoked["view_epoch"]);
+        let mut current = json!({});
+        clock.finish(Some(&mut current));
+        assert_eq!(current["view_epoch"], revoked["view_epoch"]);
+        assert!(current["snapshot_seq"].as_u64() > revoked["snapshot_seq"].as_u64());
+    }
+}

@@ -1132,7 +1132,9 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         }
     }
     let overview = matches!(app.tab, Tab::Work | Tab::People);
-    if app.dialog.is_some()
+    let personal = app.personal_home() && app.personal.stream.is_some();
+    if !personal
+        && (app.dialog.is_some()
         // A native request can expire while its host is running. Keep
         // listening for closure without replacing an active selection.
         || app.personal.panel.as_ref().is_some_and(|p|p.request["native"]!=true)
@@ -1142,11 +1144,13 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         || app.models.is_some()
         || app.composer.menu.is_some()
         || (app.tab == Tab::People && app.people_editing())
-        || (app.tab == Tab::Work && app.work_editing())
+        || (app.tab == Tab::Work && app.work_editing()))
     {
         return terminal_input().await;
     }
-    let personal = app.personal_home() && app.editing() && app.personal.stream.is_some();
+    let expiry = app.personal_deadline();
+    let expires = tokio::time::sleep(expiry.unwrap_or(Duration::ZERO));
+    tokio::pin!(expires);
     // Countdown ticks redraw the current snapshot. Only events reload it.
     let ticking = personal && app.personal.panel.is_none() && app.personal.ticking();
     let redraw = tokio::time::sleep(Duration::from_secs(1));
@@ -1170,6 +1174,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         tokio::select! {
             _=tokio::time::sleep(Duration::from_millis(70))=>{},
             _=&mut redraw, if ticking=>return Ok(Input::Redraw),
+            _=&mut expires, if personal && expiry.is_some()=>return Ok(Input::Redraw),
             next=stream.next_event()=>match next{
                 Ok(Some(e)) if personal=>return Ok(Input::Personal(e.payload)),
                 Ok(Some(e)) if overview=>{
@@ -1258,6 +1263,7 @@ async fn session(
         // Navigation can restore a saved App without a new work event.
         // Keep the session's watch authoritative, including an empty inbox.
         app.personal.ready = reviews.borrow_and_update().clone();
+        app.expire_personal_view();
         if let Err(error) = app.pump_outbox(jobs) {
             app.notice = error;
         }
@@ -1301,8 +1307,8 @@ async fn session(
                 app.personal.delta(&event);
                 None
             }
-            Input::Personal(_) => {
-                app.personal.outbox.invalidate();
+            Input::Personal(event) => {
+                app.personal_change(&event);
                 None
             }
             Input::Update if app.staffing.is_some() => {
@@ -1314,6 +1320,7 @@ async fn session(
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
                 app.personal.stream = None;
+                app.reset_personal_view(false);
                 app.direct.stream = None;
                 app.nav.stream = None;
                 app.room.stream = None;
@@ -1471,6 +1478,8 @@ async fn session(
                     e
                 };
                 if op == Op::Refresh {
+                    app.personal.stream = None;
+                    app.reset_personal_view(false);
                     app.nav.stream = None;
                     app.room.stream = None;
                     app.composer.disconnected = true;
@@ -1502,6 +1511,8 @@ pub(super) async fn run(legacy: bool) -> Result<()> {
         match tokio::time::timeout(Duration::from_secs(8), app.refresh()).await {
             Ok(Ok(())) => {}
             _ => {
+                app.personal.stream = None;
+                app.reset_personal_view(false);
                 app.composer.disconnected = true;
                 app.notice = tr(
                     "Press R to reconnect or use mpa --legacy.",

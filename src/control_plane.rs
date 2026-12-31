@@ -103,6 +103,9 @@ pub struct EventBus {
     human_mail: tokio::sync::watch::Sender<()>,
     // Only a local human can subscribe. Never forward private deltas to tx.
     personal: broadcast::Sender<Value>,
+    // The private home view is a single local human audience. Never mix
+    // invalidation watermarks into a model's internal wakeup stream.
+    home: watch::Sender<Value>,
     briefings: tokio::sync::watch::Sender<()>,
     seq: Arc<AtomicU64>,
 }
@@ -117,6 +120,7 @@ impl EventBus {
             dispatch: Default::default(),
             human_mail: tokio::sync::watch::channel(()).0,
             personal: broadcast::channel(256).0,
+            home: watch::channel(Value::Null).0,
             briefings: tokio::sync::watch::channel(()).0,
         }
     }
@@ -168,6 +172,14 @@ impl EventBus {
     }
     pub(crate) fn personal_event(&self, event: Value) {
         let _ = self.personal.send(event);
+    }
+
+    pub fn invalidate_home(&self, watermark: Value) {
+        self.home.send_replace(watermark);
+    }
+
+    pub(crate) fn subscribe_home(&self) -> watch::Receiver<Value> {
+        self.home.subscribe()
     }
 
     pub(crate) fn subscribe_personal(&self) -> broadcast::Receiver<Value> {

@@ -13,7 +13,7 @@ use agent_channel::orchestrator::exec::{
 };
 use agent_channel::orchestrator::{GitSyncAction, OrchestratorState};
 use agent_channel::storage::{StorageGuard, FORMAT};
-use agent_channel::store::{sha256_bytes, Error, Store, Wake};
+use agent_channel::store::{sha256_bytes, Error, HomeViews, Store, Wake};
 use agent_channel::tui::{run_tui, TuiOptions};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,12 +59,14 @@ fn wake_targets(events: &Events, bus: &EventBus, kind: Wake, targets: &[String])
 
 fn worker(
     mut store: Store,
+    mut views: HomeViews,
     mut jobs: mpsc::Receiver<WorkerJob>,
     events: Events,
     event_bus: EventBus,
 ) {
     while let Some(job) = jobs.blocking_recv() {
-        let reply = match job.kind {
+        let home = matches!(&job.kind, WorkerOp::Control(cmd) if HomeViews::document(cmd));
+        let mut reply = match job.kind {
             WorkerOp::Channel { agent, request } => {
                 match store.execute_with_events(&agent, &request) {
                     Ok((result, notification, store_events)) => {
@@ -105,6 +107,15 @@ fn worker(
                 }
             },
         };
+        // Still on the serial worker. The response may be delayed or
+        // dropped after this point without changing its read position.
+        let document = match &mut reply {
+            WorkerReply::Control(Ok(value)) if home => Some(value),
+            _ => None,
+        };
+        if let Some(stamp) = views.finish(document) {
+            event_bus.invalidate_home(stamp);
+        }
         let _ = job.response.send(reply);
     }
 }
@@ -625,8 +636,9 @@ async fn serve(
         memory: memory.clone(),
         control: control_plane.clone(),
     });
+    let views = store.observe_home()?;
     let worker_thread =
-        std::thread::spawn(move || worker(store, receiver, events, event_bus.clone()));
+        std::thread::spawn(move || worker(store, views, receiver, events, event_bus.clone()));
 
     if let Err(err) = control_plane.reconcile_stale_exec_jobs().await {
         eprintln!("warning: failed to reconcile stale exec_jobs: {err}");

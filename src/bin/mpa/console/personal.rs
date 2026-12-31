@@ -8,6 +8,7 @@ mod evidence;
 pub(super) mod handoff;
 pub(super) mod outbox;
 mod pending;
+mod snapshot;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -72,6 +73,7 @@ pub(super) struct Thread {
     hidden: BTreeMap<String, (i64, BTreeSet<String>)>,
     pub outbox: outbox::Outbox,
     revision: u64,
+    cursor: snapshot::Cursor,
     control_id: Option<Value>,
     transfer_review: Option<Value>,
 }
@@ -119,17 +121,40 @@ impl Thread {
         format!("{role} · {name} #{}", text(&addr["id"]))
     }
 
-    fn switch(&mut self, page: &Value, draft: &mut Draft) {
-        let next = text(&page["peer"]["address"]["identity"]);
-        if next != self.identity() {
+    fn check_page(page: &Value, expected: &Value) -> Result<()> {
+        let address = &page["peer"]["address"];
+        let matches = if expected.is_null() {
+            address["role"] == "secretary"
+        } else {
+            address == expected
+        };
+        if page["ok"] != true || text(&address["identity"]).is_empty() || !matches {
+            return Err("personal_recipient_changed".into());
+        }
+        Ok(())
+    }
+
+    fn switch(&mut self, page: &Value, expected: &Value, draft: &mut Draft) -> Result<()> {
+        Self::check_page(page, expected)?;
+        // A rejected or expired view must not move a draft to another address.
+        let cursor = snapshot::Cursor::from_page(page)?;
+        let next = &page["peer"]["address"];
+        if *next != self.peer["address"] {
             self.drafts
-                .insert(self.identity().to_owned(), std::mem::take(draft));
-            *draft = self.drafts.remove(next).unwrap_or_default();
+                .insert(self.peer["address"].to_string(), std::mem::take(draft));
+            *draft = self.drafts.remove(&next.to_string()).unwrap_or_default();
         }
         self.live.clear();
         self.reading = reading::Viewport::default();
         self.binding = None;
+        self.revision += 1;
+        self.cursor = cursor;
+        self.outbox.switched();
+        self.panel = None;
+        self.transfer_review = None;
+        self.control_id = None;
         self.set_page(page, false);
+        Ok(())
     }
 
     // Esc has a single target. A parked consultation must never capture the key
@@ -208,7 +233,10 @@ impl Thread {
     }
 
     fn set_page(&mut self, page: &Value, older: bool) {
-        if !older {
+        // Unmarked legacy pages use the local barrier. For ordered
+        // views only the store can tell which request was read last.
+        if !older && !self.cursor.ordered() {
+            self.outbox.switched();
             self.revision += 1;
         }
         let same_peer = self.peer["address"] == page["peer"]["address"];
@@ -286,28 +314,17 @@ impl App {
     }
 
     pub(super) async fn load_personal(&mut self, client: &AdminClient, older: bool) -> Result<()> {
-        // Subscribe before reading so a quick reply cannot get lost.
-        if self.personal.stream.is_none() {
-            self.personal.stream = Some(client.subscribe_personal().await?);
+        let page = match self.read_personal_page(client, older).await {
+            Ok(Some(page)) => page,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                self.reset_personal_view(false);
+                return Err(e);
+            }
+        };
+        if !self.install_page(&page, older) {
+            return Ok(());
         }
-        let mut req = json!({"action":"personal.list","to":self.personal.peer["address"]});
-        if older {
-            let Some(before) = self.personal.next else {
-                return Ok(());
-            };
-            req["before"] = json!(before);
-        }
-        let mut page = client.secretary(req).await?;
-        if !older && page["peer"]["address"] == self.personal.peer["address"] {
-            self.personal.reading.fill_gap(&self.personal.turns, &mut page, |before| {
-                client.secretary(json!({"action":"personal.list","to":self.personal.peer["address"],"before":before}))
-            }).await?;
-        }
-        if page["ok"] != true || (older && page["peer"]["address"] != self.personal.peer["address"])
-        {
-            return Err("invalid_personal_page".into());
-        }
-        self.personal.set_page(&page, older);
         self.sync_personal_panel(older);
         if self.personal_home() && self.editing() {
             self.mark_personal_seen(client).await?;
@@ -316,15 +333,39 @@ impl App {
         Ok(())
     }
 
+    async fn read_personal_page(
+        &mut self,
+        client: &AdminClient,
+        older: bool,
+    ) -> Result<Option<Value>> {
+        // Subscribe before reading so a quick reply cannot get lost.
+        if self.personal.stream.is_none() {
+            self.personal.stream = Some(client.subscribe_personal().await?);
+        }
+        let mut req = json!({"action":"personal.list","to":self.personal.peer["address"]});
+        if older {
+            let Some(before) = self.personal.next else {
+                return Ok(None);
+            };
+            req["before"] = json!(before);
+        }
+        let mut page = client.secretary(req).await?;
+        Thread::check_page(&page, &self.personal.peer["address"])?;
+        if !older && page["peer"]["address"] == self.personal.peer["address"] {
+            self.personal.reading.fill_gap(&self.personal.turns, &mut page, |before| {
+                client.secretary(json!({"action":"personal.list","to":self.personal.peer["address"],"before":before}))
+            }).await?;
+        }
+        Ok(Some(page))
+    }
+
     fn sync_personal_panel(&mut self, keep_focus: bool) {
         if self.personal.panel.as_ref().is_some_and(|panel| {
-            (panel.request["native"] == true
-                || panel.request["decision"]["decision"] == "manager_advice")
-                && !self
-                    .personal
-                    .pending
-                    .iter()
-                    .any(|item| item["id"] == panel.request["id"])
+            !self.personal.pending.iter().any(|item| {
+                item["id"] == panel.request["id"]
+                    && item["revision"] == panel.request["revision"]
+                    && item["state"] == panel.request["state"]
+            })
         }) {
             self.personal.panel = None;
             self.notice = tr("Host request closed", "宿主请求已结束").into();
@@ -692,7 +733,7 @@ impl App {
                 let page = client
                     .secretary(json!({"action":"personal.list","to":to}))
                     .await?;
-                self.personal.switch(&page, &mut self.composer.draft);
+                self.personal.switch(&page, &to, &mut self.composer.draft)?;
                 self.mark_personal_seen(&client).await?;
                 self.composer.disconnected = false;
                 self.notice.clear();
