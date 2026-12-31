@@ -486,6 +486,11 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
     }
     if req["dispatch_protocol"] == 2 {
         body["dispatch_protocol"] = json!(2);
+        if selected["origin"] == "secretary" {
+            body["origin_node"] = json!(assignment::origin(db)?);
+            body["assignment_capability"] = json!("intake");
+            body["assignment_office"] = json!({"agent":office["agent"],"epoch":office["epoch"]});
+        }
         let refs = requests::v2::goal_snapshot(db, &body)?;
         let (extra, regular): (Vec<_>, Vec<_>) = refs
             .as_array()
@@ -1026,6 +1031,20 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
         )?;
         turn["reference_name_digests"] = json!(name_digests);
         if secretary {
+            if turn["assignment_capability"].is_string()
+                && turn["parent_turn"].is_null()
+                && turn["resume_id"].is_null()
+            {
+                let page = assignment::page(db, field(&turn["to"], "identity")?, &json!({}))?;
+                let refs = page["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|r| json!([r["assignment_ref"], r["revision"]]))
+                    .collect::<Vec<_>>();
+                db.execute("UPDATE personal_turns SET body=json_set(body,'$.assignment_refs',json(?)) WHERE request_id=?",params![json!(refs).to_string(),key])?;
+                turn["assignments"] = page;
+            }
             turn["open_matters"] = matters::summary_for_turn(db, &turn)?;
             turn["report_references"] = json!(reports::references(db, &turn)?);
         }
@@ -1225,6 +1244,18 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         | "personal.host_reconcile"
         | "personal.host_exit" => host_slots::handle(tx, req),
         "personal.contacts" => contacts(tx, req),
+        "personal.assignments" => {
+            models::check_fields(req, &["action", "to", "query"])?;
+            let who = peer(tx, req)?;
+            if who.address.role != "secretary" {
+                return invalid("assignment_secretary_required");
+            }
+            assignment::page(
+                tx,
+                &who.address.identity,
+                req.get("query").unwrap_or(&json!({})),
+            )
+        }
         "personal.profiles" => profile::options(tx, req),
         "personal.bind" => profile::bind(tx, req),
         "personal.budget" => legacy::receipt(tx, req),

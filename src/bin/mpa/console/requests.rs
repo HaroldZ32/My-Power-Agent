@@ -130,6 +130,7 @@ pub(super) fn order_update(o: &Value) -> String {
 
 pub(super) fn topic(s: &str) -> &str {
     match s {
+        "private_assignments" => tr("Private assignments", "私人交办"),
         "deliveries" => tr("Delivery IDs, revisions and states", "交付编号、版本与状态"),
         "grants" => tr(
             "Execution grants, remaining calls and in-flight runs",

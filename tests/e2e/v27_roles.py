@@ -254,9 +254,11 @@ async def exercise(args, report):
                 await manager("manager_submit", operation_id=nonce(), assignee_ref=nonce(),
                               recommendation="as_requested", denied="unknown_operation")
             async with session(lab, args, report, MEMBER, "personal_secretary") as secretary:
+                await secretary("assignment_read", denied="unknown_operation")
+                await secretary("assignment_create", item=1, goal=nonce(), intent="execute", denied="unknown_operation")
                 await secretary("chat_delivery", action="publish", project="a", method="github",
                                 item=1, branch=nonce(), pull_request=True, denied="unknown_operation")
-            for table in ("delivery_orders", "delivery_publications", "git_operations", "goal_grants",
+            for table in ("assignments", "assignment_revisions", "delivery_orders", "delivery_publications", "git_operations", "goal_grants",
                           "human_questions", "git_grants"):
                 assert records(lab, f"SELECT count(*) FROM {table}") == [(0,)]
             report.update(ungranted_service_calls_rejected=True, publications=0, whoami_match=True,

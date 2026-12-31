@@ -442,6 +442,8 @@ pub(super) fn replace_appointment(
     )?;
     tx.execute("UPDATE director_entries SET status='revoked' WHERE author!='secretary' AND status='pending'",[])?;
     let mut out = ControlOutcome::plain(appointment(tx)?);
+    let epoch = tx.query_row("SELECT epoch FROM director_manager", [], |row| row.get(0))?;
+    assignment::invalidate(tx, assignment::Scope::Manager(epoch))?;
     secretary::retire_delegations(tx)?;
     out.events.extend(meetings::manager_changed(tx)?);
     out.events.push(StoreEvent {

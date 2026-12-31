@@ -373,23 +373,25 @@ impl ControlPlaneHandle {
             } else {
                 None
             };
-            let planning = req["op"]
-                .as_str()
-                .is_some_and(|op| crate::store::is_personal_plan_tool(op) || op == "chat_follow")
-                && (scope.role == ServiceRole::Secretary
-                    || (scope.role == ServiceRole::Personal
-                        && scope.context["dispatch_role"].is_string()
-                        && if let Some(role) =
-                            crate::store::manager_tools::manager_role(&scope.context)
-                        {
-                            crate::store::manager_tools::allows(
-                                role,
-                                req["op"].as_str().unwrap_or_default(),
-                                req["action"].as_str(),
-                            )
-                        } else {
-                            matches!(req["op"].as_str(), Some("chat_goal" | "chat_order"))
-                        }))
+            let planning = req["op"].as_str().is_some_and(|op| {
+                crate::store::is_personal_plan_tool(op)
+                    || op == "chat_follow"
+                    || (crate::store::is_assignment_tool(op)
+                        && scope.context["dispatch_protocol"] == 2
+                        && scope.role == ServiceRole::Secretary)
+            }) && (scope.role == ServiceRole::Secretary
+                || (scope.role == ServiceRole::Personal
+                    && scope.context["dispatch_role"].is_string()
+                    && if let Some(role) = crate::store::manager_tools::manager_role(&scope.context)
+                    {
+                        crate::store::manager_tools::allows(
+                            role,
+                            req["op"].as_str().unwrap_or_default(),
+                            req["action"].as_str(),
+                        )
+                    } else {
+                        matches!(req["op"].as_str(), Some("chat_goal" | "chat_order"))
+                    }))
                 && personal::enabled("MPA_CHAT_PLANS");
             if rejected.is_none()
                 && !planning
@@ -399,6 +401,9 @@ impl ControlPlaneHandle {
                 return Some(denied());
             }
             let needs_platform = (planning
+                && !req["op"]
+                    .as_str()
+                    .is_some_and(crate::store::is_assignment_tool)
                 && (scope.context["dispatch_protocol"] != 2
                     || (scope.role == ServiceRole::Secretary
                         && !matches!(

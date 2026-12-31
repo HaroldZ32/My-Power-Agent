@@ -1,0 +1,219 @@
+//! Private assignment summaries. A cursor carries only position and scope,
+//! is authenticated by this writer, and is never a read capability.
+use super::*;
+use aws_lc_rs::hmac;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use facts::Record;
+const SIZE: usize = 8;
+const CHARS: usize = 160;
+
+#[derive(Serialize, Deserialize)]
+struct Cursor {
+    audience: String,
+    project: Option<String>,
+    selected: Option<String>,
+    upper: i64,
+    rank: i64,
+    after: i64,
+    expires: i64,
+}
+
+fn stale() -> Error {
+    Error::Conflict("assignment_cursor_expired".into())
+}
+impl Cursor {
+    fn encode(&self, db: &Connection) -> Result<String> {
+        let body = json!(self).to_string();
+        let mac = hmac::sign(&node::cursor_key(db)?, body.as_bytes());
+        Ok(format!("{}.{}", B64.encode(body), B64.encode(mac.as_ref())))
+    }
+    fn decode(db: &Connection, token: &str, audience: &str) -> Result<Self> {
+        let (body, tag) = token
+            .split_once('.')
+            .filter(|_| token.len() <= 2048)
+            .ok_or_else(stale)?;
+        let body = B64.decode(body).map_err(|_| stale())?;
+        let tag = B64.decode(tag).map_err(|_| stale())?;
+        hmac::verify(&node::cursor_key(db)?, &body, &tag).map_err(|_| stale())?;
+        let cursor: Self = serde_json::from_slice(&body).map_err(|_| stale())?;
+        if cursor.audience != audience || cursor.expires <= now_ms() {
+            return Err(stale());
+        }
+        Ok(cursor)
+    }
+}
+
+fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
+    let f = r.facts(db)?;
+    let next = decide::decide(&f);
+    let state = match next {
+        Step::ReadOrder => "issued",
+        Step::Complete => "complete",
+        Step::Registered => "registered",
+        Step::Wait(Block::Withdrawn) => "withdrawn",
+        Step::Wait(_) => "blocked",
+        _ => "intake_only",
+    };
+    let blocked = match next {
+        Step::Wait(block) => json!(block),
+        _ => Value::Null,
+    };
+    let limits = r.constraints["restrictions"].as_str().unwrap_or_default();
+    let mut summary = r.goal.clone();
+    if !limits.is_empty() {
+        summary.push_str(" · ");
+        summary.push_str(limits)
+    }
+    let mut text = summary.chars().filter(|c| !people::unsafe_char(*c));
+    let excerpt: String = text.by_ref().take(CHARS).collect();
+    let leader = match &r.uid {
+        Some(uid) => facts::leader(db, uid)?.map(|(id, _)| id),
+        None => None,
+    };
+    let mut entry = json!({"assignment_ref":r.id,"revision":r.revision,"operation_id":r.operation,
+        "project":r.project,"project_ref":r.uid,"intent":r.intent,"summary":excerpt,"truncated":text.next().is_some(),
+        "state":state,"blocked":blocked,"paused":f.paused,"authorized":f.authorized,"needs_appointment":r.needs_appointment,
+        "review_required":f.review,"work_kind":r.constraints["work_kind"],"delivery":r.constraints["delivery"],
+        "order_id":r.order,"leader":leader,"assigned_to":Value::Null,
+        "effect":if r.order.is_some(){"issued"}else if r.withdrawn{"withdrawn"}else if r.revision==1{"registered"}else{"revised"}});
+    if detail {
+        entry["goal"] = json!(r.goal);
+        entry["constraints"] = r.constraints.clone();
+        entry["sources"] = json!(r.sources);
+        entry["sources_ready"] = json!(f.sources_ready);
+    }
+    Ok(entry)
+}
+
+fn opt(args: &Value, key: &str) -> Result<Option<String>> {
+    let value = args.get(key).map(|_| field(args, key)).transpose()?;
+    if key != "cursor" && value.is_some_and(|v| v.len() > 256 || v.chars().any(char::is_control)) {
+        return invalid("invalid_assignment_reference");
+    }
+    Ok(value.map(str::to_owned))
+}
+
+pub(in crate::store::work) fn page(db: &Connection, identity: &str, args: &Value) -> Result<Value> {
+    if let Some(id) = opt(args, "assignment_ref")? {
+        models::check_fields(args, &["assignment_ref"])?;
+        let r = facts::load(db, &id)?;
+        if !r.visible(db, identity)? {
+            return not_found("assignment_not_found");
+        }
+        return Ok(json!({"state":"verified","assignment":project(db,&r,true)?}));
+    }
+    let session: Option<String> = db
+        .query_row(
+            "SELECT session FROM chat_sessions WHERE identity=?",
+            [identity],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let audience = sha256_hex(
+        &json!([
+            "0",
+            "local",
+            identity,
+            session,
+            secretary::Service::load(db)?.version()
+        ])
+        .to_string(),
+    );
+    let mut cursor = if let Some(token) = opt(args, "cursor")? {
+        models::check_fields(args, &["cursor"])?;
+        Cursor::decode(db, &token, &audience)?
+    } else {
+        models::check_fields(args, &["project_ref", "selected_ref"])?;
+        let upper=db.query_row("SELECT coalesce(max(seq),0) FROM assignments WHERE issuer='0' AND device='local' AND audience=? AND withdrawn_ms IS NULL",
+            [identity],|r|r.get::<_,i64>(0))?;
+        Cursor {
+            audience,
+            project: opt(args, "project_ref")?,
+            selected: opt(args, "selected_ref")?,
+            upper,
+            rank: -1,
+            after: 0,
+            expires: now_ms() + 300_000,
+        }
+    };
+    // Recheck live project binding and permission before counting even the
+    // look-ahead row. New submissions are beyond this enumeration's bound.
+    let mut query=db.prepare("WITH active AS (
+        SELECT a.seq,a.id,CASE WHEN a.id=?1 THEN 0
+          WHEN EXISTS(SELECT 1 FROM chat_requests q WHERE q.session=?2 AND q.identity=?3
+            AND q.kind='question' AND q.state IN ('pending','item_pending','deferred','item_deferred')
+            AND q.body->>'assignment_ref'=a.id AND q.body->>'assignment_revision'=a.revision) THEN 1
+          WHEN a.bound_uid=?4 THEN 2 ELSE 3 END AS priority
+        FROM assignments a WHERE a.issuer='0' AND a.device='local' AND a.audience=?3
+             AND a.withdrawn_ms IS NULL AND a.seq<=?5)
+        SELECT seq,id,priority FROM active WHERE priority>?6 OR (priority=?6 AND seq<?7)
+        ORDER BY priority,seq DESC")?;
+    let mut rows = query.query(params![
+        cursor.selected,
+        session,
+        identity,
+        cursor.project,
+        cursor.upper,
+        cursor.rank,
+        cursor.after
+    ])?;
+    let mut items = vec![];
+    let mut next = None;
+    while let Some(row) = rows.next()? {
+        let r = facts::load(db, &row.get::<_, String>(1)?)?;
+        if !r.visible(db, identity)? {
+            continue;
+        }
+        let entry = project(db, &r, false)?;
+        if entry["state"] == "complete" {
+            continue;
+        }
+        if items.len() == SIZE {
+            next = Some(cursor.encode(db)?);
+            break;
+        }
+        items.push(entry);
+        cursor.after = row.get(0)?;
+        cursor.rank = row.get(2)?;
+    }
+    Ok(json!({"state":"verified","items":items,"more":next.is_some(),"cursor":next}))
+}
+
+// A known id can be fetched directly even when omitted from the first page.
+// Mutations require a versioned reference actually shown in this turn.
+pub(super) fn shown(db: &Connection, turn: &Value, id: &str, revision: i64) -> Result<bool> {
+    if turn["assignment_refs"]
+        .as_array()
+        .is_some_and(|refs| refs.contains(&json!([id, revision])))
+    {
+        return Ok(true);
+    }
+    Ok(db.prepare("SELECT 1 FROM chat_calls c WHERE c.turn=?1 AND c.session=?2
+        AND c.tool IN ('assignment_read','assignment_create','assignment_revise')
+        AND ((c.result->>'assignment_ref'=?3 AND c.result->>'revision'=?4)
+        OR (c.result->>'$.assignment.assignment_ref'=?3 AND c.result->>'$.assignment.revision'=?4)
+        OR EXISTS(SELECT 1 FROM json_each(c.result,'$.items') j WHERE j.value->>'assignment_ref'=?3 AND j.value->>'revision'=?4))")?
+        .exists(params![field(turn,"request_id")?,field(turn,"session")?,id,revision])?)
+}
+
+// Historical local receipts keep their original text, but an old call id
+// cannot reveal a project that is no longer in the authorized directory.
+pub(in crate::store::work) fn check_evidence(
+    db: &Connection,
+    identity: &str,
+    result: &Value,
+) -> Result<()> {
+    let entries = result["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(result.get("assignment"))
+        .chain(result.get("assignment_ref").map(|_| result));
+    for entry in entries {
+        let record = facts::load(db, field(entry, "assignment_ref")?)?;
+        if !record.visible(db, identity)? {
+            return not_found("assignment_not_found");
+        }
+    }
+    Ok(())
+}

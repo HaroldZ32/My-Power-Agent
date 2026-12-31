@@ -337,7 +337,8 @@ impl Service {
     }
 
     fn save_settings(&mut self, tx: &Transaction<'_>) -> Result<Value> {
-        self.record_work_grants(&Self::load(tx)?);
+        let previous = Self::load(tx)?;
+        self.record_work_grants(&previous);
         tx.execute(
             "UPDATE secretary_service SET version=?,policy=?,bindings=? WHERE slot=1",
             params![
@@ -346,6 +347,35 @@ impl Service {
                 self.bindings.to_string()
             ],
         )?;
+        if previous.policy.allow != self.policy.allow
+            || json!(previous.policy.manager) != json!(self.policy.manager)
+        {
+            assignment::invalidate(tx, assignment::Scope::Access(self.version))?;
+        } else {
+            let projects = previous
+                .policy
+                .roots
+                .keys()
+                .chain(self.policy.roots.keys())
+                .collect::<BTreeSet<_>>();
+            for project in projects {
+                let before = &previous.bindings["instances"][project];
+                let after = &self.bindings["instances"][project];
+                if before != after
+                    || previous.policy.roots.get(project) != self.policy.roots.get(project)
+                {
+                    for uid in [before, after].into_iter().filter_map(Value::as_str) {
+                        assignment::invalidate(
+                            tx,
+                            assignment::Scope::Project {
+                                uid: uid.to_owned(),
+                                change: format!("settings/{}", self.version),
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
         briefing::reconcile(tx, self)?;
         Ok(self.status())
     }

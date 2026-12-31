@@ -66,6 +66,19 @@ pub(super) const DISPATCH: &str = concat!(
     "Report only verified facts and stop when the requested handoff is complete."
 );
 
+pub(super) const INTAKE:&str=concat!(
+    "Answer discussion and factual questions directly. A quotation or a negated instruction is not a delegation. ",
+    "For each new delegated outcome use assignment_create with its own stable positive item number. ",
+    "Group independent outcomes in items. Preserve the user's goal and hard requirements. Use the authenticated ",
+    "project_ref for an existing project. A new project name never identifies an existing project. ",
+    "For a correction to an existing assignment use assignment_revise with its verified reference and current revision. ",
+    "Use assignment_withdraw to withdraw it before issuance. Read details and subsequent pages with assignment_read. ",
+    "Do not infer the target from list position. Ask only for genuinely ambiguous details. ",
+    "Registration records a private brief. This intake does not launch a manager, create a project, staff it, or dispatch work. ",
+    "Do not use chat_goal or another operation to bypass this limit. Keep existing order controls separate. ",
+    "Report the actual receipt in the user's language. Do not repeat an operation to check its status."
+);
+
 pub(super) const SECRETARY: &str = concat!(
     "Forward the human's brief with chat_goal. The default route is the appointed manager. ",
     "Use route=leader only on explicit human instruction to bypass the manager. Direct dispatch requires a human review. ",

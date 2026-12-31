@@ -171,6 +171,13 @@ impl Gate {
                         secretary::api_dispatch::blocked_orders(db, project, &uid, true)?;
                 }
             }
+            assignment::invalidate(
+                db,
+                assignment::Scope::Project {
+                    uid: uid.clone(),
+                    change: mint_random_hex(16)?,
+                },
+            )?;
             self.stop_changed = false;
         }
         for id in std::mem::take(&mut self.dirty) {

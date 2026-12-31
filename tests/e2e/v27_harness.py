@@ -28,6 +28,7 @@ PERSONAL = {"whoami", "chat_lookup", "chat_question"}
 DISPATCH = PERSONAL | {"chat_goal", "chat_order"}
 DIRECT = DISPATCH | {"chat_coordination", "chat_meeting", "chat_staffing"}
 SECRETARY = DIRECT | {
+    "assignment_create", "assignment_read", "assignment_revise", "assignment_withdraw",
     "chat_follow", "chat_inquiry", "chat_message", "chat_assignment",
     "chat_person", "chat_model_config", "chat_group", "chat_import",
     "chat_project", "chat_delivery", "chat_briefing", "chat_governance",

@@ -10,6 +10,7 @@ mod plan;
 mod work;
 pub use work::action;
 pub(crate) use work::active_manager_term;
+pub use work::assignment::{assignment_tools, is_assignment_tool};
 pub(crate) use work::personal::catalog::manager as manager_tools;
 pub(crate) use work::snapshot_record;
 pub use work::{
@@ -401,6 +402,7 @@ pub struct HireAgentCheckedArgs {
 
 #[derive(Debug, Clone)]
 pub enum ControlCommand {
+    AdvanceAssignment,
     ProjectImport(ImportCommand),
     GitOperation {
         project: String,
@@ -769,6 +771,7 @@ fn table_has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Res
 impl Store {
     pub fn open(path: &Path, capacity: i64, roster: BTreeSet<String>) -> rusqlite::Result<Self> {
         let mut store = Self::open_schema(path, capacity, roster)?;
+        work::assignment::install(&store.db, path)?;
         work::reconcile_online(&mut store.db)?;
         Ok(store)
     }
@@ -2578,6 +2581,9 @@ impl Store {
 
     pub fn execute_control(&mut self, cmd: ControlCommand) -> Result<ControlOutcome> {
         match cmd {
+            ControlCommand::AdvanceAssignment => {
+                work::assignment::consume(&mut self.db, now_ms()).map(ControlOutcome::plain)
+            }
             ControlCommand::ProjectImport(command) => {
                 project_imports::execute(&mut self.db, command)
             }

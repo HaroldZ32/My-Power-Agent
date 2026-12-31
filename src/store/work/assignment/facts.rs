@@ -1,0 +1,189 @@
+//! Read permanent evidence and current authority separately. No read path
+//! invokes the consumer or writes a cached workflow state.
+use super::*;
+
+pub(super) struct Record {
+    pub id: String,
+    pub revision: i64,
+    pub operation: String,
+    pub audience: String,
+    pub uid: Option<String>,
+    pub project: Option<String>,
+    pub creation: Option<String>,
+    pub goal: String,
+    pub intent: Intent,
+    pub constraints: Value,
+    pub sources: Vec<SourceRef>,
+    pub reviews: Vec<Value>,
+    pub authority: Value,
+    pub ceiling: Value,
+    pub needs_appointment: bool,
+    pub withdrawn: bool,
+    pub paused: bool,
+    pub order: Option<String>,
+    pub dispatch: Option<String>,
+}
+
+pub(super) fn load(db: &Connection, id: &str) -> Result<Record> {
+    let raw=db.query_row(
+        "SELECT a.id,a.revision,a.operation_id,a.audience,a.bound_uid,r.project,a.creation_operation,
+          r.goal,r.intent,r.constraints_json,r.sources,r.review_refs,r.authority,a.authority,
+          a.needs_appointment,a.withdrawn_ms IS NOT NULL,r.paused,o.order_id,
+          (SELECT t.state FROM dispatch_actions x JOIN dispatch_attempts t USING(action,operation,attempt)
+             WHERE x.source=a.source_id AND x.slot=a.item-1
+             ORDER BY CASE t.state WHEN 'unknown' THEN 0 WHEN 'sent' THEN 1 ELSE 2 END LIMIT 1)
+         FROM assignments a JOIN assignment_revisions r ON r.assignment_id=a.id AND r.revision=a.revision
+         LEFT JOIN order_dispatch o ON o.source=a.source_id AND o.slot=a.item-1 WHERE a.id=?",
+        [id],|r|Ok(Record{
+            id:r.get(0)?,revision:r.get(1)?,operation:r.get(2)?,audience:r.get(3)?,uid:r.get(4)?,
+            project:r.get(5)?,creation:r.get(6)?,goal:r.get(7)?,
+            intent:serde_json::from_value(json!(r.get::<_,String>(8)?)).map_err(json_error)?,
+            constraints:stored_json(r.get(9)?)?,
+            sources:serde_json::from_str(&r.get::<_,String>(10)?).map_err(json_error)?,
+            reviews:serde_json::from_str(&r.get::<_,String>(11)?).map_err(json_error)?,
+            authority:stored_json(r.get(12)?)?,ceiling:stored_json(r.get(13)?)?,
+            needs_appointment:r.get(14)?,withdrawn:r.get(15)?,paused:r.get(16)?,order:r.get(17)?,dispatch:r.get(18)?
+        })).optional()?;
+    raw.ok_or_else(|| Error::NotFound("assignment_not_found".into()))
+}
+
+fn json_error(e: serde_json::Error) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+}
+
+pub(super) fn leader(db: &Connection, uid: &str) -> Result<Option<(String, String)>> {
+    Ok(db
+        .query_row(
+            "SELECT m.agent_id,j.value FROM project_instances i
+        JOIN project_members m ON m.project_name=i.project AND m.is_leader=1
+        JOIN work_boards b ON b.project=i.project AND b.body->>'leader'=m.agent_id
+        JOIN json_each(b.body,'$.appointments') j ON j.key=m.agent_id
+        WHERE i.uid=? AND j.type='text' AND length(j.value)>0",
+            [uid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+impl Record {
+    pub fn visible(&self, db: &Connection, identity: &str) -> Result<bool> {
+        if self.audience != identity || self.ceiling["capability"] != "intake" {
+            return Ok(false);
+        }
+        let Some(uid) = &self.uid else {
+            return Ok(true);
+        };
+        let Some(project) = self.project.as_deref() else {
+            return Ok(false);
+        };
+        if !db
+            .prepare("SELECT 1 FROM project_instances WHERE project=? AND uid=?")?
+            .exists(params![project, uid])?
+        {
+            return Ok(false);
+        }
+        secretary::report_access(db, project, uid)
+    }
+
+    pub fn facts(&self, db: &Connection) -> Result<Facts> {
+        let office = director::appointment(db)?;
+        let mut route = if office["agent"].is_string() {
+            Route::OutsideTerm
+        } else {
+            Route::NoManager
+        };
+        let mut paused = self.paused;
+        let mut appointed = None;
+        let mut authorized = db
+            .prepare("SELECT 1 FROM chat_sessions WHERE identity=? AND session=?")?
+            .exists(params![self.audience, self.authority["session"].as_str()])?;
+        let binding = if let Some(uid) = &self.uid {
+            let project = self.project.as_deref().unwrap_or_default();
+            let state=db.query_row("SELECT p.status,EXISTS(SELECT 1 FROM project_pauses WHERE uid=i.uid)
+                FROM project_instances i JOIN projects p ON p.name=i.project WHERE i.project=? AND i.uid=?",
+                params![project,uid],|r|Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?))).optional()?;
+            if let Some((status, stopped)) = state {
+                paused |= status != "active" || stopped;
+                appointed = leader(db, uid)?;
+                authorized &= secretary::report_access(db, project, uid)?;
+                if office["agent"].is_string()
+                    && director::authority::permits_dispatch(
+                        &office["policy"],
+                        project,
+                        uid,
+                        now_ms(),
+                    )
+                {
+                    route=if db.query_row("SELECT json_type(policy,'$.manager') IS 'object' FROM secretary_service WHERE slot=1",[],|r|r.get::<_,bool>(0))?{
+                        Route::Manager
+                    }else{Route::Offline};
+                }
+                Binding::Bound
+            } else {
+                Binding::Changed
+            }
+        } else if self.creation.is_some() {
+            Binding::Requested
+        } else {
+            Binding::Absent
+        };
+        let (planning,retired)=db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM assignment_plans p WHERE p.assignment_id=?1 AND p.revision=?2 AND p.attempt_id IS NOT NULL),
+                    EXISTS(SELECT 1 FROM assignment_hosts h JOIN assignment_attempts a USING(attempt_id)
+                    WHERE h.assignment_id=?1 AND h.released_ms IS NULL AND (a.revoked_ms IS NOT NULL OR a.revision!=?2))",
+            params![self.id,self.revision],|r|Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?)))?;
+        let (cards, questions) = db.query_row(
+            "SELECT count(*),coalesce(sum(kind='question'),0) FROM chat_requests
+            WHERE identity=?1 AND state IN ('pending','item_pending','deferred','item_deferred')
+              AND body->>'assignment_ref'=?2 AND body->>'assignment_revision'=?3",
+            params![self.audience, self.id, self.revision],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        let dispatch = matches!(self.dispatch.as_deref(), Some("reserved" | "sent"));
+        let flight = if dispatch {
+            InFlight::Dispatch
+        } else if cards > 0 {
+            InFlight::Approval
+        } else if planning {
+            InFlight::Planning
+        } else {
+            InFlight::None
+        };
+        let original = &self.ceiling["project"];
+        let changed = !self.needs_appointment
+            && original["leader"].is_string()
+            && appointed.as_ref().is_none_or(|(id, term)| {
+                original["leader"] != *id || original["appointment"] != *term
+            });
+        let local = origin(db)?;
+        Ok(Facts {
+            intent: self.intent,
+            root: self.order.is_some(),
+            terminal: false,
+            withdrawn: self.withdrawn,
+            authorized,
+            paused,
+            unknown: self.dispatch.as_deref() == Some("unknown"),
+            question: questions > 0,
+            project: binding,
+            needs_appointment: self.needs_appointment,
+            leader: appointed.is_some(),
+            execution: false,
+            decision: false,
+            route,
+            flight,
+            conflicting: cards + i64::from(dispatch) + i64::from(planning) > 1,
+            retired_host: retired,
+            expired: false,
+            manager_changed: self.authority["office"]["epoch"] != office["epoch"],
+            leader_changed: changed,
+            partial: false,
+            review: !self.reviews.is_empty(),
+            sources_ready: self
+                .sources
+                .iter()
+                .all(|s| s.origin_node == local && s.digest.is_some()),
+            staffing_done: false,
+        })
+    }
+}

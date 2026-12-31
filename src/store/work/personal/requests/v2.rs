@@ -687,6 +687,14 @@ fn register(
         if !chat { return conflict("assignment_item_reserved"); }
         return Ok(Err(replay(db,t,spec,&op)?))
     }
+    if db
+        .prepare(
+            "SELECT 1 FROM dispatch_call_items WHERE source_id=? AND op_kind='root' AND protocol=3",
+        )?
+        .exists([source])?
+    {
+        return conflict("assignment_item_reserved");
+    }
     let operation = mint_random_hex(16)?;
     map_call(call, source, "root", spec.item, &operation)?;
     Ok(Ok(operation))
@@ -753,7 +761,9 @@ pub(super) fn tool_inner(
                 && action::ORDER_CONTROLS
                     .iter()
                     .any(|(name, _)| req["args"]["action"] == *name));
-    if !office_action
+    let assignment_action = assignment::is_assignment_tool(field(req, "tool")?);
+    if !assignment_action
+        && !office_action
         && !dismiss
         && !matches!(req["tool"].as_str(), Some("chat_goal" | "chat_order"))
         && !manager_action
@@ -801,6 +811,42 @@ pub(super) fn tool_inner(
     };
     if !call.secretary() && !direct::allows_call(&origin, call.tool, args) {
         return conflict("office_dispatch_not_authorized");
+    }
+    if assignment_action {
+        if !call.secretary()
+            || t["to"]["role"] != "secretary"
+            || !t["parent_turn"].is_null()
+            || !t["resume_id"].is_null()
+            || t["staffing_resume"].is_object()
+            || t["assignment_capability"] != "intake"
+            || t["request_id"] != origin["request_id"]
+        {
+            return conflict("assignment_secretary_required");
+        }
+        let result = if call.tool == "assignment_read" {
+            assignment::page(tx, field(&t["to"], "identity")?, args)?
+        } else {
+            let source = (call.tool == "assignment_create")
+                .then(|| source(tx, &origin))
+                .transpose()?;
+            assignment::execute(
+                tx,
+                assignment::Input {
+                    turn: t,
+                    live: &goal_snapshot(tx, t)?,
+                    call: &call.id,
+                    source: source.as_deref(),
+                },
+                call.tool,
+                args,
+            )?
+        };
+        return call
+            .record(
+                &json!({"kind":"assignment","view":"private_assignments"}),
+                result,
+            )
+            .map(ControlOutcome::plain);
     }
     if dismiss {
         return follow::propose(tx, &call, &origin);

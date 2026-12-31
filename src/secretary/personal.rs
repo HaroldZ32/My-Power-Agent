@@ -53,8 +53,13 @@ impl ControlPlaneHandle {
                 Ok(page)
             }
             Some(
-                "personal.request" | "personal.receipt" | "personal.contacts" | "personal.seen"
-                | "personal.profiles" | "personal.evidence",
+                "personal.assignments"
+                | "personal.request"
+                | "personal.receipt"
+                | "personal.contacts"
+                | "personal.seen"
+                | "personal.profiles"
+                | "personal.evidence",
             ) => self.secretary_store(req).await,
             Some("personal.revoke") => {
                 let reply = self.secretary_store(req).await?;
@@ -544,6 +549,9 @@ impl ControlPlaneHandle {
             if let Some(sources) = turn["local_sources"].as_array() {
                 input["local_source_count"] = json!(sources.len());
             }
+            if turn["assignments"].is_object() {
+                input["assignments"] = turn["assignments"].clone();
+            }
             input["open_matters"] = context::open_matters(&turn["open_matters"]);
             input["report_references"] = turn["report_references"].clone();
             let p = &turn["progress"];
@@ -607,11 +615,15 @@ impl ControlPlaneHandle {
                 input["project_list_truncated"] = json!(directory().nth(64).is_some());
             }
             if secretary || turn["dispatch_role"].is_string() {
-                input["planning_guidance"] = json!(prompts::dispatch_v2(if secretary {
-                    prompts::SECRETARY
+                input["planning_guidance"] = if secretary && turn["assignments"].is_object() {
+                    json!(prompts::INTAKE)
                 } else {
-                    &office
-                }));
+                    json!(prompts::dispatch_v2(if secretary {
+                        prompts::SECRETARY
+                    } else {
+                        &office
+                    }))
+                };
             } else {
                 input.as_object_mut().unwrap().remove("planning_guidance");
             }
