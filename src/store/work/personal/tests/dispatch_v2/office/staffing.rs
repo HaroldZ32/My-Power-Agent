@@ -850,3 +850,64 @@ fn staffing_long_effort_pages_keep_back_separate_and_matters_small() {
         assert_eq!(count(&s.db, "personal_turns"), 1);
     }
 }
+
+#[test]
+fn dispatch_v2_staffing_preserves_reviewed_history_but_rechecks_the_live_transfer() {
+    for changed in [false, true] {
+        let (mut s, t, _) = setup_v2(true);
+        s.execute_control(ControlCommand::SpawnAgent {
+            id: "8384".into(),
+            name: "Seat8384".into(),
+            token_hash: sha256_hex("8384"),
+            credentials_path: "/unused".into(),
+        })
+        .unwrap();
+        saved(&s, "pi", "fixture/chat");
+        let q = ask(&mut s, &t);
+        let job = resume(&mut s, &t, &q);
+        let identity = address::person(&s.db, "8384").unwrap().address.identity;
+        // The live identity was seen on a prior turn in a different appointment.
+        let refs = json!({"people":[{"id":"8384","identity":identity,"appointment_changed":true}]});
+        s.db.execute("UPDATE personal_turns SET body=json_set(body,'$.recent_references',json(?)) WHERE request_id=?",
+            params![refs.to_string(),field(&job,"request_id").unwrap()]).unwrap();
+        let req = staffing(
+            &job,
+            &json!({"mode":"transfer","project":"delta","people":["8384"],"count":1,
+            "leader":"8381","profile":"pi","harness":"pi"}),
+        );
+        let card = s.secretary(&req).unwrap().value;
+        assert_eq!(card["state"], "needs_review", "{card}");
+        let proposal = requests::get(&s.db, field(&card, "request").unwrap()).unwrap();
+        assert_eq!(
+            proposal["effect"]["reference_diffs"][0]["identity"], identity,
+            "{proposal}"
+        );
+        finish(&s.db,&json!({"request_id":job["request_id"],"attempt":job["starts"],"answer":mint_random_hex(4).unwrap()})).unwrap();
+        assert_eq!(approve_dispatch(&mut s, &card)["state"], "executing");
+        if changed {
+            assert_eq!(
+                s.db.execute(
+                    "UPDATE person_profiles SET identity=? WHERE agent='8384'",
+                    [mint_random_hex(16).unwrap()]
+                )
+                .unwrap(),
+                1
+            );
+        }
+        let perform =
+            json!({"action":"personal.perform","id":card["request"],"platform":req["platform"]});
+        let done = s.secretary(&perform).unwrap().value;
+        assert_eq!(
+            done["state"],
+            if changed { "obsolete" } else { "done" },
+            "{done}"
+        );
+        let p = Store::query_project(&s.db, "delta").unwrap().unwrap();
+        let b = Board::load(&s.db, &p).unwrap();
+        assert_eq!(b.appointments.contains_key("8384"), !changed);
+        assert_eq!(b.leader.as_deref(), Some("8381"));
+        if !changed {
+            assert_eq!(s.secretary(&perform).unwrap().value["state"], "done");
+        }
+    }
+}
