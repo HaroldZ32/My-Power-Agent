@@ -1956,6 +1956,17 @@ impl Call<'_> {
             page["acknowledgement"] = json!("No read marker changed. Ctrl+B on the local terminal marks the full briefing read after its final page.");
             return Ok(page);
         }
+        // These are facts about an authorized project, not a grant to change its roster.
+        let describe_team = |page: &mut Value| {
+            if self.secretary() {
+                page["board_enabled"] = json!(board.enabled);
+                page["project_kind"] = json!(if p.snapshot_id.is_some() {
+                    "snapshot"
+                } else {
+                    "git_hub"
+                });
+            }
+        };
         if topic == "candidates" {
             let availability = availability::snapshot(
                 self.db,
@@ -2128,6 +2139,7 @@ impl Call<'_> {
                 "ineligible_offset": inelig_offset,
                 "ineligible_shown": inelig_end.saturating_sub(inelig_offset),
             });
+            describe_team(&mut result);
             if cand_end < cand_total {
                 let c = json!({"revision": format!("cand:{cand_rev}"), "offset": cand_end});
                 result["candidates_cursor"] = c.clone();
@@ -2696,6 +2708,7 @@ impl Call<'_> {
         )?;
         let mut result = json!({"project":project,"project_status":p.status,"version":board.version,"topic":topic});
         if topic.starts_with("team_") {
+            describe_team(&mut result);
             result["people_version"] = json!(team_people_fingerprint(self.db, &board)?);
         } else if topic == "decisions" {
             result["data_version"] = json!(decisions_fingerprint(
