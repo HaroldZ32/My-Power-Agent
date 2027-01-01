@@ -99,7 +99,7 @@ fn claim_for(
         "SELECT dedup,version,lease_epoch,attempt_id,assignment_id,target,lease_version
         FROM assignment_outbox o WHERE kind=? AND state IN ('pending','leased') AND due_ms<=?
         AND (NOT ? OR CASE kind
-          WHEN 'notify' THEN target->>'$.notify.event' IN ('manager_offline','manager_attention','manager_expiry')
+          WHEN 'notify' THEN target->>'$.notify.event' IN ('manager_offline','manager_attention','manager_expiry','origin_order')
           WHEN 'stop' THEN EXISTS(SELECT 1 FROM assignment_attempts a WHERE a.attempt_id=o.target->>'$.stop.attempt' AND a.purpose='manager_plan')
           WHEN 'plan' THEN o.target->>'$.plan.purpose'='manager_plan' AND EXISTS(
             SELECT 1 FROM assignment_plans p WHERE p.assignment_id=o.assignment_id AND p.purpose='manager_plan'

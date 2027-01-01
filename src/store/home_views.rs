@@ -109,6 +109,8 @@ impl HomeViews {
                     | "personal.legacy_receipt"
                     | "personal.contacts"
                     | "personal.profiles"
+                    | "personal.notices"
+                    | "personal.notice_ack"
                     | "personal.seen"
                     | "personal.request"
                     | "personal.decide"

@@ -6,7 +6,13 @@ use facts::Record;
 
 // A completed root action binds an operation to one slot and one immutable
 // project instance. A matching project name or an order number alone does not.
-fn issued(db: &Connection, r: &Record, id: &str) -> Result<Option<(String, i64)>> {
+pub(super) struct Issued {
+    pub uid: String,
+    pub created_ms: i64,
+    pub item: u64,
+}
+
+pub(super) fn issued(db: &Connection, r: &Record, id: &str) -> Result<Option<Issued>> {
     let binding = match issuance::binding(db, r) {
         Ok(binding) => binding,
         Err(Error::Conflict(_)) => return Ok(None),
@@ -53,7 +59,13 @@ fn issued(db: &Connection, r: &Record, id: &str) -> Result<Option<(String, i64)>
                 r.revision,
                 r.operation
             ],
-            |row| Ok((binding.uid.clone(), row.get(0)?)),
+            |row| {
+                Ok(Issued {
+                    uid: binding.uid.clone(),
+                    created_ms: row.get(0)?,
+                    item: binding.slot + 1,
+                })
+            },
         )
         .optional()?)
 }
@@ -123,6 +135,15 @@ fn attempt(db: &Connection, uid: &str, order: &Order, run: &str, uncertain: bool
     })
 }
 
+pub(in crate::store::work) fn unknown_attempt(
+    db: &Connection,
+    uid: &str,
+    order: &Order,
+    run: &str,
+) -> Result<bool> {
+    Ok(attempt(db, uid, order, run, true)? == Phase::Reconcile)
+}
+
 fn phase(
     db: &Connection,
     uid: &str,
@@ -156,7 +177,7 @@ fn phase(
         if let Some(run) = &order.reconciliation {
             if !matches!(order.state.as_str(), "WAITING" | "CANCELLED")
                 || order.run.is_some()
-                || attempt(db, uid, order, run, true)? != Reconcile
+                || !unknown_attempt(db, uid, order, run)?
             {
                 return Ok((Unverified, false));
             }
@@ -231,7 +252,12 @@ impl Page {
         let Some(name) = &r.project else {
             return Ok(unknown());
         };
-        let Some((uid, issued_ms)) = issued(db, r, order)? else {
+        let Some(Issued {
+            uid,
+            created_ms: issued_ms,
+            ..
+        }) = issued(db, r, order)?
+        else {
             return Ok(unknown());
         };
         let (p, b) = match self.0.entry(uid.clone()) {
