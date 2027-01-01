@@ -48,6 +48,7 @@ pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
     ControlPlaneHandle::check_plan_decision(&approve, true, true).unwrap();
     // A denial only proves anything if the unaltered review was actionable.
     let tx = db.transaction().unwrap();
+    let changes = tx.total_changes();
     let valid = approve_tx(&tx, &approve).unwrap().value;
     if r["tool"] == "chat_inquiry" && valid["state"] == "obsolete" {
         assert_eq!(valid["reason"], "project_facts_changed");
@@ -55,7 +56,30 @@ pub(super) fn check_pending(db: &mut Connection, r: &Value) -> &'static str {
         return "invalidated";
     }
     let immediate = r["dispatch_protocol"] == 2 && r["reviewed_operation"] != true;
-    if immediate {
+    if immediate && r["effect"]["input"]["action"] == "version.promote" {
+        // This copy has no snapshot store. A valid first approval must request
+        // the exact byte check and leave the decision to the live service.
+        assert_eq!(r["tool"], "chat_goal");
+        assert_eq!(r["existing_goal"], true);
+        assert_eq!(r["effect"]["action"], "accept");
+        let target = &r["effect"]["target"];
+        let input = &r["effect"]["input"];
+        let group = &r["effect"]["order"]["group"];
+        assert_eq!(input["expected_instance"], target["instance"]);
+        assert_eq!(input["snapshot_id"], group["snapshot_id"]);
+        assert_eq!(input["verification_run"], group["verification"]["run"]);
+        assert_eq!(
+            valid,
+            json!({"verify_submission":{
+                "project":field(target, "project").unwrap(),
+                "instance":field(target, "instance").unwrap(),
+                "from":field(&target["baseline"], "snapshot_id").unwrap(),
+                "to":field(group, "snapshot_id").unwrap()
+            }})
+        );
+        assert_eq!(tx.total_changes(), changes);
+        assert_eq!(requests::get(&tx, id).unwrap(), *r);
+    } else if immediate {
         assert_eq!(requests::get(&tx, id).unwrap()["state"], "done");
         assert_eq!(valid["operation_id"], r["operation_id"]);
     } else {

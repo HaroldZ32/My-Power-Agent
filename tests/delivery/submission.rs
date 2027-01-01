@@ -78,8 +78,14 @@ fn pending() -> (TestProject, Value, Value) {
     let decision = json!({"action":"personal.decide","id":card["id"],"revision":card["revision"],
         "decision":"approve","review_id":card["review_id"]});
     let plan = secretary(&mut store, decision.clone());
-    assert_eq!(plan["verify_submission"]["to"], input["snapshot_id"]);
-    assert_eq!(plan["verify_submission"]["instance"], *uid);
+    assert_eq!(
+        plan,
+        json!({"verify_submission":{
+            "project":"snap", "instance":uid,
+            "from":card["effect"]["target"]["baseline"]["snapshot_id"],
+            "to":order["integration"]["snapshot_id"]
+        }})
+    );
     let current = secretary(
         &mut store,
         json!({"action":"personal.request","id":card["id"]}),
