@@ -8,6 +8,27 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Home-only projection from the original receipt. Never render arbitrary
 /// strings from a newer server as instructions or infer success from a claim.
 pub(super) fn execution(status: &Value) -> &'static str {
+    if status["needs_reconciliation"] == true {
+        return match text(&status["phase"]) {
+            "cancelled" => tr(
+                "Cancelled · check prior outcome",
+                "已取消，原执行结果仍需核查",
+            ),
+            "failed" => tr(
+                "Failed · check prior outcome",
+                "执行失败，原执行结果仍需核查",
+            ),
+            "accepted" => tr(
+                "Accepted · check prior outcome",
+                "已验收，原执行结果仍需核查",
+            ),
+            "decision" => tr(
+                "Decision and outcome check needed",
+                "待你决定，另有执行结果需核查",
+            ),
+            _ => tr("Execution unverified", "执行情况无法核对"),
+        };
+    }
     match text(&status["phase"]) {
         "queued" => tr("Queued", "排队中"),
         "claimed" => tr("Claimed · starting", "已领取，正在启动"),

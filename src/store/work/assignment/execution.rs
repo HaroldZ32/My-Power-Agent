@@ -6,7 +6,7 @@ use facts::Record;
 
 // A completed root action binds an operation to one slot and one immutable
 // project instance. A matching project name or an order number alone does not.
-fn issued(db: &Connection, r: &Record, id: &str) -> Result<Option<i64>> {
+fn issued(db: &Connection, r: &Record, id: &str) -> Result<Option<(String, i64)>> {
     let binding = match issuance::binding(db, r) {
         Ok(binding) => binding,
         Err(Error::Conflict(_)) => return Ok(None),
@@ -21,7 +21,8 @@ fn issued(db: &Connection, r: &Record, id: &str) -> Result<Option<i64>> {
     let Some(receipt) = root.receipt else {
         return Ok(None);
     };
-    if root.operation != r.operation
+    if Some(&binding.uid) != r.uid.as_ref()
+        || root.operation != r.operation
         || root.state != "completed"
         || receipt["goal"] != id
         || receipt["operation_id"] != r.operation
@@ -35,6 +36,8 @@ fn issued(db: &Connection, r: &Record, id: &str) -> Result<Option<i64>> {
         .query_row(
             "SELECT d.created_ms FROM order_dispatch d
          JOIN project_instances i ON i.uid=d.uid AND i.project=?5
+         JOIN dispatch_items item ON item.uid=d.uid AND item.source=d.source AND item.slot=d.slot
+           AND item.constraints_json=d.constraints_json AND item.evidence=?8
          WHERE d.uid=?1 AND d.source=?2 AND d.slot=?3 AND d.order_id=?4
            AND d.constraints_json->>'dispatch_protocol'=3
            AND d.constraints_json->>'assignment_ref'=?6
@@ -47,9 +50,10 @@ fn issued(db: &Connection, r: &Record, id: &str) -> Result<Option<i64>> {
                 id,
                 r.project,
                 r.id,
-                r.revision
+                r.revision,
+                r.operation
             ],
-            |row| row.get(0),
+            |row| Ok((binding.uid.clone(), row.get(0)?)),
         )
         .optional()?)
 }
@@ -125,35 +129,55 @@ fn phase(
     p: &ProjectRecord,
     board: &Board,
     root: &Order,
-) -> Result<Phase> {
+) -> Result<(Phase, bool)> {
     use Phase::*;
     let mut active = None;
     let mut blocked = board.dispatch.paused();
     let mut decision = false;
+    let mut reconcile = false;
     for order in board
         .orders
         .iter()
         .filter(|o| o.id == root.id || o.parent.as_deref() == Some(&root.id))
     {
+        if !matches!(
+            order.state.as_str(),
+            "DRAFT"
+                | "READY"
+                | "RUNNING"
+                | "WAITING"
+                | "SUBMITTED"
+                | "ACCEPTED"
+                | "CANCELLED"
+                | "FAILED"
+        ) {
+            return Ok((Unverified, false));
+        }
         if let Some(run) = &order.reconciliation {
-            if order.state != "WAITING" || order.run.is_some() {
-                return Ok(Unverified);
+            if !matches!(order.state.as_str(), "WAITING" | "CANCELLED")
+                || order.run.is_some()
+                || attempt(db, uid, order, run, true)? != Reconcile
+            {
+                return Ok((Unverified, false));
             }
-            return attempt(db, uid, order, run, true);
+            // Verify every sibling, regardless of board order. A child
+            // reconciliation is not a question for the human to answer.
+            reconcile = true;
+            continue;
         }
         if let Some(run) = &order.run {
             if order.state != "RUNNING" {
-                return Ok(Unverified);
+                return Ok((Unverified, false));
             }
             match attempt(db, uid, order, run, false)? {
                 Running => active = Some(Running),
                 Claimed => {
                     active.get_or_insert(Claimed);
                 }
-                _ => return Ok(Unverified),
+                _ => return Ok((Unverified, false)),
             }
         } else if order.state == "RUNNING" {
-            return Ok(Unverified);
+            return Ok((Unverified, false));
         }
         if order.state == "WAITING" && personal::reports::result_ref(order).is_some() {
             // Internal meetings and questions addressed to the leader are
@@ -168,11 +192,12 @@ fn phase(
             blocked = true;
         }
     }
-    Ok(match root.state.as_str() {
+    let phase = match root.state.as_str() {
         "ACCEPTED" => Accepted,
         "CANCELLED" => Cancelled,
         "FAILED" => Failed,
         _ if decision => Decision,
+        _ if reconcile => Reconcile,
         "SUBMITTED" => Submitted,
         _ if active == Some(Running) => Running,
         _ if active == Some(Claimed) => Claimed,
@@ -181,7 +206,8 @@ fn phase(
         "READY" if !root.feedback.is_empty() => Rework,
         "READY" | "DRAFT" => Queued,
         _ => Unverified,
-    })
+    };
+    Ok((phase, reconcile))
 }
 
 /// Called only on the original user's local page after current session and
@@ -192,11 +218,20 @@ pub(super) struct Page(BTreeMap<String, (ProjectRecord, Board)>);
 
 impl Page {
     pub(super) fn local(&mut self, db: &Connection, r: &Record, order: &str) -> Result<Value> {
+        match self.project(db, r, order) {
+            // A conflict in a second dispatch in this project must not
+            // take down the entire home conversation. Do surface DB errors.
+            Err(Error::Conflict(_)) => Ok(json!({"phase":"unverified"})),
+            other => other,
+        }
+    }
+
+    fn project(&mut self, db: &Connection, r: &Record, order: &str) -> Result<Value> {
         let unknown = || json!({"phase":"unverified"});
-        let (Some(name), Some(uid)) = (&r.project, &r.uid) else {
+        let Some(name) = &r.project else {
             return Ok(unknown());
         };
-        let Some(issued_ms) = issued(db, r, order)? else {
+        let Some((uid, issued_ms)) = issued(db, r, order)? else {
             return Ok(unknown());
         };
         let (p, b) = match self.0.entry(uid.clone()) {
@@ -218,10 +253,15 @@ impl Page {
         else {
             return Ok(unknown());
         };
-        let status = phase(db, uid, p, b, root)?;
+        let (status, uncertain) = phase(db, &uid, p, b, root)?;
         if status == Phase::Unverified {
             return Ok(unknown());
         }
-        Ok(json!({"phase":status.name(),"issued_ms":issued_ms,"order_version":root.version}))
+        let mut local =
+            json!({"phase":status.name(),"issued_ms":issued_ms,"order_version":root.version});
+        if uncertain && status != Phase::Reconcile {
+            local["needs_reconciliation"] = json!(true);
+        }
+        Ok(local)
     }
 }

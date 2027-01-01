@@ -371,6 +371,12 @@ mod tests {
             assert!(current.replace(' ', "").contains("draft-保留"), "{current}");
         }
         let handoff = &mut app.personal.turns[0]["assignment_handoffs"][0];
+        handoff["local_status"] = json!({"phase":"cancelled","needs_reconciliation":true});
+        assert!(screen(&mut app, 154, 32).contains(tr(
+            "Cancelled · check prior outcome",
+            "已取消，原执行结果仍需核查"
+        )));
+        let handoff = &mut app.personal.turns[0]["assignment_handoffs"][0];
         handoff["local_status"] = Value::Null;
         handoff["route"] = json!("secretary_direct");
         handoff["claimed"] = json!(false);

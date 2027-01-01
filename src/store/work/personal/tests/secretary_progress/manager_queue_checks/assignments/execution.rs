@@ -159,15 +159,7 @@ fn assignment_execution_uncertain_child_is_not_an_ordinary_wait() {
     let (mut s, rec, root) = issued();
     let job = delegate(&mut s, &root);
     let run = field(&job, "run").unwrap();
-    liveness::observe(&s.db, run, AttemptUpdate::Sending(None)).unwrap();
-    liveness::observe(&s.db, run, AttemptUpdate::Fault(AttemptFault::Silent)).unwrap();
-    s.work_control(WorkCommand::Stage {
-        run: run.into(),
-        result: json!({"error":opaque()}),
-    })
-    .unwrap();
-    let reply = s.finish_work(run, false).unwrap().value;
-    assert_eq!(reply["state"], "WAITING", "{reply}");
+    unknown(&mut s, run);
     let status = current(&s);
     assert_eq!(status["phase"], "reconcile", "{status}");
     assert!(!status.to_string().contains(run));
@@ -177,5 +169,124 @@ fn assignment_execution_uncertain_child_is_not_an_ordinary_wait() {
         [run],
     )
     .unwrap();
+    assert_eq!(current(&s), json!({"phase":"unverified"}));
+}
+
+#[test]
+fn assignment_execution_checks_every_sibling_before_projecting_priority() {
+    let (mut s, _, root) = issued();
+    let job = delegate(&mut s, &root);
+    let run = field(&job, "run").unwrap();
+    unknown(&mut s, run);
+    let mut b: Value =
+        s.db.query_row(
+            "SELECT body FROM work_boards WHERE project='delta'",
+            [],
+            |r| stored_json(r.get(0)?),
+        )
+        .unwrap();
+    let orders = b["orders"].as_array_mut().unwrap();
+    assert_eq!(orders.len(), 2);
+    let mut parent = orders
+        .iter()
+        .find(|o| o["id"] == root["order_id"])
+        .unwrap()
+        .clone();
+    let child = orders
+        .iter()
+        .find(|o| o["id"] == job["order_id"])
+        .unwrap()
+        .clone();
+    let check = |orders: Vec<Value>, expected: &str| {
+        for reverse in [false, true] {
+            let mut board = b.clone();
+            let mut items = orders.clone();
+            if reverse {
+                items.reverse()
+            }
+            board["orders"] = json!(items);
+            s.db.execute(
+                "UPDATE work_boards SET body=? WHERE project='delta'",
+                [board.to_string()],
+            )
+            .unwrap();
+            assert_eq!(current(&s)["phase"], expected, "reverse={reverse}");
+        }
+    };
+    check(vec![parent.clone(), child.clone()], "reconcile");
+    let mut invalid = child.clone();
+    invalid["id"] = json!(opaque());
+    check(
+        vec![parent.clone(), child.clone(), invalid.clone()],
+        "unverified",
+    );
+    invalid["state"] = json!("RUNNING");
+    invalid["reconciliation"] = Value::Null;
+    check(vec![parent.clone(), child.clone(), invalid], "unverified");
+    for (state, expected) in [
+        ("ACCEPTED", "accepted"),
+        ("CANCELLED", "cancelled"),
+        ("FAILED", "failed"),
+        ("UNKNOWN", "unverified"),
+    ] {
+        parent["state"] = json!(state);
+        check(vec![parent.clone(), child.clone()], expected);
+    }
+    parent["state"] = json!("WAITING");
+    parent["scope_request"] = json!({"requires_user":true,"version":parent["version"],"status":"pending","scope_id":opaque()});
+    check(vec![parent.clone(), child.clone()], "decision");
+    parent["state"] = json!("RUNNING");
+    parent["run"] = root["run"].clone();
+    let root_run = field(&root, "run").unwrap();
+    s.db.execute(
+        "UPDATE order_attempts SET state='running',ended_ms=NULL WHERE run=?",
+        [root_run],
+    )
+    .unwrap();
+    s.db.execute("UPDATE work_runs SET ended_ms=NULL WHERE id=?", [root_run])
+        .unwrap();
+    check(vec![parent.clone(), child.clone()], "reconcile");
+    s.db.execute("UPDATE work_runs SET owner='0' WHERE id=?", [root_run])
+        .unwrap();
+    check(vec![parent, child], "unverified");
+}
+
+fn unknown(s: &mut Store, run: &str) -> Value {
+    liveness::observe(&s.db, run, AttemptUpdate::Sending(None)).unwrap();
+    liveness::observe(&s.db, run, AttemptUpdate::Fault(AttemptFault::Silent)).unwrap();
+    s.work_control(WorkCommand::Stage {
+        run: run.into(),
+        result: json!({"error":opaque()}),
+    })
+    .unwrap();
+    let reply = s.finish_work(run, false).unwrap().value;
+    assert_eq!(reply["state"], "WAITING", "{reply}");
+    reply["version"].clone()
+}
+
+#[test]
+fn assignment_execution_cancel_preserves_the_unknown_result_warning() {
+    let (mut s, _, job) = issued();
+    let version = unknown(&mut s, field(&job, "run").unwrap());
+    let status = current(&s);
+    assert_eq!(status["phase"], "reconcile");
+    s.work_request(
+        "delta",
+        "0",
+        &json!({"action":"cancel","version":version,
+        "request_id":opaque(),"id":job["order_id"],"note":opaque()}),
+    )
+    .unwrap();
+    assert_eq!(current(&s)["phase"], "cancelled");
+    assert_eq!(current(&s)["needs_reconciliation"], true);
+}
+
+#[test]
+fn assignment_execution_stale_dispatch_cannot_break_chat_history() {
+    let (s, _, _) = issued();
+    let stale = opaque();
+    for table in ["order_dispatch", "dispatch_items"] {
+        s.db.execute(&format!("UPDATE {table} SET constraints_json=json_set(constraints_json,'$.create.project_ref',?)"),[&stale]).unwrap();
+    }
     assert_eq!(current(&s), json!({"phase":"unverified"}));
 }
