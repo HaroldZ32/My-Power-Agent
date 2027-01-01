@@ -420,6 +420,7 @@ impl Thread {
 
 fn decision_notice(reply: &Value) -> &'static str {
     match text(&reply["state"]) {
+        "dispatched_to_manager" => tr("Referred to the manager for a decision", "已转交总经理决定"),
         "answered"
             if reply["assignment_ref"].is_string() && reply["proposal_revision"].is_i64() =>
         {
