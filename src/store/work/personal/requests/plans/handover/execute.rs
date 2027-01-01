@@ -30,6 +30,13 @@ fn outcome(o: &Value, action: &Value) -> Value {
     }
     // The operator sees the destination in the local receipt. The model can
     // identify a standard archive using only already reviewed public fields.
+    if matches!(action.as_str(), Some("publish" | "retry" | "reconcile"))
+        && matches!(o["method"].as_str(), Some("directory" | "archive"))
+        && confirmed
+        && o["destination"].as_str().is_some_and(|p| !p.is_empty())
+    {
+        out["full_path_in_local_receipt"] = json!(true);
+    }
     if o["method"] == "archive" && o["state"] == "SUCCEEDED" && confirmed {
         if let (Some(project), Some(revision), Some(path)) = (
             o["project"].as_str(),
@@ -39,7 +46,6 @@ fn outcome(o: &Value, action: &Value) -> Value {
             let name = format!("{project}-v{revision}.tar");
             if Path::new(path).file_name().and_then(|n| n.to_str()) == Some(&name) {
                 out["archive_file"] = json!(name);
-                out["full_path_in_local_receipt"] = json!(true);
             }
         }
     }
@@ -334,6 +340,17 @@ mod tests {
         order["state"] = json!("SUCCEEDED");
         order["destination"] = json!("/private/area/custom.tar");
         assert!(outcome(&order, &publish).get("archive_file").is_none());
+        for method in ["archive", "directory"] {
+            order["method"] = json!(method);
+            for action in ["publish", "retry", "reconcile"] {
+                let result = outcome(&order, &json!(action));
+                assert_eq!(result["full_path_in_local_receipt"], true);
+                assert!(!result.to_string().contains("/private"));
+            }
+            assert!(outcome(&order, &json!("inspect"))
+                .get("full_path_in_local_receipt")
+                .is_none());
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use super::*;
 
 pub(super) mod items;
+mod local_delivery;
 mod lookup;
 pub(in crate::store::work) mod platform;
 mod provenance;
@@ -889,6 +890,9 @@ pub(super) fn evidence(db: &Connection, req: &Value) -> Result<Value> {
             .is_some_and(assignment::is_assignment_tool)
         {
             assignment::check_evidence(db, &recipient.address.identity, &result)?;
+        }
+        if let Some(path) = local_delivery::destination(db, &turn, &event, &result)? {
+            output["local_destination"] = json!(path);
         }
         output["call"] = event;
         if result["state"] != "waiting" {

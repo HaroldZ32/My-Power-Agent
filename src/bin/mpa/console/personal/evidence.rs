@@ -162,6 +162,9 @@ fn explain(report: &Value) -> String {
             lines.push(requests::recorded_plan(request));
         }
     }
+    if let Some(path) = report["local_destination"].as_str() {
+        lines.push(format!("{} · {path}", tr("Delivered to", "交付路径")));
+    }
     if let Some(fields) = result.as_object() {
         let source = &result["source"];
         lines.push(format!(
@@ -275,4 +278,16 @@ impl App {
         self.dialog = Some(Dialog::Receipt(explain(&report)));
         Ok(())
     }
+}
+
+#[test]
+fn local_delivery_path_is_visible_only_in_the_local_receipt() {
+    let mut report =
+        json!({"result":{"state":"done","result":{"full_path_in_local_receipt":true}}});
+    let label = tr("Delivered to", "交付路径");
+    assert!(!explain(&report).contains(label));
+    report["local_destination"] = json!("/local/dir/saved file");
+    assert!(explain(&report).contains(&format!("{label} · /local/dir/saved file")));
+    report["local_destination"] = json!("/local/\u{1b}[2J");
+    assert!(!explain(&report).contains('\u{1b}'));
 }
