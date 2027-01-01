@@ -28,6 +28,23 @@ async fn pair(local: &AdminClient, label: &str) -> Value {
         .unwrap()
 }
 
+async fn enable(local: &AdminClient, instance: &Value) -> Value {
+    update(local, json!({"action":"enable"})).await;
+    for id in ["91", "92"] {
+        update(local, json!({"action":"join","agent":id,"harness":"pi"})).await;
+    }
+    update(local, json!({"action":"leader","agent":"91"})).await;
+    let status = local.secretary(json!({"action":"status"})).await.unwrap();
+    let grant = local
+        .secretary(
+            json!({"action":"access","project":"p","version":status["version"],
+            "instance":instance,"enabled":true}),
+        )
+        .await
+        .unwrap();
+    grant["version"].clone()
+}
+
 impl Fixture {
     async fn open() -> Self {
         let ws = TempWorkspace::new("v03");
@@ -42,22 +59,15 @@ impl Fixture {
             .conversation(json!({"action":"capabilities","project":"p"}))
             .await
             .unwrap();
-        update(&local, json!({"action":"enable"})).await;
         for id in ["91", "92"] {
             local.spawn_orchestrator_agent(id, "fixture").await.unwrap();
-            update(&local, json!({"action":"join","agent":id,"harness":"pi"})).await;
         }
-        update(&local, json!({"action":"leader","agent":"91"})).await;
-        let grant = local
-            .secretary(json!({"action":"access","project":"p","version":0,
-            "instance":caps["instance"],"enabled":true}))
-            .await
-            .unwrap();
+        let version = enable(&local, &caps["instance"]).await;
         let a = pair(&local, "a").await;
         let first = device(&daemon, &a);
         let other = device(&daemon, &pair(&local, "b").await);
         let request = json!({"action":"work.submit","requires":"conversation.actions.v2",
-            "project":"p","expected_instance":caps["instance"],"expected_policy_version":grant["version"],
+            "project":"p","expected_instance":caps["instance"],"expected_policy_version":version,
             "request_id":"same","operation":{"kind":"create","work_kind":"read_only",
                 "dispatch":"hold","outcome":"opaque"}});
         Self {
@@ -180,6 +190,7 @@ async fn v03_review_retries_straddle_each_authority_change() {
                 assert_eq!(f.counts(), (0, 0, 0));
                 None
             };
+            let mut recreated = None;
             match change {
                 "unpair" => {
                     f.local
@@ -210,6 +221,11 @@ async fn v03_review_retries_straddle_each_authority_change() {
                         .await
                         .unwrap();
                     assert_ne!(current["instance"], req["expected_instance"]);
+                    let mut request = req.clone();
+                    request["expected_instance"] = current["instance"].clone();
+                    request["expected_policy_version"] =
+                        enable(&f.local, &current["instance"]).await;
+                    recreated = Some(request);
                 }
             }
             // Only reuse the label when the original pairing is gone.
@@ -233,7 +249,29 @@ async fn v03_review_retries_straddle_each_authority_change() {
                 replacement.conversation(req.clone())
             );
             rejected(other);
-            rejected(new);
+            if let Some(mut refreshed) = recreated {
+                // The new project grants exactly the same work. A fresh
+                // preview succeeds, but neither the old envelope nor the
+                // old operation ID under the new review can be reused.
+                assert!(new.unwrap_err().starts_with("HTTP 409:"));
+                let mut preview = refreshed.clone();
+                preview["action"] = json!("work.preview");
+                for key in ["approve", "review_id", "revision", "operation_id"] {
+                    preview.as_object_mut().unwrap().remove(key);
+                }
+                let fresh = replacement.conversation(preview).await.unwrap();
+                assert_eq!(fresh["requires_confirm"], true);
+                assert_eq!(fresh["instance"], refreshed["expected_instance"]);
+                assert_ne!(fresh["operation_id"], req["operation_id"]);
+                assert_ne!(fresh["review_id"], req["review_id"]);
+                for key in ["review_id", "revision"] {
+                    refreshed[key] = fresh[key].clone();
+                }
+                let error = replacement.conversation(refreshed).await.unwrap_err();
+                assert!(error.starts_with("HTTP 409:"), "{error}");
+            } else {
+                rejected(new);
+            }
             rejected(replacement.conversation(receipt()).await);
             rejected(f.other.conversation(receipt()).await);
             if let Some(saved) = previous.filter(|_| matches!(change, "leader" | "reappoint")) {
