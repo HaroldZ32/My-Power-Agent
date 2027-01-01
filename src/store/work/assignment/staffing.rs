@@ -185,8 +185,13 @@ pub(in crate::store::work) fn verify_execution(db: &Connection, card: &Value) ->
     Ok(())
 }
 
-pub(super) fn state(db: &Connection, r: &Record) -> Result<(Option<Block>, Value)> {
-    let state=db.query_row("SELECT q.state,q.id FROM assignment_attempts a
+pub(super) struct ProposalCard {
+    state: Option<String>,
+    pub id: Option<String>,
+}
+
+pub(super) fn current_card(db: &Connection, r: &Record) -> Result<Option<ProposalCard>> {
+    Ok(db.query_row("SELECT q.state,q.id FROM assignment_attempts a
         LEFT JOIN staffing_drafts d ON d.draft_ref=a.receipt->>'$.proposal.draft_ref'
           AND d.operation_id=a.receipt->>'$.proposal.operation_id' AND d.instance=?1
           AND d.selections->>'$.proposal.assignment_ref'=a.assignment_id AND d.selections->>'$.proposal.assignment_revision'=a.revision
@@ -198,8 +203,11 @@ pub(super) fn state(db: &Connection, r: &Record) -> Result<(Option<Block>, Value
           AND q.body->>'$.effect.proposal.proposal_revision'=a.generation
         WHERE a.assignment_id=?2 AND a.revision=?3 AND a.purpose='manager_plan' AND a.receipt->>'accepted'=1
           AND json_type(a.receipt,'$.proposal')='object' ORDER BY a.generation DESC,d.draft_revision DESC LIMIT 1",
-        params![r.uid,r.id,r.revision],|row|Ok((row.get::<_,Option<String>>(0)?,row.get::<_,Option<String>>(1)?))).optional()?;
-    let Some((state, card)) = state else {
+        params![r.uid,r.id,r.revision],|row|Ok(ProposalCard{state:row.get(0)?,id:row.get(1)?})).optional()?)
+}
+
+pub(super) fn state(db: &Connection, r: &Record) -> Result<(Option<Block>, Value)> {
+    let Some(ProposalCard { state, id: card }) = current_card(db, r)? else {
         return Ok((None, Value::Null));
     };
     let (Some(state), Some(card)) = (state, card) else {

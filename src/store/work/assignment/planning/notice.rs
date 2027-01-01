@@ -58,14 +58,15 @@ fn offline_record(db: &Connection, id: &str, target: &Value) -> Result<Option<(R
 // Only a durable delivery to the original authorized human constitutes a
 // notice. The event stream carries an invalidation, never the private goal.
 pub(in crate::store::work) fn alerts(db: &Connection, audience: &str) -> Result<Value> {
-    alerts_for(db, audience, None)
+    Ok(Value::Array(alerts_for(db, audience, None, 8)?))
 }
 
 pub(in crate::store::work::assignment) fn alerts_for(
     db: &Connection,
     audience: &str,
     assignment: Option<&str>,
-) -> Result<Value> {
+    limit: usize,
+) -> Result<Vec<Value>> {
     let mut stmt=db.prepare("SELECT o.assignment_id,o.target,o.dedup,s.item FROM assignment_outbox o
         JOIN assignments s ON s.id=o.assignment_id AND s.withdrawn_ms IS NULL
         WHERE o.kind='notify' AND o.state='done' AND s.audience=?1 AND o.target->>'$.notify.audience'=?1
@@ -91,11 +92,11 @@ pub(in crate::store::work::assignment) fn alerts_for(
                 "project":r.project,"manager":r.ceiling["office"]["agent"],"reason":"manager_offline",
                 "operation_id":r.operation,"options":attention::options(&r,&f,"manager_offline")}));
         }
-        if alerts.len() == 8 {
+        if alerts.len() == limit {
             break;
         }
     }
-    Ok(json!(alerts))
+    Ok(alerts)
 }
 
 pub(in crate::store::work::assignment) fn project(

@@ -1,25 +1,30 @@
 //! Local human only. Listing, expansion and opening a destination each
 //! recheck the original session. No model directory calls this projection.
 use super::*;
+use std::collections::BTreeMap;
 
 const SELECT: &str = "SELECT a.id,a.item,a.created_ms,a.origin_turn
     FROM assignments a JOIN assignment_revisions v ON v.assignment_id=a.id AND v.revision=a.revision
     JOIN chat_sessions c ON c.identity=a.audience AND c.session=v.authority->>'session'
-    JOIN dispatch_sources s ON s.id=a.source_id AND s.audience=c.identity AND s.session=c.session
+    JOIN dispatch_sources s ON s.id=a.source_id AND s.audience=c.identity AND s.session=a.authority->>'session'
        AND s.issuer=a.issuer AND s.device=a.device AND s.request=a.origin_turn AND s.sealed=1
     JOIN personal_turns t ON t.request_id=a.origin_turn AND t.identity=c.identity
-       AND t.body->>'session'=c.session AND t.body->>'source'='local_human_composer'
+       AND t.body->>'session'=s.session AND t.body->>'source'='local_human_composer'
     WHERE a.issuer='0' AND a.device='local' AND a.audience=?1 AND a.withdrawn_ms IS NULL";
 
 const LANES: [&str; 4] = ["decision", "active", "review", "closed"];
 
 fn requests(db: &Connection, r: &Record) -> Result<Vec<Value>> {
+    // A manager's proposed roster owns a different operation. Use only the
+    // latest linked draft and card, with the same checks as staffing::state.
+    let staffing_card = staffing::current_card(db, r)?.and_then(|card| card.id);
     let mut q = db.prepare(
         "SELECT q.id,q.revision,q.kind,q.state FROM chat_requests q
         JOIN chat_sessions c ON c.session=q.session AND c.identity=q.identity
         WHERE q.identity=?1 AND q.body->>'assignment_ref'=?2 AND q.body->>'assignment_revision'=?3
           AND (q.body->>'operation_id' IS NULL OR q.body->>'operation_id'=?4
-             OR (q.body->>'operation_id'=?6 AND q.body->>'$.effect.assignment_operation'=?4))
+             OR (q.body->>'operation_id'=?6 AND q.body->>'$.effect.assignment_operation'=?4)
+             OR q.id=?7)
           AND q.state IN ('pending','item_pending','deferred','item_deferred')
           AND q.expires_ms>?5 ORDER BY q.seq LIMIT 8",
     )?;
@@ -31,7 +36,8 @@ fn requests(db: &Connection, r: &Record) -> Result<Vec<Value>> {
                 r.revision,
                 r.operation,
                 now_ms(),
-                r.creation
+                r.creation,
+                staffing_card
             ],
             |row| {
                 Ok(
@@ -61,12 +67,13 @@ fn project_row(
     audience: &str,
     row: &rusqlite::Row<'_>,
     cache: &mut execution::Page,
+    alerts: &BTreeMap<String, Value>,
 ) -> Result<Option<Value>> {
     let r = facts::load(db, &row.get::<_, String>(0)?)?;
     if !r.visible(db, audience)? {
         return Ok(None);
     }
-    let base = project(db, &r, false)?;
+    let (base, next) = project_with_step(db, &r, false)?;
     if base["authorized"] != true {
         return Ok(None);
     }
@@ -75,14 +82,24 @@ fn project_row(
     } else {
         (
             Value::Null,
-            planning::alerts_for(db, audience, Some(&r.id))?[0].clone(),
+            alerts.get(&r.id).cloned().unwrap_or_default(),
             requests(db, &r)?,
         )
     };
-    let state = execution["phase"]
-        .as_str()
-        .or_else(|| base["state"].as_str())
-        .unwrap_or("unverified");
+    let state = if r.order.is_some() {
+        execution["phase"]
+            .as_str()
+            .filter(|_| execution["order_version"].is_u64())
+    } else {
+        base["state"].as_str()
+    }
+    .unwrap_or("unverified");
+    // The secretary's registration receipt also covers the short wait
+    // before the consumer reserves a manager. Only record-only work is done.
+    let state = match (state, next) {
+        ("registered", Step::ReserveManager) => "dispatch_queued",
+        _ => state,
+    };
     let unknown = execution["needs_reconciliation"] == true || state == "reconcile";
     let verified = r.order.is_some() && state != "unverified";
     let intervention = r.order.is_none()
@@ -90,6 +107,7 @@ fn project_row(
             base["blocked"].as_str(),
             Some(
                 "project_required"
+                    | "pending_approval"
                     | "project_changed"
                     | "creation_stopped"
                     | "missing_leader"
@@ -163,6 +181,23 @@ fn project_row(
     Ok(Some(item))
 }
 
+// The personal header limits alerts to eight. A paged list needs the newest
+// live occurrence per assignment, including items beyond those eight.
+fn alert_index(
+    db: &Connection,
+    audience: &str,
+    id: Option<&str>,
+) -> Result<BTreeMap<String, Value>> {
+    let mut index = BTreeMap::new();
+    for alert in planning::alerts_for(db, audience, id, if id.is_some() { 1 } else { usize::MAX })?
+    {
+        index
+            .entry(field(&alert, "assignment_ref")?.to_owned())
+            .or_insert(alert);
+    }
+    Ok(index)
+}
+
 // Cursors contain only an already visible, opaque assignment ID. Never
 // return global row numbers, hidden counts or an unfiltered lookahead.
 fn list(db: &Connection, audience: &str, req: &Value) -> Result<Value> {
@@ -177,10 +212,11 @@ fn list(db: &Connection, audience: &str, req: &Value) -> Result<Value> {
     let mut items: Vec<Value> = vec![];
     let mut cursor = Value::Null;
     let mut cache = execution::Page::default();
+    let alerts = alert_index(db, audience, None)?;
     let mut q = db.prepare(&format!("{SELECT} ORDER BY a.seq DESC"))?;
     let mut rows = q.query([audience])?;
     while let Some(row) = rows.next()? {
-        let Some(item) = project_row(db, audience, row, &mut cache)? else {
+        let Some(item) = project_row(db, audience, row, &mut cache, &alerts)? else {
             continue;
         };
         let group = field(&item, "lane")?;
@@ -275,21 +311,27 @@ pub(in crate::store::work) fn request(
     )?;
     let mut q = db.prepare(&format!("{SELECT} AND a.id=?2"))?;
     let id = field(req, "assignment_ref")?;
+    field(req, "operation_id")?;
+    if req["revision"].as_i64().is_none_or(|n| n < 1) {
+        return invalid("invalid_assignment_reference");
+    }
     let mut rows = q.query(params![audience, id])?;
     let Some(row) = rows.next()? else {
         return not_found("matter_not_found");
     };
-    let Some(mut item) = project_row(db, audience, row, &mut execution::Page::default())? else {
+    let alerts = alert_index(db, audience, Some(id))?;
+    let Some(mut item) = project_row(db, audience, row, &mut execution::Page::default(), &alerts)?
+    else {
         return not_found("matter_not_found");
     };
     if item["revision"] != req["revision"] || item["operation_id"] != req["operation_id"] {
         return conflict("stale_matter");
     }
-    let before = if req.get("before").is_some() {
+    let before = if !req["before"].is_null() {
         Some(
             req["before"]
                 .as_i64()
-                .filter(|n| *n > 0)
+                .filter(|n| *n > 1 && item["revision"].as_i64().is_some_and(|v| *n <= v))
                 .ok_or_else(stale)?,
         )
     } else {
