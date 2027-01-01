@@ -1302,6 +1302,10 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         | "personal.host_reconcile"
         | "personal.host_exit" => host_slots::handle(tx, req),
         "personal.contacts" => contacts(tx, req),
+        "personal.matters" | "personal.matter" => {
+            let who = peer(tx, &Value::Null)?;
+            assignment::matters(tx, &who.address.identity, req)
+        }
         "personal.assignments" => {
             models::check_fields(req, &["action", "to", "query"])?;
             let who = peer(tx, req)?;

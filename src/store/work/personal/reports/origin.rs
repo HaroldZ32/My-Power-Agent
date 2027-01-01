@@ -9,6 +9,9 @@ const CANDIDATES: &str = "SELECT e.seq,a.id,a.audience,e.kind FROM order_events 
       AND d.constraints_json->>'assignment_ref'=a.id
       AND d.constraints_json->>'assignment_revision'=a.revision
     JOIN assignment_revisions r ON r.assignment_id=a.id AND r.revision=a.revision
+    JOIN chat_sessions c ON c.identity=a.audience AND c.session=r.authority->>'session'
+    JOIN project_instances i ON i.uid=a.bound_uid AND i.project=r.project
+    JOIN projects p ON p.name=i.project AND p.status IN ('active','paused')
     WHERE e.audience='human:0' AND e.kind IN
       ('root_submitted','root_failed','root_question','root_scope','root_reconcile')
       AND a.issuer='0' AND a.device='local' AND a.withdrawn_ms IS NULL

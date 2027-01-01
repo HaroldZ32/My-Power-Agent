@@ -207,7 +207,7 @@ fn phase(
         }
         if order.state == "FAILED"
             || order.state == "READY"
-                && (!board.blockers(order, p).is_empty()
+                && (board.dispatch_blocker(order, p).is_some()
                     || !matches!(board.dispatch.reason(order), None | Some("queued")))
         {
             blocked = true;
@@ -222,6 +222,20 @@ fn phase(
         "SUBMITTED" => Submitted,
         _ if active == Some(Running) => Running,
         _ if active == Some(Claimed) => Claimed,
+        // A leader can be ready to handle failed or obstructed children.
+        // Only the leader's own dispatch fence can prevent that work.
+        "READY"
+            if p.status == "active"
+                && !board.dispatch.paused()
+                && board.dispatch_blocker(root, p).is_none()
+                && matches!(board.dispatch.reason(root), None | Some("queued")) =>
+        {
+            if root.feedback.is_empty() {
+                Queued
+            } else {
+                Rework
+            }
+        }
         _ if blocked || p.status == "paused" => Blocked,
         "WAITING" => Waiting,
         "READY" if !root.feedback.is_empty() => Rework,

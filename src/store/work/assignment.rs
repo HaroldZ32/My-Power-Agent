@@ -34,7 +34,7 @@ fn supported(capability: &Value) -> bool {
         Some("intake" | "manager_plan" | DISPATCH_V1 | CAPABILITY)
     )
 }
-pub(super) use planning::{alerts, questions, runtime};
+pub(super) use planning::{alerts, questions, recover_attention, refresh_attention, runtime};
 mod tools;
 mod view;
 pub use tools::{assignment_tools, is_assignment_tool};
@@ -44,7 +44,7 @@ pub(super) use command::{can_intake, consumed_answer, execute, Input};
 pub(in crate::store) use node::install;
 pub(super) use node::origin;
 pub(super) use outbox::{invalidate, Scope};
-pub(super) use view::{check_evidence, handoffs, host_page, page};
+pub(super) use view::{check_evidence, handoffs, host_page, matters, page};
 
 #[cfg(test)]
 mod tests;

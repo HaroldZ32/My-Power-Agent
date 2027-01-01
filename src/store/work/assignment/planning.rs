@@ -3,11 +3,16 @@
 use super::*;
 use facts::Record;
 use outbox::delivery::{self, Target};
+mod attention;
+pub(in crate::store::work) use attention::{
+    recover as recover_attention, refresh as refresh_attention,
+};
 mod host;
 mod notice;
 pub(in crate::store::work) mod questions;
 mod queue;
 pub(in crate::store::work) use notice::alerts;
+pub(super) use notice::alerts_for;
 pub(super) use notice::{project, restored};
 pub(in crate::store::work) use queue::runtime;
 pub(super) use queue::{next, signal};

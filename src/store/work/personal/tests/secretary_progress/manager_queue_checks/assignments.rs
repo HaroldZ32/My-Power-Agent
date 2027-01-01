@@ -1,6 +1,7 @@
 //! Ordinary manager decisions on the third, assignment-backed provenance.
 //! Opaque data exercises only the durable protocol and transaction fences.
 use super::*;
+mod attention;
 mod disclosed;
 mod execution;
 
@@ -1122,3 +1123,4 @@ fn assignment_direct_unknown_or_cyclic_dependencies_roll_back_the_entire_batch()
 }
 
 mod inbox;
+mod matters;

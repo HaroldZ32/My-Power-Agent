@@ -303,6 +303,51 @@ async fn cards_expire_on_board_changes_target_replacement_or_decline() {
 }
 
 #[tokio::test]
+async fn assignment_private_admin_only_even_for_a_live_project_device() {
+    let (p, d, _) = ready();
+    let local = admin(&p);
+    let (phone, _) = pair(&p, &d, "reader", json!(["read"])).await;
+    let capabilities = json!({"project":"snap","action":"capabilities"});
+    assert!(phone.conversation(capabilities.clone()).await.is_ok());
+    let page = local
+        .secretary(json!({"action":"personal.matters"}))
+        .await
+        .unwrap();
+    assert_eq!(page["items"], json!([]));
+    assert!(page["view_epoch"].is_string() && page["snapshot_seq"].is_number());
+    let remote = AdminClient::connect_http(
+        &d.admin_http,
+        Some(
+            fs::read_to_string(p.ws.state_dir().join("admin.token"))
+                .unwrap()
+                .trim()
+                .to_owned(),
+        ),
+    )
+    .unwrap();
+    let lookup = agent_channel::store::mint_random_hex(16).unwrap();
+    for expired in [false, true] {
+        if expired {
+            p.db()
+                .execute("UPDATE conversation_devices SET expires_ms=0", [])
+                .unwrap();
+            denied(&phone, capabilities.clone(), "401").await;
+        }
+        for query in [
+            json!({"action":"personal.matters"}),
+            json!({"action":"personal.matter","assignment_ref":lookup,"operation_id":lookup,"revision":1}),
+            json!({"action":"personal.notices"}),
+            json!({"action":"personal.notice_ack","notice_id":lookup,"stage":"read"}),
+        ] {
+            let refusal = phone.secretary(query.clone()).await.unwrap_err();
+            assert!(refusal.contains("401") && !refusal.contains(&lookup));
+            let refusal = remote.secretary(query).await.unwrap_err();
+            assert!(refusal.contains("local_secretary_only") && !refusal.contains(&lookup));
+        }
+    }
+}
+
+#[tokio::test]
 async fn expired_device_cannot_start_an_authorized_delivery() {
     let (p, d, v) = ready();
     let (phone, _) = pair(

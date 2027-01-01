@@ -822,11 +822,31 @@ impl App {
                 }
             }
             for alert in &self.personal.assignment_alerts {
-                sections.push(Section::new(format!("assignment/{}",text(&alert["notice_id"])),
-                    format!("{} · {} #{} · {}",visible(text(&alert["project"])),
-                        tr("Manager unavailable","经理暂不可用"),visible(text(&alert["manager"])),
-                        tr("Configure the manager in Settings, wait, pause this assignment, or request direct dispatch for review.",
-                           "可在设置中配置经理、继续等待、暂缓这项交办，或申请直派审批。")), Style::new().fg(GOLD)));
+                let project = alert["project"]
+                    .as_str()
+                    .unwrap_or_else(|| tr("Original request", "原交办"));
+                let message=match text(&alert["reason"]){
+                    "manager_reply_unknown"=>tr("Manager reply unknown. Check the original operation before dispatching again.","经理回执未知，请先核查原操作，勿重复派工。"),
+                    "manager_reply_pending"=>tr("Already sent to the manager. Wait or inspect the original operation.","已发给经理，请等待或核查原操作。"),
+                    "manager_changed"=>tr("Manager appointment changed. Check the appointment.","经理任命已变化，请核查任命。"),
+                    "manager_expired"=>tr("Manager term ended. Check the appointment.","经理任期已结束，请核查任命。"),
+                    "manager_scope"=>tr("Outside the current manager mandate. Check the appointment.","已超出经理权限范围，请核查任命。"),
+                    _ if items(&alert["options"]).iter().any(|v|v=="request_direct_review") =>
+                        tr("Manager unavailable. Configure the manager, wait, or request direct dispatch for review.",
+                           "经理暂不可用，可配置经理、继续等待，或申请直派审批。"),
+                    _=>tr("Manager unavailable. Check Settings or wait.","经理暂不可用，可检查配置或继续等待。")
+                };
+                sections.push(Section::new(
+                    format!("assignment/{}", text(&alert["notice_id"])),
+                    format!(
+                        "{} · {} #{} · {}",
+                        visible(project),
+                        tr("Manager", "经理"),
+                        visible(text(&alert["manager"])),
+                        message
+                    ),
+                    Style::new().fg(GOLD),
+                ));
             }
             for (req, state) in self.personal.outbox.rows(&self.personal.peer["address"]) {
                 let key = text(&req["request_id"]);
