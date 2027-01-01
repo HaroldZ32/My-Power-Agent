@@ -1,0 +1,171 @@
+//! Cross-check recorded decisions against immutable execution evidence. Historical
+//! appointments remain distinct from today's occupants of the same seats.
+use super::*;
+use std::collections::BTreeSet;
+
+pub(super) fn unsettled(r: &Value) -> bool {
+    r["unconfirmed"] == 1
+        || r["steps_match"] == false
+        || r["has_steps"] == true && r["state"] != "done"
+}
+
+// Keep raw step bodies inside the comparison. Returning only the verdict
+// prevents paths, profile details and imported content leaking into reports.
+fn verify_steps(db: &Connection, audit: &mut Value) -> Result<()> {
+    let mut steps = BTreeSet::new();
+    for step in list(audit, "steps") {
+        if step["step"] != "manager_result" {
+            steps.insert(key(step, "request")?.to_owned());
+        }
+    }
+    let Some(reviews) = audit["reviews"].as_array_mut() else {
+        return Ok(());
+    };
+    if reviews.is_empty()
+        || steps.is_empty() && reviews.iter().all(|r| r["completed_count"].is_null())
+    {
+        return Ok(());
+    }
+    let supported = has_table(db, "chat_plan_steps")?;
+    let mut bodies = db.prepare("SELECT receipt->'completed' FROM chat_requests WHERE id=?")?;
+    for r in reviews {
+        let id = key(r, "request")?;
+        if !steps.contains(id) && r["completed_count"].is_null() {
+            continue;
+        }
+        let completed = bodies.query_row([id], |row| row.get::<_, Option<String>>(0))?;
+        let completed: Value = serde_json::from_str(completed.as_deref().unwrap_or("null"))?;
+        let has_steps = steps.contains(id) || completed.as_array().is_some_and(|a| !a.is_empty());
+        let matches = supported && crate::store::Store::plan_steps_match(db, id, &completed)?;
+        r["has_steps"] = json!(has_steps);
+        r["steps_match"] = json!(matches);
+    }
+    Ok(())
+}
+
+pub(super) fn approved(r: &Value) -> bool {
+    !unsettled(r)
+        && r["state"] == "done"
+        && r["decision"] == "approve"
+        && r["receipt"] == 1
+        && r["request"].is_string()
+        && r["decision_id"] == r["request"]
+        && r["decision_revision"] == r["revision"]
+        && r["receipt_id"] == r["request"]
+        && r["receipt_revision"] == r["revision"]
+        && r["review"].is_string()
+        && (r["decision_review"] == r["review"] || r["receipt_review"] == r["review"])
+}
+
+fn appointments(db: &Connection) -> Result<Vec<Value>> {
+    if !has_table(db, "assignments")? || !has_table(db, "chat_plan_steps")? {
+        return Ok(vec![]);
+    }
+    // The digest is computed over the original proof, including elements
+    // that should never be serialized in the offline report.
+    let mut query = db.prepare(
+        "SELECT t.request,t.body->'$.appointments',q.decision->'$.approved_seats'
+       FROM chat_plan_steps t LEFT JOIN chat_requests q ON t.request=q.id
+       WHERE t.step='team' AND json_type(t.body,'$.appointments')='object'
+       ORDER BY t.request",
+    )?;
+    let mut cursor = query.query([])?;
+    let mut teams = Vec::new();
+    while let Some(row) = cursor.next()? {
+        let request: String = row.get(0)?;
+        let p: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let approved: Value = serde_json::from_str(
+            &row.get::<_, Option<String>>(2)?
+                .unwrap_or_else(|| "null".into()),
+        )?;
+        let seats = list(&p, "seats")
+            .iter()
+            .map(|s| {
+                json!({"seat":s["seat_ref"],"agent":s["id"],"role":s["role"],
+                "appointment":s["appointment"],"profile":s["profile"]["profile_id"],
+                "profile_revision":s["profile"]["revision"]})
+            })
+            .collect::<Vec<_>>();
+        let refs = seats
+            .iter()
+            .filter_map(|s| s["seat"].as_str())
+            .collect::<BTreeSet<_>>();
+        let selected = approved.as_array().map(Vec::as_slice).unwrap_or_default();
+        let matching = !seats.is_empty()
+            && refs.len() == seats.len()
+            && refs.len() == selected.len()
+            && refs == selected.iter().filter_map(Value::as_str).collect();
+        teams.push(
+            json!({"request":request,"same_request":p["request"]==request,
+             "digest":crate::store::sha256_hex(&p.to_string()),"seats":seats,
+             "selected":matching,"uid":p["project_ref"],"review":p["review_id"],
+             "assignment":p["assignment_ref"],"revision":p["assignment_revision"],
+             "draft":p["draft_ref"],"draft_revision":p["draft_revision"],
+             "staffing":p["operation_id"],"operation":p["execution"]["operation_id"],
+             "choice":p["execution"]["choice"]}),
+        );
+    }
+    Ok(teams)
+}
+
+fn matches_team(s: &Value, r: &Value, t: &Value) -> bool {
+    approved(r)
+        && s["approval"] == r["request"]
+        && t["same_request"] == true
+        && t["selected"] == true
+        && r["operation"] == s["staffing_operation"]
+        && t["staffing"] == r["operation"]
+        && r["review"] == s["appointment_review"]
+        && t["review"] == r["review"]
+        && r["assignment_revision"] == s["revision"]
+        && t["revision"] == s["revision"]
+        && r["assignment"] == s["assignment"]
+        && t["assignment"] == s["assignment"]
+        && r["uid"] == s["uid"]
+        && t["uid"] == s["uid"]
+        && t["operation"] == s["operation"]
+        && s["appointment_digest"] == t["digest"]
+        && ["draft", "draft_revision"]
+            .iter()
+            .all(|k| r[*k] == t[*k] && s[*k] == t[*k])
+}
+
+pub(super) fn bind(db: &Connection, audit: &mut Value) -> Result<()> {
+    verify_steps(db, audit)?;
+    audit["appointments"] = Value::Array(appointments(db)?);
+    // Keep the immutable slot projection separate while indexing the parent
+    // reviews and team steps. Linear scans per issued root would be quadratic.
+    let mut slots = audit["slots"].take();
+    let by_request = |name| {
+        list(audit, name)
+            .iter()
+            .filter_map(|r| r["request"].as_str().map(|id| (id, r)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let reviews = by_request("reviews");
+    let teams = by_request("appointments");
+    for s in slots.as_array_mut().into_iter().flatten() {
+        if let Some(id) = s["approval"].as_str() {
+            let ok = reviews.get(id).zip(teams.get(id)).is_some_and(|(r, t)| {
+                if !matches_team(s, r, t) {
+                    return false;
+                }
+                if let Some(extra) = s["supplement"].as_str() {
+                    reviews.get(extra).is_some_and(|q| {
+                        approved(q)
+                            && q["review"] == s["supplement_review"]
+                            && q["assignment"] == s["assignment"]
+                            && q["assignment_revision"] == s["revision"]
+                            && q["operation"] == s["operation"]
+                            && q["receipt_state"] == "execution_authorized"
+                    })
+                } else {
+                    t["choice"] == "execute"
+                }
+            });
+            s["appointment_bound"] = json!(ok);
+        }
+    }
+    audit["slots"] = slots;
+    Ok(())
+}

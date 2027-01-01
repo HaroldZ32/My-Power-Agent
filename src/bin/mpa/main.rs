@@ -63,6 +63,7 @@ First steps
   mpa 0 --help           How to step in as Agent 0
   mpa demo               Create a sample Git repository here without an AI account
   mpa doctor --storage   Inspect the state, workspace and memory directories offline
+  mpa doctor --assignments  Audit dispatch, approvals and outstanding work offline
   mpa doctor --pause     Drain the local daemon and keep its data offline
   mpa doctor --backup DIR  Back up all offline stores to a new private directory
   mpa doctor --verify-backup DIR [--digest SHA256]  Verify an independent backup
@@ -112,6 +113,7 @@ More commands
   mpa 0 --help           查看 0 号如何介入、答复和验收
   mpa demo               在当前目录创建 mpa-demo 示例仓库，无需 AI 账号
   mpa doctor --storage   停服后只读检查状态、工作区和记忆目录
+  mpa doctor --assignments  停服后只读盘点派发、决定及未结事项
   mpa doctor --pause     等待在途任务完成，停服并保持停写
   mpa doctor --backup DIR  将离线数据备份到新的私有目录
   mpa doctor --verify-backup DIR [--digest SHA256]  独立核对备份
@@ -839,6 +841,16 @@ async fn run(args: &[&str]) -> Result<()> {
         }
         ["doctor", flag @ ("--resume" | "--abort-pause"), id] => {
             maintenance::resume(options()?, id, *flag == "--abort-pause")
+        }
+        ["doctor", "--assignments"] => {
+            let opts = options()?;
+            let report = agent_channel::storage::StorageGuard::assignment_inventory(
+                &opts.state_dir,
+                opts.data_dir.as_deref(),
+                opts.memory_dir.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
+            agent_channel::cli_common::print_json(&report)
         }
         ["doctor", "--storage"] => {
             let opts = options()?;

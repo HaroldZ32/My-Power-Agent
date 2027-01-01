@@ -1,0 +1,264 @@
+use super::*;
+
+impl Evidence<'_> {
+    fn conflict(&self, op: &str) -> Option<Disposition> {
+        let m = self.mapping?;
+        let linked = |r: &Value| r["source"] == m["source"] && r["item"] == m["item"];
+        if self
+            .assignment
+            .is_some_and(|a| !linked(a) || m["protocol"] != 3 || a["assignment"] != m["assignment"])
+            || m["protocol"] == 3 && self.assignment.is_none()
+            || self.staffing.iter().any(|d| !linked(d))
+            || self.slot.is_some_and(|s| !linked(s) || m["kind"] != "root")
+            || self
+                .attempts
+                .iter()
+                .any(|t| !linked(t) || self.slot.is_none_or(|s| s["uid"] != t["uid"]))
+        {
+            return Some(reconcile("dispatch", "mapping_mismatch"));
+        }
+        // Direct dispatch has no manager ticket. When a manager was used,
+        // the root alone must not mask missing or mismatched evidence.
+        if let (Some(a), Some(s)) = (self.assignment, self.slot) {
+            if s["order_id"].is_string() {
+                if a["needs_appointment"] == 1 && s["appointment_bound"] != true
+                    || s["approval"].is_string()
+                        && (a["needs_appointment"] != 1 || s["appointment_bound"] != true)
+                {
+                    return Some(reconcile("staffing", "appointment_mismatch"));
+                }
+                if s["direct"] == 1
+                    && !self.reviews.iter().any(|q| {
+                        approvals::approved(q)
+                            && q["direct"] == 1
+                            && q["request"] == s["direct_request"]
+                            && q["revision"] == s["direct_revision"]
+                            && q["review"] == s["direct_review"]
+                            && q["assignment"] == a["assignment"]
+                            && q["assignment_revision"] == a["revision"]
+                            && q["uid"] == s["uid"]
+                    })
+                {
+                    return Some(reconcile("review", "direct_approval_mismatch"));
+                }
+            }
+            let manager = self
+                .attempts
+                .iter()
+                .find(|t| t["action"] == "manager" && t["current"] == 1);
+            if s["order_id"].is_string()
+                && s["direct"] != 1
+                && manager.is_none_or(|t| t["state"] != "completed")
+            {
+                return Some(reconcile("dispatch", "missing_manager_receipt"));
+            }
+            if manager.is_some_and(|t| {
+                t["state"] == "completed"
+                    && (t["manager_operation"] != op
+                        || t["manager_assignment"] != a["assignment"]
+                        || t["manager_revision"] != a["revision"]
+                        || t["manager_attempt"] != t["attempt"]
+                        || t["same_assignee"] != 1)
+            }) {
+                return Some(reconcile("dispatch", "manager_receipt_mismatch"));
+            }
+        }
+        if let Some(w) = self.ledger {
+            if m["api_ref"] != op
+                || w["source"] != m["source"]
+                || w["receipt_operation"] != op
+                || self
+                    .slot
+                    .is_some_and(|s| s["uid"] != w["uid"] || s["order_id"] != w["order_id"])
+            {
+                return Some(reconcile("workbench", "receipt_mismatch"));
+            }
+        }
+        if self.slot.is_some_and(|s| {
+            self.reviews
+                .iter()
+                .any(|r| r["uid"].is_string() && r["uid"] != s["uid"])
+        }) {
+            return Some(reconcile("review", "project_mismatch"));
+        }
+        None
+    }
+
+    pub(super) fn decision(&self, op: &str) -> Disposition {
+        let mapping = self.mapping;
+        if let Some(conflict) = self.conflict(op) {
+            return conflict;
+        }
+        let root = mapping.is_some_and(|m| m["kind"] == "root");
+        let slot = self.slot;
+        let assignment = self.assignment;
+        let uid = slot
+            .map(|s| &s["uid"])
+            .or_else(|| assignment.map(|a| &a["uid"]))
+            .unwrap_or(&Value::Null);
+        let withdrawn = assignment.is_some_and(|a| a["withdrawn"] == 1);
+        for t in &self.attempts {
+            if matches!(t["state"].as_str(), Some("unknown" | "sent")) {
+                return reconcile("dispatch", "unconfirmed_send");
+            }
+            if t["state"] == "completed" && t["receipt"] != 1
+                || t["current"] != 1 && t["state"] != "unsent"
+            {
+                return reconcile("dispatch", "contradictory_attempt");
+            }
+        }
+        if self.planning.iter().any(|p| {
+            p["phase"] == "reconcile"
+                || p["sent"] == 1 && p["receipt"] != 1 && p["revoked"] != 1 && p["phase"].is_null()
+        }) {
+            return reconcile("runtime", "manager_host_unknown");
+        }
+        if self.reviews.iter().any(|r| {
+            approvals::unsettled(r)
+                || r["state"] == "executing"
+                || r["state"] == "done" && r["receipt"] != 1
+                || !r["receipt_operation"].is_null() && r["receipt_operation"] != op
+        }) {
+            return reconcile("review", "unverified_decision");
+        }
+
+        if self.reviews.iter().any(|r| {
+            r["state"] == "done"
+                && r["decision"] == "approve"
+                && (r["tool"] == "chat_goal"
+                    && r["order_id"].is_string()
+                    && (!approvals::approved(r)
+                        || r["receipt_order"] != r["order_id"]
+                        || r["receipt_operation"] != op)
+                    || r["tool"] == "chat_staffing"
+                        && r["assignment"].is_string()
+                        && !approvals::approved(r))
+        }) {
+            return reconcile("review", "receipt_mismatch");
+        }
+        if let Some(import) = self.reviews.iter().find(|r| {
+            r["tool"] == "chat_import" && (r["state"] == "done" || r["import_step"] == true)
+        }) {
+            if !approvals::approved(import) || import["import_bound"] != true {
+                return reconcile("intake", "import_receipt_mismatch");
+            }
+        }
+        if let Some(s) = slot {
+            if assignment.is_some_and(|a| {
+                a["uid"] != s["uid"]
+                    || a["assignment"] != s["assignment"]
+                    || !s["order_id"].is_null() && a["revision"] != s["revision"]
+            }) {
+                return reconcile("dispatch", "assignment_mismatch");
+            }
+            if !s["order_id"].is_null() && (s["same_constraints"] != 1 || withdrawn) {
+                return reconcile("dispatch", "order_mismatch");
+            }
+            if !s["order_id"].is_null()
+                && (self.root.is_none()
+                    || self.root.is_some_and(|r| {
+                        r["state"] != "completed" || r["order_id"] != s["order_id"]
+                    }))
+            {
+                return reconcile("dispatch", "missing_root_receipt");
+            }
+        }
+        if let Some(attempt) = self.root {
+            if attempt["state"] == "completed" {
+                if assignment.is_some()
+                    && (attempt["receipt_operation"] != op || attempt["receipt_uid"] != *uid)
+                    || !attempt["order_id"].is_string()
+                    || !slot.is_some_and(|s| s["order_id"] == attempt["order_id"])
+                    || attempt["receipt_operation"].is_string()
+                        && attempt["receipt_operation"] != op
+                    || attempt["receipt_uid"].is_string() && attempt["receipt_uid"] != *uid
+                {
+                    return reconcile("dispatch", "missing_or_conflicting_order");
+                }
+                if !root {
+                    return history("missing_root_mapping");
+                }
+                return recorded("issued_root");
+            }
+        }
+        if self
+            .planning
+            .iter()
+            .any(|p| !p["phase"].is_null() && p["phase"] != "released")
+        {
+            return pending("runtime", "verify_host_exit");
+        }
+
+        if self.attempts.iter().any(|t| {
+            t["current"] == 1 && matches!(t["state"].as_str(), Some("reserved" | "unsent"))
+        }) {
+            return pending("dispatch", "unfinished_reservation");
+        }
+        if withdrawn {
+            return closed("withdrawn");
+        }
+        if self.reviews.iter().any(|r| {
+            matches!(
+                r["state"].as_str(),
+                Some("pending" | "deferred" | "item_pending" | "item_deferred")
+            )
+        }) {
+            return pending("review", "open_decision");
+        }
+        if let Some(d) = self.staffing.iter().max_by_key(|r| r["revision"].as_i64()) {
+            match d["phase"].as_str() {
+                Some("cancelled" | "obsolete") => return closed("inactive_draft"),
+                Some("applied") => {}
+                _ => return pending("staffing", "open_draft"),
+            }
+        }
+        if let Some(r) = self.ledger {
+            if r["state"] == "declined" {
+                return closed("declined");
+            }
+            if r["receipt"] != 1 || r["receipt_operation"] != op || !r["order_id"].is_null() && root
+            {
+                return reconcile("workbench", "receipt_mismatch");
+            }
+            if mapping.is_some() && !root && r["state"] == "done" {
+                return recorded("workbench_receipt");
+            }
+            if matches!(
+                r["state"].as_str(),
+                Some("waiting" | "queued" | "pending" | "dispatching" | "dispatched_to_manager")
+            ) {
+                return pending("dispatch", "workbench_waiting");
+            }
+            return reconcile("workbench", "unsettled_receipt");
+        }
+
+        if self
+            .reviews
+            .iter()
+            .any(|r| r["state"] == "done" && r["decision"] == "approve")
+        {
+            if !root && mapping.is_some() {
+                return recorded("review_receipt");
+            }
+            if mapping.is_none() {
+                return history("missing_review_mapping");
+            }
+            return pending("dispatch", "approved_without_issuance");
+        }
+        if self.reviews.iter().any(|r| {
+            matches!(
+                r["state"].as_str(),
+                Some("declined" | "denied" | "expired" | "revoked" | "cancelled")
+            ) || matches!(r["decision"].as_str(), Some("reject" | "decline"))
+        }) {
+            return closed("decision_closed");
+        }
+        if self.root.is_some_and(|t| t["state"] == "cancelled") {
+            return closed("dispatch_cancelled");
+        }
+        if assignment.is_some() {
+            return pending("assignment", "unissued");
+        }
+        history("insufficient_links")
+    }
+}
