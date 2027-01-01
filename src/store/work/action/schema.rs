@@ -52,6 +52,12 @@ fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
     properties["route"]["default"] = json!(Route::Appointed);
     properties["route"]["description"] = json!("Use appointed by default. Select leader only when the human explicitly requests direct dispatch.");
     properties["review"]["default"] = json!(Review::Policy);
+    properties["require_independent"]["default"] = json!(false);
+    properties["require_independent"]["description"] = json!(concat!(
+        "Set true when the deliverable needs independent verification. ",
+        "This binds the order to a verifier independent of the authors. ",
+        "Describe the checks and any required verifier in the outcome as well."
+    ));
     properties["delivery"]["default"] = json!(Delivery::Policy);
     properties["delivery"]["description"] = json!(concat!(
         "policy leaves future delivery subject to a separate authorization and grants none now. ",
@@ -261,6 +267,9 @@ pub fn reviewed_order_schema(native: &Value) -> Value {
             .unwrap()
             .push(branch(&keys, &[action], &required));
     }
+    schema["properties"]["question_id"]["description"] = json!("For answer, use order.order_question.question_id from progress or attention with the exact order_id. For answer_question use the project question_id from decisions. Never substitute an order_id.");
+    schema["properties"]["choices"]["description"] =
+        json!("One-based positions in the current question options. Use answer for a text reply.");
     schema["properties"]["orders"]["description"] = json!("For clear_queue use one array of exact order_ids for all selected queued orders in this project. Omit only for a request covering the entire eligible queue.");
     schema
 }

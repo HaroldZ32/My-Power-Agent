@@ -2993,6 +2993,14 @@ impl Call<'_> {
                 "cancellable": cancel_blocker.is_none(),
                 "cancel_blocker": cancel_blocker,
             });
+            // This exact order read has already recorded its disclosure.
+            // Keep authored questions out of the progress list and brief rows.
+            // The suggested next action may concern a separate parent hold.
+            if self.secretary() && owner_verified && !live_run_orders.contains(&o.id) {
+                if let Some(question) = order_question(o) {
+                    detail["order_question"] = question;
+                }
+            }
             if self.secretary() && act.phase == "failed" {
                 let f = failure(self.db, project, uid, o)?;
                 detail["failure_receipt"] = f.clone();
@@ -3216,6 +3224,36 @@ impl Call<'_> {
         }
         Ok(result)
     }
+}
+
+fn order_question(o: &Order) -> Option<Value> {
+    if o.state != "WAITING"
+        || o.run.is_some()
+        || !o.meeting_waits.is_empty()
+        || !o.staffing_waits.is_empty()
+        || !o.issues.is_empty()
+        || o.issue_wait
+        || o.scope_request["status"] == "pending"
+    {
+        return None;
+    }
+    let q = o.reportable_question()?;
+    if q["asked_by"] != o.owner {
+        return None;
+    }
+    let raw = q["question"].as_str()?;
+    let question = display_excerpt(raw, 256);
+    let opts = &q["options"];
+    // Preserve one-based choice positions. Omit the whole set if a legacy
+    // record cannot be validated or a complete preview would be too large.
+    let options = crate::store::work::questions::options(&opts["choices"], opts)
+        .ok()
+        .filter(|choices| choices.to_string().len() <= 3072);
+    Some(json!({
+        "question_id": q["question_id"], "version": q["version"], "asked_by": o.owner,
+        "question": question, "question_truncated": question != raw,
+        "options": options, "options_omitted": !opts.is_null() && options.is_none(),
+    }))
 }
 
 // Only a matching final daemon receipt for the latest attempt can explain
