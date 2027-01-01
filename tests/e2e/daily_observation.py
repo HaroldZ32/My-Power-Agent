@@ -7,7 +7,9 @@ from argparse import ArgumentParser
 from collections import Counter
 from contextlib import closing
 import json
+import os
 from pathlib import Path
+import pwd
 import sqlite3
 
 
@@ -146,23 +148,30 @@ def pi_usage(paths):
 
 def pi_sessions(hosts):
     """Follow the isolated runtime layout in orchestrator/pi.rs only."""
+    hosts = hosts.resolve()
     for path in sorted(hosts.rglob("*.jsonl")):
         parts = path.relative_to(hosts).parts
-        if not any(parts[i:i+2] == ("runtime", "pi") and parts[i+5] == "sessions"
-                   for i in range(len(parts) - 6)):
+        # work/local.rs selects project and memory key. sources.rs can
+        # insert exactly one model-sources/<source>/<revision> prefix.
+        i = 5 if parts[2:3] == ("model-sources",) else 2
+        if (len(parts) < i + 7 or parts[i:i+3] != ("runtime", "pi", parts[0])
+                or parts[i+5] != "sessions" or (i == 5 and not parts[4].isdecimal())):
             continue
-        if path.is_file() and not path.is_symlink() and path.resolve() == path:
+        if not path.is_symlink() and path.is_file() and path.resolve() == path:
             yield path
 
 
 def sample(root):
     root = root.resolve(strict=True)
-    if root.is_relative_to(Path.home().resolve()):
+    homes = (Path.home(), Path(pwd.getpwuid(os.getuid()).pw_dir))
+    if any(root.is_relative_to(home.resolve()) for home in homes):
         raise ValueError("expected a disposable lab, not the user home")
-    mailbox = (root / "state/mailbox.sqlite3").resolve(strict=True)
-    hosts = (root / "data/work-hosts").resolve()
-    if not all(path.is_relative_to(root) for path in (mailbox, hosts)):
-        raise ValueError("lab path escapes disposable root")
+    mailbox = root / "state/mailbox.sqlite3"
+    hosts = root / "data/work-hosts"
+    if any(path.is_symlink() for path in (mailbox.parent, mailbox, hosts.parent, hosts)):
+        raise ValueError("lab path escapes or aliases disposable root")
+    if not mailbox.is_file():
+        raise ValueError("expected a lab mailbox")
     with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
