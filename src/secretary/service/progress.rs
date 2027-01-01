@@ -108,7 +108,10 @@ pub(super) fn intake_hint(tool: &str, code: &str) -> Option<&'static str> {
         return None;
     }
     Some(match code {
-        "review_required" => "This operation could not open a safe review. Report the blocker. Do not substitute a message, change the requested authority or retry unchanged.",
+        "assignment_route_requires_override" if tool=="assignment_create" => "No item was registered by this call. route selects dispatch authority. For manager dispatch to the project leader, omit constraints.route and keep leadership requirements in goal. If the human explicitly requested bypass, preserve that request and report missing authority. Never infer bypass from the recipient.",
+        "invalid_assignment_assignee_ref" if tool=="assignment_create" => "No item was registered by this call. The current leader receives the root order without constraints.assignee_ref. For another specified member, use only their verified assignee_ref from this project's team_names. If unavailable, report the blocker. Never drop a requested member.",
+        "assignment_work_kind_required" if tool=="assignment_create" => "No item was registered by this call. For each execution item supply constraints.work_kind as read_only for inspection without edits or change for modifications. Preserve the requested scope, route and item numbers.",
+        "review_required" => "This operation could not open a safe review. Report the blocker without assuming an outage. Do not substitute a message, change the requested authority or retry unchanged.",
         "invalid_assignment_intent" if tool != "assignment_withdraw" => "Use intent=staff for a mandate ending at team planning or formation, create for project creation alone, record for a private reminder, execute only for delegated project work including its staffing prerequisites. Preserve the scope the human delegated.",
         "invalid_assignment_constraints" if tool != "assignment_withdraw" => "constraints is an object. Preserve staffing limits and other hard requirements in constraints.restrictions as a single string. Use only declared constraint fields. Omit optional fields with no value.",
         "invalid_assignment_item" | "duplicate_assignment_item" => "Use a distinct positive integer item per independent goal. Keep the same item for the same goal across retries.",
@@ -160,6 +163,15 @@ mod tests {
             assert!(intake_hint(tool, "assignment_project_unavailable").is_none());
         }
         assert!(intake_hint("assignment_revise", "invalid_assignment_batch").is_none());
+        for code in [
+            "assignment_route_requires_override",
+            "invalid_assignment_assignee_ref",
+            "assignment_work_kind_required",
+        ] {
+            assert!(intake_hint("assignment_create", code).is_some());
+            assert!(intake_hint("assignment_revise", code).is_none());
+            assert!(intake_hint("chat_message", code).is_none());
+        }
         assert!(intake_hint("assignment_withdraw", "invalid_assignment_intent").is_none());
         assert!(intake_hint("assignment_read", "invalid_assignment_fields").is_none());
         assert!(intake_hint("chat_order", "invalid_assignment_intent").is_none());

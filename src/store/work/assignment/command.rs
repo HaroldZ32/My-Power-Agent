@@ -111,6 +111,38 @@ fn check_limits(limits: &Value) -> Result<()> {
     Ok(())
 }
 
+// A new handoff to an existing team must be well formed before it can
+// reserve an item or open a review. The live grant is checked separately at
+// reservation and again at issue. Never rewrite a requested route or person.
+fn check_manager_handoff(r: &Record) -> Result<()> {
+    let project = &r.authority["project"];
+    if r.authority["capability"] != CAPABILITY
+        || r.intent != Intent::Execute
+        || r.paused
+        || r.needs_appointment
+        || !project["manager"].is_string()
+        || r.constraints.get("override_manager").is_some()
+        || r.constraints.get("override_source").is_some()
+    {
+        return Ok(());
+    }
+    if r.constraints["route"] == "leader" {
+        return invalid("assignment_route_requires_override");
+    }
+    if !r.constraints["work_kind"].is_string() {
+        return invalid("assignment_work_kind_required");
+    }
+    if let Some(reference) = r.constraints.get("assignee_ref") {
+        if !project["candidates"]
+            .as_array()
+            .is_some_and(|people| people.iter().any(|p| p["assignee_ref"] == *reference))
+        {
+            return invalid("invalid_assignment_assignee_ref");
+        }
+    }
+    Ok(())
+}
+
 fn patch(r: &mut Record, delta: &Value) -> Result<()> {
     if delta.get("goal").is_some() {
         r.goal = field(delta, "goal")?.to_owned();
@@ -288,6 +320,7 @@ impl Input<'_> {
         };
         patch(&mut r, delta)?;
         self.project(db, delta, &mut r)?;
+        check_manager_handoff(&r)?;
         if self.turn["assignment_direct_format"] == crate::secretary::ASSIGNMENT_DIRECT_FORMAT
             && self.turn["resume_id"].is_null()
             && self.turn["parent_turn"].is_null()

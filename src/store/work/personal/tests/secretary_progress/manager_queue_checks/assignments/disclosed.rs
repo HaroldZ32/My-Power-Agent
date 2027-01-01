@@ -25,6 +25,96 @@ fn delegate(s: &Store, t: &Value) -> Value {
 }
 
 #[test]
+fn assignment_manager_intake_rejects_ambiguous_dispatch_fields_before_registration() {
+    for private_read in [true, false] {
+        let (mut s, t) = lab(true, true);
+        if private_read {
+            disclose(&mut s, &t);
+        }
+        let mut request = delegate(&s, &t);
+        let valid = request["args"].clone();
+        let mut errors = Vec::new();
+        for constraints in [
+            json!({"work_kind":"change","route":"leader"}),
+            json!({"work_kind":"change","assignee_ref":mint_random_hex(16).unwrap()}),
+            json!({}),
+        ] {
+            request["args"]["constraints"] = constraints;
+            errors.push(s.secretary(&request).unwrap_err().code().to_owned());
+        }
+        assert_eq!(
+            errors,
+            [
+                "assignment_route_requires_override",
+                "invalid_assignment_assignee_ref",
+                "assignment_work_kind_required",
+            ]
+        );
+        assert_eq!(count(&s, "SELECT count(*) FROM assignments"), 0);
+        assert_eq!(count(&s, "SELECT count(*) FROM dispatch_sources"), 0);
+        assert_eq!(count(&s, "SELECT count(*) FROM chat_requests"), 0);
+        assert_eq!(orders(&s), 0);
+
+        request["args"] = valid;
+        request["args"]["constraints"]["route"] = json!("appointed");
+        let rec = s.secretary(&request).unwrap().value;
+        assert_eq!(rec["state"], "registered");
+        if private_read {
+            let card = review_card(&s);
+            assert_eq!(card["id"], rec["review"]["request"]);
+            assert_eq!(card["effect"]["dispatcher"], "8921");
+            assert_eq!(card["effect"]["leader"], "8381");
+            assert!(card["effect"]["assignee"].is_null());
+            assert_eq!(card["effect"]["input"]["outcome"], request["args"]["goal"]);
+            assert_eq!(phase(&mut s, "pending", &Value::Null).unwrap(), json!([]));
+            s.secretary(&approval(&card)).unwrap();
+        } else {
+            assert!(advance(&mut s));
+        }
+        let job = ticket(&mut s);
+        assert_eq!(job["manager"], "8921");
+        assert_eq!(orders(&s), 0);
+        tool(&mut s, &job, "manager_submit", &submit(&job)).unwrap();
+        phase(&mut s, "finish", &job).unwrap();
+        assert_eq!(orders(&s), 1);
+        assert_eq!(count(&s, "SELECT count(*) FROM assignments"), 1);
+        assert_eq!(
+            count(&s, "SELECT count(*) FROM chat_requests"),
+            i64::from(private_read)
+        );
+        verify(&s);
+    }
+}
+
+#[test]
+fn assignment_manager_intake_preserves_a_verified_member_and_rejects_disclosed_override() {
+    let (mut s, t) = lab(true, true);
+    disclose(&mut s, &t);
+    let bad = direct_call(&t, &direct_item(&s, &t, true, 1));
+    assert_eq!(
+        s.secretary(&bad).unwrap_err().code(),
+        "manager_override_requires_human_source"
+    );
+    assert_eq!(count(&s, "SELECT count(*) FROM assignments"), 0);
+    let mut request = delegate(&s, &t);
+    let member = &t["project_refs"][0]["candidates"][0];
+    assert_eq!(member["agent"], "8382");
+    request["args"]["constraints"]["assignee_ref"] = member["assignee_ref"].clone();
+    let rec = s.secretary(&request).unwrap().value;
+    let card = review_card(&s);
+    assert_eq!(card["id"], rec["review"]["request"]);
+    assert_eq!(card["effect"]["dispatcher"], "8921");
+    assert_eq!(card["effect"]["leader"], "8381");
+    assert_eq!(card["effect"]["assignee"], member["agent"]);
+    s.secretary(&approval(&card)).unwrap();
+    let pending = phase(&mut s, "pending", &Value::Null).unwrap();
+    let inspected = phase(&mut s, "inspect", &pending[0]).unwrap();
+    assert_eq!(inspected["ticket"]["agent"], member["agent"]);
+    assert_eq!(orders(&s), 0);
+    verify(&s);
+}
+
+#[test]
 fn assignment_disclosed_existing_team_requires_one_effect_review_before_manager_access() {
     for access in [false, true] {
         let (mut s, t) = lab(true, access);
