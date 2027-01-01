@@ -1,4 +1,5 @@
 mod assistant;
+mod work;
 use crate::{failure, MainResult, FRAME};
 use agent_channel::orchestrator::exec::{
     estimate_mcp_tools_call_frame_bytes, BashStartRequest, ExecClient, ExecError, ExecManager,
@@ -1011,9 +1012,11 @@ fn tools_for_env(
             "question":{"type":"string","minLength":1,"maxLength":1024},
             "choices":{"type":"array","items":{"type":"string","minLength":1,"maxLength":160},"maxItems":8},
             "multiple":{"type":"boolean"},"recommended":{"type":"integer","minimum":1,"maximum":8}}),false));
-        available.push(tool("project_work","Live board (read, pass after=next_after for another page, restart on stale_order_cursor); record public text (progress). Preview a complete wait or submit result object with any child actions. A Leader can use wait with continue:true and a new assignment or technical plan for another batch. Correct errors, then confirm the same result with review_id and a unique request_id. Stop after acceptance; query the ticket with receipt in a later session. Do not combine with a final JSON write.",&["action"],json!({
-          "action":{"enum":["read","progress","preview","confirm","receipt"]},"after":id,"ticket":id,"request_id":id,"review_id":id,
-          "text":{"type":"string","minLength":1,"maxLength":2048},"result":{"type":"object","additionalProperties":true}}),false));
+        available.push(work::definition(
+            role == Some("leader"),
+            snapshot_run,
+            verification_run,
+        ));
         available.push(tool("project_candidate","Inspect your fixed input or, as Leader, a submitted/accepted child by order_id. An omitted path lists changed files for diff. Use version to pin subsequent pages and cite review_ref when deciding. Read only.",
             &["action"], json!({"action":{"enum":["evidence","tree","file","diff"]},"order_id":id,
                 "version":{"type":"integer","minimum":1},"side":{"enum":["candidate","baseline"]},

@@ -824,7 +824,7 @@ pub struct MemoryStorageManager {
     data_dir: PathBuf,
     kb: SharedKbStore,
     agents: HashMap<String, AgentMemoryStore>,
-    lease: Option<fs::File>,
+    lease: Option<crate::storage::StorageLease>,
 }
 
 impl MemoryStorageManager {
@@ -834,7 +834,7 @@ impl MemoryStorageManager {
 
     pub(super) fn open_with_lease(
         data_dir: PathBuf,
-        lease: Option<fs::File>,
+        lease: Option<crate::storage::StorageLease>,
     ) -> MemoryResult<Self> {
         ensure_private_dir(&data_dir).map_err(|e| MemoryError::Config(e.to_string()))?;
         ensure_private_dir(&data_dir.join("shared"))
