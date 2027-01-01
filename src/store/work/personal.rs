@@ -102,7 +102,6 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
     requests::recover(db)?;
     requests::items::recover(db, false)?;
     orders::retire_legacy(db)?;
-    reports::origin::recover(db)?;
     // With recovery disabled, manual review must remain reachable.
     db.execute(
         "UPDATE personal_turns SET body=json_remove(body,'$.progress.wake')

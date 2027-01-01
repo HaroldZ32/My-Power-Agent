@@ -897,6 +897,7 @@ impl Store {
                 } else {
                     personal::recover(tx)?;
                 }
+                personal::reports::origin::recover(tx)?;
                 director::coordination::interrupted(tx)?;
                 routing::interrupted(tx)?;
                 conversation::recover_assist(tx)?;

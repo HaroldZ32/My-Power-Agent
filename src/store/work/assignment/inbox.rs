@@ -52,28 +52,9 @@ fn resolve(db: &Connection, id: &str, target: &Value) -> Result<Option<Value>> {
     if !facts.authorized || facts.project != Binding::Bound {
         return Ok(None);
     }
-    let binding = issuance::binding(db, &r)?;
-    let Some(action) = binding
-        .item()
-        .lookup(db, crate::store::dispatch::Action::Root)?
-    else {
+    let Some(execution::Issued { item, .. }) = execution::issued(db, &r, root)? else {
         return Ok(None);
     };
-    let Some(receipt) = action.receipt else {
-        return Ok(None);
-    };
-    let item = binding.slot + 1;
-    if binding.uid != uid
-        || action.state != "completed"
-        || action.operation != r.operation
-        || receipt["goal"] != root
-        || receipt["project"] != project
-        || receipt["project_ref"] != uid
-        || receipt["operation_id"] != r.operation
-        || receipt["item"] != item
-    {
-        return Ok(None);
-    }
     let Some(created) =
         personal::reports::origin::current(db, seq, kind, uid, project, root, (id, &r.audience))?
     else {
@@ -85,10 +66,24 @@ fn resolve(db: &Connection, id: &str, target: &Value) -> Result<Option<Value>> {
     ))
 }
 
-const SELECT: &str = "SELECT dedup,assignment_id,target,receipt FROM assignment_outbox
+const SELECT: &str = "SELECT dedup,assignment_id,target,receipt FROM assignment_outbox o
     WHERE kind='notify' AND state='done' AND target->>'$.notify.audience'=?1
       AND target->>'$.notify.event'='origin_order' AND receipt->>'inbox'=1
-      AND receipt->>'resolved_ms' IS NULL";
+      AND receipt->>'resolved_ms' IS NULL
+      AND EXISTS(SELECT 1 FROM assignments a
+          JOIN assignment_revisions r ON r.assignment_id=a.id AND r.revision=a.revision
+          JOIN chat_sessions c ON c.identity=a.audience AND c.session=r.authority->>'session'
+          JOIN project_instances i ON i.uid=a.bound_uid AND i.project=r.project
+          JOIN projects p ON p.name=i.project AND p.status IN ('active','paused')
+          JOIN order_events e ON e.seq=o.target->>'$.notify.version' AND e.uid=i.uid
+          JOIN order_dispatch d ON d.uid=e.uid AND d.order_id=e.order_id
+            AND d.source=a.source_id AND d.slot=a.item-1
+          WHERE a.id=o.assignment_id AND a.audience=?1 AND a.withdrawn_ms IS NULL
+            AND a.issuer='0' AND a.device='local' AND e.audience='human:0'
+            AND e.state IN ('pending','visible','acked','withheld')
+            AND r.authority->>'$.project.goal_only'=1
+            AND d.constraints_json->>'assignment_ref'=a.id
+            AND d.constraints_json->>'assignment_revision'=a.revision)";
 
 fn notice(db: &Connection, row: &rusqlite::Row<'_>) -> Result<Option<Value>> {
     let id: String = row.get(1)?;

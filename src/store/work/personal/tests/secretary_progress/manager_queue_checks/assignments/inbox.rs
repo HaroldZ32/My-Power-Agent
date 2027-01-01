@@ -169,8 +169,21 @@ fn assignment_origin_inbox_recovers_legacy_status_and_rechecks_authority() {
             .unwrap(),
         1
     );
-    reports::origin::recover(&s.db).unwrap();
-    reports::origin::recover(&s.db).unwrap();
+    for recovery in [true, false] {
+        s.secretary(&json!({"action":"recover_turns","recovery":recovery}))
+            .unwrap();
+        assert_eq!(
+            count(
+                &s,
+                "SELECT count(*) FROM assignment_outbox WHERE kind='notify'"
+            ),
+            1
+        );
+        if recovery {
+            s.db.execute("DELETE FROM assignment_outbox WHERE kind='notify'", [])
+                .unwrap();
+        }
+    }
     advance(&mut s);
     let items = page(&mut s);
     assert_eq!(items[0]["kind"], "root_question", "{items}");
@@ -200,6 +213,13 @@ fn assignment_origin_inbox_recovers_legacy_status_and_rechecks_authority() {
         tx.rollback().unwrap();
     }
     assert!(ack(&mut s, id, "read").unwrap()["read_ms"].is_number());
+    // The stale row must be filtered in SQL, before decoding the archived
+    // record. An unreadable source is a canary for per-row projection.
+    s.db.execute("UPDATE assignment_revisions SET sources='[{}]'", [])
+        .unwrap();
+    assert!(s.secretary(&json!({"action":"personal.notices"})).is_err());
+    s.db.execute("DELETE FROM chat_sessions", []).unwrap();
+    assert_eq!(page(&mut s), json!([]));
 }
 
 #[test]

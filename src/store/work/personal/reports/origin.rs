@@ -45,7 +45,7 @@ pub(super) fn queue(db: &Connection, uid: &str, f: &Fact) -> Result<()> {
 
 // Writer 63 can have consumed a report before a status inbox existed.
 // A replay must not replace either the occurrence or its read receipt.
-pub(in crate::store::work::personal) fn recover(db: &Connection) -> Result<()> {
+pub(in crate::store::work) fn recover(db: &Connection) -> Result<()> {
     enqueue(db,&format!("{CANDIDATES} AND e.state IN ('pending','visible','acked','withheld')
         AND NOT EXISTS (SELECT 1 FROM assignment_outbox o WHERE o.assignment_id=a.id AND o.kind='notify'
           AND o.target->>'$.notify.event'='origin_order' AND o.target->>'$.notify.version'=e.seq)"),[])
@@ -117,22 +117,7 @@ pub(in crate::store::work) fn current(
         else {
             return Ok(None);
         };
-        if !db
-            .prepare(
-                "SELECT 1 FROM order_attempts a
-            JOIN work_runs w ON w.id=a.run AND w.owner=a.owner AND w.order_id=a.order_id
-            WHERE a.uid=? AND w.project=? AND a.order_id=? AND a.run=? AND a.input_version<=?
-              AND a.state='unknown' AND a.ended_ms IS NOT NULL AND w.ended_ms IS NOT NULL
-              AND a.waiting_for IS NOT 'checked_no_effect'",
-            )?
-            .exists(params![
-                uid,
-                project,
-                order.id,
-                e.fact.object,
-                version(order.version)?
-            ])?
-        {
+        if !assignment::unknown_attempt(db, uid, order, &e.fact.object)? {
             return Ok(None);
         }
     }
