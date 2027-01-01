@@ -434,6 +434,18 @@ fn decision_notice(reply: &Value) -> &'static str {
             "Target verified · review publication",
             "已核实目标 · 请核对发布",
         ),
+        "done"
+            if reply["result"]["kind"] == "delivery"
+                && reply["confirmed"] == true
+                && reply["result"]["confirmed"] == true
+                && reply["result"]["status"] == "SUCCEEDED"
+                && reply["result"]["full_path_in_local_receipt"] == true =>
+        {
+            tr(
+                "Delivered · see Receipts for the full path",
+                "交付成功 · 在「回执」中查看完整路径",
+            )
+        }
         "done" if reply["result"]["kind"] == "delivery" => tr(
             "Delivery receipt saved · check status",
             "交付回执已保存 · 请核对状态",
@@ -1193,4 +1205,22 @@ fn assignment_questions_reply_does_not_claim_a_resumption() {
         decision_notice(&json!({"state":"answered"})),
         tr("Recorded · resuming", "已登记 · 正在续办")
     );
+}
+
+#[test]
+fn local_delivery_notice_requires_a_confirmed_publication() {
+    let mut reply = json!({"state":"done","confirmed":true,"result":{
+        "kind":"delivery","confirmed":true,"status":"SUCCEEDED","full_path_in_local_receipt":true}});
+    let done = tr(
+        "Delivered · see Receipts for the full path",
+        "交付成功 · 在「回执」中查看完整路径",
+    );
+    assert_eq!(decision_notice(&reply), done);
+    reply["confirmed"] = json!(false);
+    assert_ne!(decision_notice(&reply), done);
+    reply["confirmed"] = json!(true);
+    for state in ["UNCERTAIN", "ISSUED", "FAILED", "QUEUED"] {
+        reply["result"]["status"] = json!(state);
+        assert_ne!(decision_notice(&reply), done);
+    }
 }
