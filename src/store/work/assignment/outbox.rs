@@ -112,10 +112,12 @@ pub(super) fn expand(
     let mut scan=db.prepare(
         "SELECT a.seq,a.id,a.withdrawn_ms IS NULL AND r.intent!='record'
          AND NOT EXISTS(SELECT 1 FROM order_dispatch o WHERE o.source=a.source_id AND o.slot=a.item-1)
-         AND CASE WHEN ?4 THEN a.bound_uid IS NOT NULL AND r.intent IN ('staff','execute')
-            WHEN ?5 IS NOT NULL THEN r.authority->>'session'=?5
+         AND CASE WHEN ?5 IS NOT NULL THEN r.authority->>'session'=?5
             WHEN ?6 IS NOT NULL THEN a.bound_uid=?6
-            ELSE a.bound_uid IS NOT NULL END
+            -- An office can be lost before this assignment has a project.
+            WHEN a.bound_uid IS NULL THEN a.authority->>'$.office.agent' IS NOT NULL
+            WHEN ?4 THEN r.intent IN ('staff','execute')
+            ELSE 1 END
          FROM assignments a JOIN assignment_revisions r ON r.assignment_id=a.id AND r.revision=a.revision
          WHERE a.seq>?1 AND a.seq<=?2 ORDER BY a.seq LIMIT ?3")?;
     let mut rows = scan.query(params![

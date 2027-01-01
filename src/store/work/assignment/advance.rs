@@ -51,7 +51,9 @@ fn apply(tx: &Transaction<'_>, key: &str, version: i64) -> Result<bool> {
         },
     )?;
     let receipt = if let Some(id) = id {
-        advance(tx, &id)?
+        let receipt = advance(tx, &id)?;
+        planning::refresh_attention(tx, &id, now_ms())?;
+        receipt
     } else {
         if !outbox::expand(
             tx,
