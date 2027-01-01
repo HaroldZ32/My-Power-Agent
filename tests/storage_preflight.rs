@@ -82,6 +82,18 @@ impl Fixture {
             .env("MPA_DATA_DIR", &self.data)
             .env("AGENT_MEMORY_DIR", &self.memory)
             .env("HOME", &self.root);
+        if matches!(mode, "storage-check" | "storage-migrate") {
+            // Drain both pipes while the command runs. A migration report can
+            // fill stdout before the child exits, especially on a busy runner.
+            let output = cmd.output().unwrap();
+            assert!(
+                output.status.code().is_some(),
+                "{mode} terminated by signal: {}",
+                output.status
+            );
+            return output;
+        }
+        // A server that wrongly accepts the fixture would keep running.
         if mode == "admin-serve" {
             cmd.args(["--listen", "127.0.0.1:0"]);
         }
