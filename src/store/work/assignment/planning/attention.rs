@@ -114,10 +114,13 @@ fn update(db: &Connection, r: &Record, reason: Option<&str>, time: i64) -> Resul
             )?;
             return Ok(());
         }
+        // Only local attention records are retired here. Clear any
+        // interrupted lease so its holder cannot confirm a resolved gap.
         db.execute(
             "UPDATE assignment_outbox SET state='done',due_ms=0,
+            holder=NULL,lease_version=NULL,attempt_id=NULL,
             receipt=json_set(coalesce(receipt,'{}'),'$.resolved_ms',?)
-            WHERE kind='notify' AND dedup=? AND state IN ('pending','done')",
+            WHERE kind='notify' AND dedup=? AND state IN ('pending','leased','done')",
             params![time, id],
         )?;
     }
@@ -160,6 +163,11 @@ pub(in crate::store::work) fn refresh(db: &Connection, id: &str, time: i64) -> R
         return update(db, &r, None, time);
     }
     let office = director::appointment_terms(db)?;
+    // Expiry may be the only wake. Close the previous offline occurrence
+    // even when the ordinary planning consumer has no new work to do.
+    if f.manager_changed || !director::authority::in_term(&office["policy"], time) {
+        notice::restored(db, id)?;
+    }
     if let Some(expires) = office["policy"]["expires_ms"]
         .as_i64()
         .filter(|&e| e > time && !f.manager_changed)

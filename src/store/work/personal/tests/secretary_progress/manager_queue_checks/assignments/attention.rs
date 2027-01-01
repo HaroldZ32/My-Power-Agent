@@ -31,10 +31,43 @@ fn assignment_attention_unbound_and_unavailable_manager_needs_no_project_or_root
         advance(&mut s);
         assert_eq!(alerts(&s), first);
     }
+    // Simulate an interrupted local publication. Restoring the service
+    // must invalidate this owner before another occurrence can be sent.
+    assert_eq!(
+        s.db.execute(
+            "UPDATE assignment_outbox SET state='leased',holder='previous',
+        lease_version=version,attempt_id=?,lease_epoch=lease_epoch+1,due_ms=?,receipt=NULL
+        WHERE dedup=? AND kind='notify' AND target->>'$.notify.event'='manager_attention'",
+            params![
+                mint_random_hex(16).unwrap(),
+                now_ms() + 60_000,
+                first[0]["notice_id"].as_str()
+            ]
+        )
+        .unwrap(),
+        1
+    );
     let service = secretary::Service::load(&s.db).unwrap().version();
     s.secretary(&json!({"action":"profile","role":"manager","profile":{"harness":"pi","model":"fixture/lead"},"version":service})).unwrap();
     advance(&mut s);
     assert_eq!(alerts(&s), json!([]));
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM assignment_outbox WHERE kind='notify'
+        AND holder IS NULL AND state='done' AND receipt->>'resolved_ms' IS NOT NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        s.db.execute(
+            "UPDATE assignment_outbox SET receipt='{}' WHERE holder='previous'
+        AND state='leased' AND dedup=?",
+            [first[0]["notice_id"].as_str()]
+        )
+        .unwrap(),
+        0
+    );
     // No recovery, expiry or assignment edit between these transitions.
     let service = secretary::Service::load(&s.db).unwrap().version();
     s.secretary(&json!({"action":"profile","role":"manager","profile":null,"version":service}))
@@ -164,6 +197,56 @@ fn assignment_attention_expiry_wakes_without_new_input_and_does_not_dispatch() {
 }
 
 #[test]
+fn assignment_attention_offline_expiry_replaces_the_earlier_occurrence() {
+    let (mut s, t) = lab(false, false);
+    s.db.execute(
+        "UPDATE director_manager SET policy=json_set(policy,'$.expires_ms',?)",
+        [now_ms() + 60_000],
+    )
+    .unwrap();
+    let rec = create(&mut s, &t, 1, false);
+    advance(&mut s);
+    let offline = alerts(&s);
+    assert_eq!(offline[0]["reason"], "manager_offline");
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM assignment_plans WHERE blocked_since_ms IS NOT NULL"
+        ),
+        1
+    );
+    let boundary = now_ms();
+    s.db.execute(
+        "UPDATE director_manager SET policy=json_set(policy,'$.expires_ms',?)",
+        [boundary],
+    )
+    .unwrap();
+    s.db.execute(
+        "UPDATE assignment_outbox SET due_ms=? WHERE target->>'$.notify.event'='manager_expiry'",
+        [boundary],
+    )
+    .unwrap();
+    advance(&mut s);
+    let expired = alerts(&s);
+    assert_eq!(expired.as_array().unwrap().len(), 1, "{expired}");
+    assert_eq!(expired[0]["reason"], "manager_expired");
+    assert_ne!(offline[0]["notice_id"], expired[0]["notice_id"]);
+    assert_eq!(expired[0]["assignment_ref"], rec["assignment_ref"]);
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM assignment_plans WHERE blocked_since_ms IS NOT NULL"
+        ),
+        0
+    );
+    s.secretary(&json!({"action":"recover_turns"})).unwrap();
+    advance(&mut s);
+    assert_eq!(alerts(&s), expired);
+    assert_eq!(orders(&s), 0);
+    verify(&s);
+}
+
+#[test]
 fn assignment_attention_late_reply_cannot_sign_for_a_new_term() {
     let (mut s, t) = lab(true, false);
     create(&mut s, &t, 1, false);
@@ -176,6 +259,8 @@ fn assignment_attention_late_reply_cannot_sign_for_a_new_term() {
     let result = phase(&mut s, "finish", &job).unwrap();
     assert!(!result["update"]["goal"].is_string());
     advance(&mut s);
+    let changed = alerts(&s);
+    assert_eq!(changed[0]["reason"], "manager_changed", "{changed}");
     assert_eq!(orders(&s), 0);
     assert_eq!(count(&s, "SELECT count(*) FROM chat_requests"), 0);
     verify(&s);
