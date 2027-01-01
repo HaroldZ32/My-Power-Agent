@@ -772,6 +772,75 @@ fn api_approval(input: &Value, card: &Value) -> Value {
 }
 
 #[test]
+fn assignment_inventory_tracks_the_original_workbench_manager_decision() {
+    for approve in [true, false] {
+        let (mut s, digest, input, _, card) = api_review(false, false);
+        let op = card["operation_id"].as_str().unwrap();
+        let inspect = |s: &Store| {
+            let report = crate::storage::StorageGuard::test_inventory_copy(&s.db);
+            assert_eq!(report["reviews"], json!([]));
+            report["decisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["operation"] == op)
+                .unwrap()["disposition"]
+                .clone()
+        };
+        assert_eq!(
+            inspect(&s),
+            json!({"status":"continue_or_withdraw","owner":"review","reason":"open_decision"})
+        );
+        assert_eq!(orders(&s), 0);
+        let body: String =
+            s.db.query_row(
+                "SELECT body FROM secretary_requests WHERE op=?",
+                [op],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for path in [
+            "$.receipt.review_id",
+            "$.receipt.revision",
+            "$.receipt.requires_confirm",
+            "$.receipt.instance",
+            "$.receipt.request_id",
+            "$.operation_id",
+        ] {
+            assert_eq!(
+                s.db.execute(
+                    "UPDATE secretary_requests SET body=json_remove(?1,?2) WHERE op=?3",
+                    params![body, path, op]
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(inspect(&s)["status"], "reconcile", "{path}");
+        }
+        s.db.execute(
+            "UPDATE secretary_requests SET body=? WHERE op=?",
+            params![body, op],
+        )
+        .unwrap();
+        let mut vote = api_approval(&input, &card);
+        vote["approve"] = json!(approve);
+        let receipt = s.conversation(vote, Some(&digest)).unwrap().value;
+        assert_eq!(receipt["approved"], approve);
+        assert_eq!(
+            inspect(&s)["reason"],
+            if approve { "issued_root" } else { "declined" }
+        );
+        assert_eq!(orders(&s), if approve { 1 } else { 0 });
+        s.db.execute(
+            "UPDATE secretary_requests SET body=json_remove(body,'$.receipt.approved') WHERE op=?",
+            [op],
+        )
+        .unwrap();
+        assert_eq!(inspect(&s)["status"], "reconcile");
+    }
+}
+
+#[test]
 fn project_api_manager_expired_review_renews_only_the_original_decision() {
     use crate::store::test_clock;
     test_clock::at(now_ms(), || {

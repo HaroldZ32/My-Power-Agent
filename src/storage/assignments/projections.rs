@@ -114,6 +114,30 @@ fn verify_managers(db: &Connection, audit: &mut Value) -> Result<()> {
     Ok(())
 }
 
+// Old workbench decisions live in the original request ledger, including
+// revision 2 manager decisions. Check the immutable input without exporting
+// the device, the grant, the original request, or its outcome text.
+fn verify_workbench(db: &Connection, audit: &mut Value) -> Result<()> {
+    for row in audit["workbench"].as_array_mut().into_iter().flatten() {
+        let matched = db.prepare_cached("SELECT 1 FROM secretary_requests a
+            JOIN dispatch_sources s ON s.id=a.body->>'source_id' AND s.original=a.input
+            WHERE a.op=?1 AND a.body->>'operation_id'=?1 AND s.sealed=1 AND s.issuer='0'
+              AND s.device=coalesce(a.input->>'_device','local-admin')
+              AND s.request=a.input->>'request_id' AND s.request=a.body->>'$.receipt.request_id'
+              AND s.session=a.input->>'expected_instance' AND s.session=s.audience
+              AND s.session=a.body->>'instance' AND s.session=a.body->>'$.receipt.instance'
+              AND a.input->>'action'='work.submit'
+              AND (coalesce(a.input->>'$.operation.review','')<>'before_dispatch'
+                OR (a.input->>'operation_id'=?1 AND a.input->>'revision'=a.body->>'$.receipt.revision'
+                AND a.input->>'review_id'=a.body->>'$.receipt.review_id'
+                AND json_type(a.input,'$.approve') IN ('true','false')
+                AND json_type(a.input,'$.approve')=json_type(a.body,'$.receipt.approved')))")?
+            .exists([key(row,"operation")?])?;
+        row["source_matches"] = json!(matched);
+    }
+    Ok(())
+}
+
 pub(super) fn facts(db: &Connection) -> Result<Value> {
     let mut audit = json!({});
     audit["operations"] = Value::Array(mappings(db)?);
@@ -173,6 +197,7 @@ pub(super) fn facts(db: &Connection) -> Result<Value> {
           'prior_assignment',t.receipt->>'$.prior_constraints.assignment_ref',
           'prior_revision',t.receipt->>'$.prior_constraints.assignment_revision',
           'prior_uid',t.receipt->>'$.prior_constraints.project_ref',
+          'review_requested',t.receipt->>'$.submission.recommendation'='needs_review',
           'manager_operation',t.receipt->>'$.submission.operation_id',
           'manager_assignment',t.receipt->>'$.ticket.assignment_ref',
           'manager_revision',t.receipt->>'$.ticket.assignment_revision',
@@ -203,7 +228,10 @@ pub(super) fn facts(db: &Connection) -> Result<Value> {
           'operation',op,'source',body->>'source_id','uid',body->>'instance',
           'state',body->>'$.receipt.status','receipt',json_type(body,'$.receipt')='object',
           'receipt_operation',body->>'$.receipt.operation_id','order_id',body->>'$.receipt.order_id',
-          'review',body->>'$.receipt.review_id')
+          'revision',body->>'$.receipt.revision','review',body->>'$.receipt.review_id',
+          'approved',json_type(body,'$.receipt.approved'),
+          'requires_confirm',json_type(body,'$.receipt.requires_confirm')='true',
+          'pre_review',input->>'$.operation.review'='before_dispatch')
           FROM secretary_requests WHERE body->>'dispatch_protocol'=2 ORDER BY op"),
         ("steps","chat_plan_steps","SELECT json_object(
           'request',request,'step',step,'operation',body->>'operation_id',
@@ -268,5 +296,6 @@ pub(super) fn facts(db: &Connection) -> Result<Value> {
         }
     }
     verify_managers(db, &mut audit)?;
+    verify_workbench(db, &mut audit)?;
     Ok(audit)
 }

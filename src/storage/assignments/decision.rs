@@ -2,6 +2,9 @@ use super::*;
 
 impl Evidence<'_> {
     fn conflict(&self, op: &str) -> Option<Disposition> {
+        if self.mapping.is_none() && self.ledger.is_some() {
+            return Some(history("missing_workbench_mapping"));
+        }
         let m = self.mapping?;
         let linked = |r: &Value| r["source"] == m["source"] && r["item"] == m["item"];
         if self
@@ -73,15 +76,40 @@ impl Evidence<'_> {
                 }
             }
         }
+        if m["api_ref"].is_string() && self.ledger.is_none() {
+            return Some(reconcile("workbench", "missing_receipt"));
+        }
         if let Some(w) = self.ledger {
             if m["api_ref"] != op
-                || w["source"] != m["source"]
+                || w["source_matches"] != true
+                || w["receipt"] != 1
                 || w["receipt_operation"] != op
+                || w["source"] != m["source"]
                 || self
                     .slot
                     .is_some_and(|s| s["uid"] != w["uid"] || s["order_id"] != w["order_id"])
+                || m["kind"] == "root"
+                    && (w["order_id"].is_string() && w["state"] != "done"
+                        || w["state"] == "declined" && w["approved"] != "false")
             {
                 return Some(reconcile("workbench", "receipt_mismatch"));
+            }
+            let manager_review = manager
+                .is_some_and(|t| t["state"] == "completed" && t["review_requested"] == 1)
+                && w["pre_review"] != 1;
+            if (manager_review || w["state"] == "needs_review" || w["revision"] == 2)
+                && (!manager_review
+                    || w["revision"] != 2
+                    || w["requires_confirm"] != 1
+                    || w["review"].as_str().is_none_or(str::is_empty)
+                    || !match w["state"].as_str() {
+                        Some("needs_review") => w["approved"].is_null(),
+                        Some("declined") => w["approved"] == "false",
+                        Some("done") => w["approved"] == "true",
+                        _ => false,
+                    })
+            {
+                return Some(reconcile("review", "workbench_review_mismatch"));
             }
         }
         if self.slot.is_some_and(|s| {
@@ -237,6 +265,12 @@ impl Evidence<'_> {
             }
         }
         if let Some(r) = self.ledger {
+            if r["state"] == "needs_review" {
+                return pending("review", "open_decision");
+            }
+            if r["state"] == "denied" {
+                return closed("denied");
+            }
             if r["state"] == "declined" {
                 return closed("declined");
             }
