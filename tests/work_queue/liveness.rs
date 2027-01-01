@@ -140,6 +140,50 @@ fn v20_active_command_diagnostics_do_not_advance_or_terminate_the_order() {
 }
 
 #[test]
+fn active_command_observation_survives_an_idle_probe_and_reopen() {
+    let (f, mut s) = setup();
+    let job = internal(&mut s, W::Next);
+    sent(&mut s, &job);
+    internal(&mut s, observation(&job, U::Connected(Some(23456))));
+    let db = f.db();
+    let run = job["run"].as_str().unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE run_environments SET host=json_object('managed_process',1) WHERE run=?",
+            [run]
+        )
+        .unwrap(),
+        1
+    );
+    // Fix only the first probe's observed heartbeat. The second must use
+    // a distinct value, even if both probes run in the same millisecond.
+    db.execute_batch(
+        "CREATE TRIGGER fixed_heartbeat AFTER UPDATE OF heartbeat_ms ON order_attempts
+        WHEN NEW.heartbeat_ms != 42 BEGIN
+            UPDATE order_attempts SET heartbeat_ms=42 WHERE run=NEW.run;
+        END;",
+    )
+    .unwrap();
+    let history =
+        |s: &mut Store| user(s, "a", json!({"action":"run.history","run":run}))["items"][0].clone();
+    internal(&mut s, observation(&job, U::Probe(true)));
+    db.execute_batch("DROP TRIGGER fixed_heartbeat;").unwrap();
+    let busy = history(&mut s);
+    assert_eq!(busy["attempt"]["waiting_for"], "active_command");
+    assert_eq!(busy["attempt"]["heartbeat_ms"], 42);
+    assert_eq!(busy["host"]["last_active_command_ms"], 42);
+    internal(&mut s, observation(&job, U::Probe(false)));
+    drop(s);
+    let idle = history(&mut f.open());
+    assert!(idle["attempt"]["waiting_for"].is_null());
+    assert!(idle["attempt"]["heartbeat_ms"].as_i64().unwrap() > 42);
+    assert_eq!(idle["host"]["managed_process"], 1);
+    assert_eq!(idle["host"]["last_active_command_ms"], 42);
+    assert_eq!(idle["attempt"]["last_active_command_ms"], 42);
+    assert!(idle["attempt"]["progress_ms"].is_null());
+}
+
+#[test]
 fn v21_waiting_dependency_sleeps_until_an_answer_and_resumes_once() {
     let (f, mut s) = setup();
     let first = internal(&mut s, W::Next);
