@@ -740,7 +740,7 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
             } else {
                 "chat_goal"
             };
-            order["description"]=json!(format!("Use {new_goal} for a new human goal. Direct child creation and reassignment through this tool require human approval. Move and priority changes use current authority. Bind project_ref and order_id from progress for a single existing order. Use action=revise to change its outcome, acceptance or input_baseline. Supply only changed fields. Reviewed board controls including revise require board_version from top-level progress and always go to human review. Omit revision and review for these controls. Use clear_queue for multiple queued cancellations on one board in one atomic review, with orders listing exact order_ids. Separate cancellations invalidate each other's board version. Only create, reassign, move and priority accept review=before_dispatch. External content requires review. Check the receipt before claiming a change."));
+            order["description"]=json!(format!("Use {new_goal} for a new human goal. Direct child creation and reassignment through this tool require human approval. Move and priority changes use current authority. Bind project_ref and order_id from progress for a single existing order. Use action=revise to change its outcome, acceptance or input_baseline. Supply only changed fields. Use action=scope_decide for a pending write-scope request, with its scope_id, approve and any required extend_goal. Use action=integration_retry for a failed composition with its integration_id. Both reference the exact order_id and use board_version. Read the single order in progress for these references. Reviewed board controls including revise require board_version from top-level progress and always go to human review. Omit revision and review for these controls. Use clear_queue for multiple queued cancellations on one board in one atomic review, with orders listing exact order_ids. Separate cancellations invalidate each other's board version. Only create, reassign, move and priority accept review=before_dispatch. External content requires review. Check the receipt before claiming a change."));
             agent_channel::store::action::reviewed_order_schema(&order["inputSchema"])
         } else {
             agent_channel::store::action::order_schema(if protocol == "2-bound" {
@@ -2182,6 +2182,9 @@ mod tests {
                             .as_str()
                             .unwrap()
                             .contains("action=revise"));
+                        for action in ["scope_decide", "integration_retry"] {
+                            assert!(order["description"].as_str().unwrap().contains(action));
+                        }
                         assert!(schema["properties"].get("order").is_none());
                         for (action, fields) in agent_channel::store::action::ORDER_CONTROLS {
                             let branch = schema["oneOf"]

@@ -517,7 +517,7 @@ pub fn personal_chat_tools(
                     "automatic":{"type":"boolean"},
                     "scope_id":{"type":"string","maxLength":128,"description":"Use order.scope_request.scope_id from progress or attention with the exact order_id. Check the requested paths and extend_goal."},
                     "approve":{"type":"boolean"},
-                    "extend_goal":{"type":"boolean"},
+                    "extend_goal":{"type":"boolean","description":"For scope_decide, also extend the parent goal ceiling only if approved for the requested scope."},
                     "integration_id":{"type":"string","maxLength":128,"description":"Use order.integration.integration_id for the failed composition from progress or attention with the exact order_id."},
                     "input_baseline":{"type":"string","maxLength":256},
 
