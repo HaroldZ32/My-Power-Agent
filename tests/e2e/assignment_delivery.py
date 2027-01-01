@@ -149,6 +149,25 @@ def submission(lab, uid, mode, candidate, orders, attempts, files, annotated):
                 verifier=check["owner"], verification=check["id"], verification_run=check["delivery_run"])
 
 
+def submission_receipt(lab, mode, candidate, event, result):
+    """Read the human-visible receipt for this notification, including any verified candidate."""
+    items = lab.api("secretary", action="personal.list")["items"]
+    current, = [item["order_receipt"] for item in items
+                if item.get("request_id") == event[5] and "order_receipt" in item]
+    assert current["order_id"] == candidate["id"] and current["status"] == "current"
+    assert current["revision"] == candidate["version"]
+    link = current["submission"]
+    assert link["run"] == candidate["delivery_run"]
+    if mode == "snapshot":
+        assert link["snapshot"] == result["ref"]
+        assert link["verified_candidate"] == dict(
+            snapshot=result["target"], same_tree_as_output=True,
+            root=candidate["integration"]["verification"]["root"])
+    else:
+        assert link["commit"] == result["target"] and "verified_candidate" not in link
+    return link
+
+
 def decisions(lab, uid, root, prior):
     rows = records(lab, """SELECT body->>'$.effect.action',body->>'$.effect.order.version',
         body->>'$.effect.order.delivery_run',body->>'$.effect.order.id',body->>'$.effect.target.instance',
@@ -224,6 +243,7 @@ def checkpoint(lab, args, source, files, data, prior, *, final):
     assert data["state"]["reports"][-1] == ("done", 1, 1)
     result = submission(lab, data["instance"], args.mode, candidate, orders, data["attempts"], files, bool(prior))
     event = data["events"][-1]
+    result["submission"] = submission_receipt(lab, args.mode, candidate, event, result)
     if prior:
         first, = prior
         for field in ("ref", "target", "author_run", "verification_run"):
