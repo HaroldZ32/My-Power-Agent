@@ -8955,6 +8955,20 @@ mod tests {
         assert!(!page
             .to_string()
             .contains(q["question_id"].as_str().unwrap()));
+        let held = run_order_plan(
+            db,
+            "c5-question-parent-hold",
+            "c5-hold",
+            json!({"action":"hold","project":"alpha","order":root_id}),
+        );
+        assert_eq!(held["state"], "done");
+        let blocked = lookup(
+            db,
+            "c5-question-held-parent",
+            json!({"project":"alpha","view":"attention","order_id":sub1_id}),
+        );
+        assert_eq!(blocked["order"]["next"], "check_parent");
+        assert_eq!(&blocked["order"]["order_question"], q);
         let stale_ans = run_order_plan(
             db,
             "c5-ans-stale",
@@ -8983,6 +8997,15 @@ mod tests {
         );
         assert_eq!(answered["found"], true);
         assert!(answered["order"].get("order_question").is_none());
+        let board = Board::load(db, &p_alpha).unwrap();
+        assert!(board.orders[board.index(&root_id).unwrap()].hold);
+        let released = run_order_plan(
+            db,
+            "c5-question-parent-release",
+            "c5-release",
+            json!({"action":"release","project":"alpha","order":root_id}),
+        );
+        assert_eq!(released["state"], "done");
 
         // O09 `answer_question`: pending project human_question -> formal reply delivered once, replay/re-answer blocked!
         db.execute(

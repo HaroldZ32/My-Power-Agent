@@ -2987,11 +2987,8 @@ impl Call<'_> {
             });
             // This exact order read has already recorded its disclosure.
             // Keep authored questions out of the progress list and brief rows.
-            if self.secretary()
-                && owner_verified
-                && act.next == "answer"
-                && !live_run_orders.contains(&o.id)
-            {
+            // The suggested next action may concern a separate parent hold.
+            if self.secretary() && owner_verified && !live_run_orders.contains(&o.id) {
                 if let Some(question) = order_question(o) {
                     detail["order_question"] = question;
                 }
