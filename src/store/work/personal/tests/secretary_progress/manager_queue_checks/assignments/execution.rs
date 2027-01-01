@@ -79,6 +79,14 @@ fn assignment_execution_tracks_member_review_rework_and_final_acceptance() {
     assert_eq!(reviewed["state"], "SUBMITTED");
     let submitted = current(&s);
     assert_eq!(submitted["phase"], "submitted");
+    let detail = matters::detail(&mut s, &rec).unwrap();
+    assert_eq!(detail["lane"], "review");
+    assert!(detail.get("assigned_to").is_none());
+    assert_eq!(
+        detail["target"]["order_version"],
+        submitted["order_version"]
+    );
+    assert!(!detail.to_string().contains(&secret));
     assert!(!submitted.to_string().contains(&secret));
     assert!(view(&mut s, &rec).get("local_status").is_none());
     s.work_request(
@@ -116,6 +124,13 @@ fn assignment_execution_tracks_member_review_rework_and_final_acceptance() {
     )
     .unwrap();
     assert_eq!(current(&s)["phase"], "accepted");
+    let detail = matters::detail(&mut s, &rec).unwrap();
+    assert_eq!(detail["lane"], "closed");
+    assert_eq!(detail["state"], "accepted");
+    assert_eq!(
+        detail["history"]["recent_events"].as_array().unwrap().len(),
+        2
+    );
     assert_eq!(current(&s)["issued_ms"], start["issued_ms"]);
     verify(&s);
 }
@@ -214,6 +229,13 @@ fn assignment_execution_checks_every_sibling_before_projecting_priority() {
         }
     };
     check(vec![parent.clone(), child.clone()], "reconcile");
+    let mut failed = child.clone();
+    failed["state"] = json!("FAILED");
+    failed["reconciliation"] = Value::Null;
+    let mut ready = parent.clone();
+    ready["state"] = json!("READY");
+    ready["feedback"] = json!([opaque()]);
+    check(vec![ready, failed], "rework");
     let mut invalid = child.clone();
     invalid["id"] = json!(opaque());
     check(
@@ -266,7 +288,7 @@ fn unknown(s: &mut Store, run: &str) -> Value {
 
 #[test]
 fn assignment_execution_cancel_preserves_the_unknown_result_warning() {
-    let (mut s, _, job) = issued();
+    let (mut s, rec, job) = issued();
     let version = unknown(&mut s, field(&job, "run").unwrap());
     let status = current(&s);
     assert_eq!(status["phase"], "reconcile");
@@ -279,6 +301,10 @@ fn assignment_execution_cancel_preserves_the_unknown_result_warning() {
     .unwrap();
     assert_eq!(current(&s)["phase"], "cancelled");
     assert_eq!(current(&s)["needs_reconciliation"], true);
+    let d = matters::detail(&mut s, &rec).unwrap();
+    assert_eq!(d["state"], "cancelled");
+    assert_eq!(d["lane"], "decision");
+    assert_eq!(d["actions"], json!(["history", "inspect_run"]));
 }
 
 #[test]

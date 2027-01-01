@@ -107,11 +107,22 @@ pub(in crate::store::work) fn page(
     after: &str,
     unread: bool,
 ) -> Result<Value> {
+    scoped(db, audience, after, unread, None)
+}
+
+pub(super) fn scoped(
+    db: &Connection,
+    audience: &str,
+    after: &str,
+    unread: bool,
+    assignment: Option<&str>,
+) -> Result<Value> {
     let mut stmt = db.prepare(&format!(
         "{SELECT} AND dedup>?2 AND (NOT ?3 OR receipt->>'read_ms' IS NULL)
+        AND (?4 IS NULL OR assignment_id=?4)
         ORDER BY dedup"
     ))?;
-    let mut rows = stmt.query(params![audience, after, unread])?;
+    let mut rows = stmt.query(params![audience, after, unread, assignment])?;
     let mut items: Vec<Value> = Vec::new();
     let mut cursor = Value::Null;
     while let Some(row) = rows.next()? {

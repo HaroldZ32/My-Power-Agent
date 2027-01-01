@@ -50,13 +50,22 @@ pub(super) fn eligible(db: &Connection, id: &str, target: &Value) -> Result<bool
 // Only a durable delivery to the original authorized human constitutes a
 // notice. The event stream carries an invalidation, never the private goal.
 pub(in crate::store::work) fn alerts(db: &Connection, audience: &str) -> Result<Value> {
+    alerts_for(db, audience, None)
+}
+
+pub(in crate::store::work::assignment) fn alerts_for(
+    db: &Connection,
+    audience: &str,
+    assignment: Option<&str>,
+) -> Result<Value> {
     let mut stmt=db.prepare("SELECT o.assignment_id,o.target,o.dedup FROM assignment_plans p
         JOIN assignment_outbox o ON o.assignment_id=p.assignment_id AND o.kind='notify' AND o.state='done'
         JOIN assignments s ON s.id=o.assignment_id AND s.withdrawn_ms IS NULL
         WHERE p.purpose=? AND o.target->>'$.notify.event'='manager_offline'
         AND o.target->>'$.notify.version'=p.blocked_since_ms AND o.target->>'$.notify.audience'=?
-        AND o.receipt->>'inbox'=1 ORDER BY p.blocked_since_ms DESC,p.assignment_id LIMIT 8")?;
-    let mut rows = stmt.query(params![PURPOSE, audience])?;
+        AND o.receipt->>'inbox'=1 AND (?3 IS NULL OR s.id=?3)
+        ORDER BY p.blocked_since_ms DESC,p.assignment_id LIMIT 8")?;
+    let mut rows = stmt.query(params![PURPOSE, audience, assignment])?;
     let mut alerts = vec![];
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
