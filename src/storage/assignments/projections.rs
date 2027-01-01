@@ -88,6 +88,7 @@ pub(super) fn facts(db: &Connection) -> Result<Value> {
           'action',a.action,'attempt',t.attempt,'current',a.attempt=t.attempt,
           'state',t.state,'receipt',t.receipt IS NOT NULL,'order_id',t.receipt->>'goal',
           'receipt_operation',t.receipt->>'operation_id','receipt_uid',t.receipt->>'project_ref',
+          'receipt_state',t.receipt->>'state','receipt_version',t.receipt->>'version',
           'prior_protocol',t.receipt->>'$.prior_constraints.dispatch_protocol',
           'prior_assignment',t.receipt->>'$.prior_constraints.assignment_ref',
           'prior_revision',t.receipt->>'$.prior_constraints.assignment_revision',

@@ -461,6 +461,17 @@ fn assignment_supplement_only_approves_execution_on_the_original_operation() {
         no_work(&s);
         let ok = s.secretary(&req).unwrap().value;
         assert_eq!(ok["state"], "execution_authorized");
+        let disposition = |s: &Store| {
+            let audit = crate::storage::StorageGuard::test_inventory_copy(&s.db);
+            let d = audit["decisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["operation"] == ok["operation_id"])
+                .unwrap();
+            d["disposition"].clone()
+        };
+        assert_eq!(disposition(&s)["reason"], "approved_without_issuance");
         assert_eq!(s.secretary(&req).unwrap().value["replay"], true);
         let prior = requests::get(&s.db, q["id"].as_str().unwrap()).unwrap();
         assert_eq!(prior["decision"]["execution"]["choice"], choice);
@@ -481,6 +492,13 @@ fn assignment_supplement_only_approves_execution_on_the_original_operation() {
         assert_eq!(count(&s.db, "assignments"), 1);
         assert_eq!(count(&s.db, "assignment_revisions"), 1);
         assert_eq!(count(&s.db, "chat_requests"), 2);
+        assert_eq!(disposition(&s)["reason"], "issued_root");
+        s.db.execute(
+            "UPDATE chat_requests SET receipt=json_set(receipt,'$.state','done') WHERE id=?",
+            [req["id"].as_str().unwrap()],
+        )
+        .unwrap();
+        assert_eq!(disposition(&s)["reason"], "appointment_mismatch");
     }
 }
 

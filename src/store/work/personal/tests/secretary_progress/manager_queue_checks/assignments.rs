@@ -264,6 +264,7 @@ fn assignment_review_is_bound_to_one_attempt_and_the_actual_effect() {
                 assert_eq!(s.secretary(&request).unwrap().value["replay"], true);
                 if mode == "before" {
                     assert_eq!(result["state"], "dispatched_to_manager");
+                    assert_eq!(disposition(&s, &rec)["status"], "continue_or_withdraw");
                     let ticket = ticket(&mut s);
                     let mut advice = submit(&ticket);
                     advice["recommendation"] = json!("needs_review");
@@ -278,6 +279,9 @@ fn assignment_review_is_bound_to_one_attempt_and_the_actual_effect() {
             i64::from(matches!(mode, "before" | "manager")),
             "{mode}"
         );
+        if matches!(mode, "before" | "manager") {
+            assert_eq!(disposition(&s, &rec)["reason"], "issued_root");
+        }
         verify(&s);
     }
 }
@@ -696,6 +700,13 @@ fn assignment_direct_office_vacant_and_explicit_bypass_issue_only_after_exact_re
         assert_eq!(count(&s, "SELECT count(*) FROM chat_requests"), 1);
         assert_eq!(view(&mut s, &rec)["state"], "issued");
         verify(&s);
+        assert_eq!(disposition(&s, &rec)["reason"], "issued_root");
+        s.db.execute(
+            "UPDATE chat_requests SET receipt=json_set(receipt,'$.state','execution_authorized')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(disposition(&s, &rec)["reason"], "direct_approval_mismatch");
     }
 }
 
@@ -926,6 +937,12 @@ fn assignment_direct_dependencies_recheck_the_approved_item_on_every_wake() {
             assert_eq!(count(&s, "SELECT count(*) FROM dispatch_actions"), 2);
         }
         verify(&s);
+        let inventory = crate::storage::StorageGuard::test_inventory_copy(&s.db);
+        let rows = inventory["decisions"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["disposition"]["reason"], "issued_root");
+        }
     }
 }
 

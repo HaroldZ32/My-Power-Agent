@@ -92,6 +92,104 @@ fn verify_steps(db: &Connection, audit: &mut Value) -> Result<()> {
     Ok(())
 }
 
+// A plan can be closed while the action it authorized is still pending.
+// A supplementary consent has no order of its own. A goal approval can
+// instead carry the actual creation receipt, including the new order state.
+fn verify_outcomes(db: &Connection, audit: &mut Value) -> Result<()> {
+    let mut approvals = audit["reviews"].take();
+    let attempts = list(audit, "attempts")
+        .iter()
+        .filter(|a| a["current"] == 1)
+        .map(|a| Ok(((key(a, "operation")?, key(a, "action")?), a)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    for r in approvals.as_array_mut().into_iter().flatten() {
+        if r["state"] != "done"
+            || r["decision"] != "approve"
+            || r["receipt"] != 1
+            || !matches!(
+                r["tool"].as_str(),
+                Some("assignment_revise" | "assignment_create" | "chat_goal")
+            )
+        {
+            continue;
+        }
+        let (body, decision, receipt) = db
+            .prepare_cached("SELECT body,decision,receipt FROM chat_requests WHERE id=?")?
+            .query_row([key(r, "request")?], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+        let body: Value = serde_json::from_str(&body)?;
+        let decision: Value = serde_json::from_str(&decision)?;
+        let receipt: Value = serde_json::from_str(&receipt)?;
+        let effect = &body["effect"];
+        let op = r["operation"].as_str().unwrap_or_default();
+        let valid = if effect["kind"] == "execution_review" {
+            let fmt = crate::secretary::SUPPLEMENT_REVIEW_FORMAT;
+            r["tool"] == "assignment_revise"
+                && effect["assignment_format"] == fmt
+                && decision["presented_format"] == fmt
+                && decision["review_id"] == r["review"]
+                && receipt["review_id"] == r["review"]
+                && receipt["request"] == r["request"]
+                && receipt["state"] == "execution_authorized"
+                && receipt["claimed"] == false
+                && r["assignment"].is_string()
+                && r["assignment_revision"].is_i64()
+                && [&receipt, effect].iter().all(|v| {
+                    v["operation_id"] == op
+                        && v["assignment_ref"] == r["assignment"]
+                        && v["assignment_revision"] == r["assignment_revision"]
+                })
+        } else if effect["kind"] == "goal"
+            && effect["action"] == "create"
+            && body["dispatch_protocol"] == 2
+        {
+            let manager = attempts.get(&(op, "manager"));
+            let root = attempts.get(&(op, "root"));
+            receipt["operation_id"] == op
+                && !op.is_empty()
+                && match receipt["state"].as_str() {
+                    Some("dispatched_to_manager") => {
+                        r["direct"] != 1
+                            && receipt["goal"].is_null()
+                            && manager.is_some_and(|m| {
+                                body["manager_attempt"].is_null()
+                                    || (effect["manager_state"] == "reserved"
+                                        && body["manager_attempt"] == m["attempt"])
+                            })
+                    }
+                    Some("blocked") => {
+                        receipt["goal"].is_null()
+                            && receipt["reason"] == "waiting_for_dependency"
+                            && [&body["limits"]["create"]["after"], &body["limits"]["after"]]
+                                .iter()
+                                .any(|a| a.as_array().is_some_and(|items| !items.is_empty()))
+                    }
+                    Some(_) => root.is_some_and(|a| {
+                        a["state"] == "completed"
+                            && a["receipt_operation"] == op
+                            && a["receipt_state"] == receipt["state"]
+                            && a["receipt_version"] == receipt["version"]
+                            && a["receipt_uid"] == receipt["project_ref"]
+                            && receipt["project_ref"] == r["uid"]
+                            && receipt["goal"].is_string()
+                            && a["order_id"] == receipt["goal"]
+                    }),
+                    None => false,
+                }
+        } else {
+            r["tool"] == "chat_goal" && r["receipt_state"] == r["state"]
+        };
+        r["outcome_matches"] = json!(valid);
+    }
+    audit["reviews"] = approvals;
+    Ok(())
+}
+
 pub(super) fn approved(r: &Value) -> bool {
     !unsettled(r) && r["state"] == "done" && bound_approval(r)
 }
@@ -101,7 +199,7 @@ fn bound_approval(r: &Value) -> bool {
         && r["receipt"] == 1
         && r["request"].as_str().is_some_and(|id| !id.is_empty())
         && r["revision"].as_i64().is_some_and(|n| n > 0)
-        && r["receipt_state"] == r["state"]
+        && r["outcome_matches"].as_bool().unwrap_or(r["receipt_state"] == r["state"])
         && r["decision_id"] == r["request"]
         && r["decision_revision"] == r["revision"]
         && r["receipt_id"] == r["request"]
@@ -188,6 +286,7 @@ fn matches_team(s: &Value, r: &Value, t: &Value) -> bool {
 }
 
 pub(super) fn bind(db: &Connection, audit: &mut Value) -> Result<()> {
+    verify_outcomes(db, audit)?;
     verify_steps(db, audit)?;
     audit["appointments"] = Value::Array(appointments(db)?);
     // Keep the immutable slot projection separate while indexing the parent
@@ -210,6 +309,11 @@ pub(super) fn bind(db: &Connection, audit: &mut Value) -> Result<()> {
                 if let Some(extra) = s["supplement"].as_str() {
                     reviews.get(extra).is_some_and(|q| {
                         approved(q)
+                            && matches!(
+                                t["choice"].as_str(),
+                                Some("team_only" | "record" | "defer")
+                            )
+                            && q["tool"] == "assignment_revise"
                             && q["review"] == s["supplement_review"]
                             && q["assignment"] == s["assignment"]
                             && q["assignment_revision"] == s["revision"]
