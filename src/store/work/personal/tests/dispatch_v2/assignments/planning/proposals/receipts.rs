@@ -1,4 +1,5 @@
 use super::*;
+mod restored;
 
 fn restart(s: Store, path: &Path) -> Store {
     drop(s);

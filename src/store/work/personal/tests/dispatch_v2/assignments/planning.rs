@@ -2,6 +2,7 @@
 use super::*;
 mod proposals;
 mod questions;
+mod restore;
 
 pub(super) fn online(s: &mut Store, enabled: bool) {
     let version = secretary::Service::load(&s.db).unwrap().version();
