@@ -8919,6 +8919,42 @@ mod tests {
             json!({"action":"wait","note":"Which format?","options":["JSON","TOML"],"multiple":false}),
         );
         let db = &mut s.db;
+        let lookup = |db: &mut Connection, id: &str, args: Value| {
+            begin(db, &message(db, id)).unwrap();
+            launch_round(db, id, Some(0)).unwrap();
+            let detail = requests::tool(
+                db,
+                &json!({"request_id":id,"actor":actor,"attempt":1,"tool":"chat_lookup","args":args}),
+            )
+            .unwrap();
+            finish(db, &json!({"request_id":id,"attempt":1,"text":"done"})).unwrap();
+            detail
+        };
+        let detail = lookup(
+            db,
+            "c5-open-question",
+            json!({"project":"alpha","view":"progress","order_id":sub1_id}),
+        );
+        let q = &detail["order"]["order_question"];
+        let b = Board::load(db, &p_alpha).unwrap();
+        let live = b.orders.iter().find(|o| o.id == sub1_id).unwrap();
+        assert!(q["question_id"].is_string());
+        assert_eq!(
+            q["question_id"],
+            live.reportable_question().unwrap()["question_id"]
+        );
+        assert_eq!(q["asked_by"], "8382");
+        assert_eq!(q["question"], "Which format?");
+        assert_eq!(q["options"]["choices"], json!(["JSON", "TOML"]));
+        assert!(!detail["lines"].to_string().contains("Which format?"));
+        let page = lookup(
+            db,
+            "c5-questions-list",
+            json!({"project":"alpha","view":"attention"}),
+        );
+        assert!(!page
+            .to_string()
+            .contains(q["question_id"].as_str().unwrap()));
         let stale_ans = run_order_plan(
             db,
             "c5-ans-stale",
@@ -8935,10 +8971,18 @@ mod tests {
             db,
             "c5-ans-ok",
             "答复 SUB-ONE 选择第一项 JSON",
-            json!({"action": "answer", "project": "alpha", "order": sub1_id, "choices": [1]}),
+            json!({"action": "answer", "project": "alpha", "order": sub1_id, "question_id":q["question_id"], "choices": [1]}),
         );
         assert_eq!(ans_done["state"], "done");
         assert_eq!(ans_done["result"]["state"], "READY");
+
+        let answered = lookup(
+            db,
+            "c5-answered-question",
+            json!({"project":"alpha","view":"attention","order_id":sub1_id}),
+        );
+        assert_eq!(answered["found"], true);
+        assert!(answered["order"].get("order_question").is_none());
 
         // O09 `answer_question`: pending project human_question -> formal reply delivered once, replay/re-answer blocked!
         db.execute(

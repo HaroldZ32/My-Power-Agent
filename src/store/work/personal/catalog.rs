@@ -683,7 +683,7 @@ pub fn personal_chat_tools(
         "order_id": {
             "type": "string",
             "maxLength": 128,
-            "description": "Optional exact order_id on progress or attention view to inspect single-order detail (scope, acceptance, queue_position, parent, open_children, dependent_orders, blockers, and cancellability)."
+            "description": "Optional exact order_id on progress or attention view to inspect single-order detail (scope, acceptance, queue_position, parent, open_children, dependent_orders, blockers, cancellability, and the current order_question for a waiting order)."
         },
         "group": {
             "type": "string",
