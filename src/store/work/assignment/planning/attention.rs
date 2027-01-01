@@ -7,6 +7,7 @@ fn addressed(db: &Connection, r: &Record, f: &Facts) -> Result<bool> {
         || f.withdrawn
         || !f.authorized
         || r.intent == Intent::Record
+        || matches!(decide::decide(f), Step::Complete | Step::Registered)
         || !dispatch_capable(&r.ceiling["capability"])
         || !r.ceiling["office"]["agent"].is_string()
         || r.constraints["route"] == "leader"
@@ -147,6 +148,15 @@ pub(in crate::store::work) fn refresh(db: &Connection, id: &str, time: i64) -> R
     let r = facts::load(db, id)?;
     let f = r.facts(db)?;
     if !addressed(db, &r, &f)? {
+        // A pending clock wake can predate creation, staffing or issuance.
+        // Only retire final workflows. Temporary ineligibility may still
+        // need the same wake after access is restored.
+        if f.root || f.withdrawn || matches!(decide::decide(&f), Step::Complete | Step::Registered)
+        {
+            db.execute("UPDATE assignment_outbox SET state='done',due_ms=0,
+                receipt=json_object('resolved_ms',?1) WHERE assignment_id=?2
+                AND kind='notify' AND state='pending' AND target->>'$.notify.event'='manager_expiry'",params![time,id])?;
+        }
         return update(db, &r, None, time);
     }
     let office = director::appointment_terms(db)?;
