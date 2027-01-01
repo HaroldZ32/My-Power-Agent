@@ -49,6 +49,58 @@ fn assignment_inventory_only_reads_an_offline_mailbox() {
 }
 
 #[test]
+fn inherited_descriptors_do_not_extend_storage_leases() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    let data = root.path().join("data");
+    let memory = root.path().join("memory");
+    let workspace = data.join("workspaces");
+    for path in [&state, &data, &workspace, &memory] {
+        fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    fs::write(state.join("channel.lock"), []).unwrap();
+    let acquire = || StorageGuard::acquire(&state, Some(&data), Some(&memory), true, true);
+    let mut first = acquire().unwrap();
+    let workspaces = first.workspaces.clone();
+    let lease = first.take_memory_lock(&memory).unwrap();
+    // Like fork before exec, dup keeps the open file description alive.
+    let inherited = [
+        first._state.0.try_clone().unwrap(),
+        first._channel.as_ref().unwrap().0.try_clone().unwrap(),
+        workspaces
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .0
+            .try_clone()
+            .unwrap(),
+        lease.0.try_clone().unwrap(),
+    ];
+    assert!(acquire().is_err());
+    drop(first);
+    let busy = |p: &Path| {
+        matches!(
+            File::open(p).unwrap().try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        )
+    };
+    assert!(!busy(&state));
+    assert!(!busy(&state.join("channel.lock")));
+    assert!(busy(&workspace) && busy(&memory));
+    drop(workspaces);
+    assert!(!busy(&workspace));
+    assert!(busy(&memory));
+    drop(lease);
+    let second = acquire().unwrap();
+    drop(inherited);
+    assert!(busy(&state) && busy(&workspace) && busy(&memory));
+    drop(second);
+    acquire().unwrap();
+}
+
+#[test]
 fn assignment_inventory_uses_only_matched_completed_receipts() {
     let op = json!({"operation":"op","source":"s","item":2,"kind":"root","protocol":2});
     let slot = json!({"operation":"op","source":"s","item":2,"uid":"u","order_id":"order","same_constraints":1});
