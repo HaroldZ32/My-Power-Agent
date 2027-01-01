@@ -1,0 +1,288 @@
+//! A home epoch rotates on legitimate project writes as well as revocation.
+//! Keep only lookup keys and a local draft until the new audience is known.
+use super::*;
+
+#[derive(Clone)]
+pub(super) struct Position {
+    identity: String,
+    session: String,
+    query: Option<Value>,
+    expanded: bool,
+    lane: usize,
+    after: Vec<String>,
+    notice: Value,
+    request: Value,
+    root: Value,
+    run: Option<Value>,
+    note: Option<Editor>,
+    result: bool,
+    scroll: u16,
+}
+
+fn root(target: &Value) -> Value {
+    json!([
+        target["instance"],
+        target["order_id"],
+        target["order_version"]
+    ])
+}
+
+fn run(row: &Value) -> Value {
+    json!([row["instance"], row["id"], row["run"]])
+}
+
+impl Tray {
+    pub fn refreshing(&self) -> bool {
+        self.paused.is_some()
+    }
+
+    pub(in crate::console::personal) fn suspend(
+        self,
+        identity: &str,
+        session: &Value,
+    ) -> Option<Self> {
+        if self.refreshing() {
+            return Some(self);
+        }
+        let session = session.as_str().filter(|s| !s.is_empty())?;
+        if identity.is_empty() {
+            return None;
+        }
+        let position = Position {
+            identity: identity.into(),
+            session: session.into(),
+            query: self.detail_query().ok(),
+            expanded: self.detail.is_object(),
+            lane: self.lane,
+            notice: self.notice()["notice_id"].clone(),
+            request: self.pending()["id"].clone(),
+            root: root(&self.detail["target"]),
+            run: self.checks.get(self.checking).map(run),
+            note: self.note,
+            after: self.after,
+            result: self.result.is_some(),
+            scroll: self.scroll,
+        };
+        Some(Tray {
+            paused: Some(position),
+            ..Default::default()
+        })
+    }
+}
+
+impl Position {
+    fn audience(&self, thread: &Thread) -> bool {
+        thread.secretary() && self.identity == thread.identity() && self.session == thread.session
+    }
+
+    fn restore_project(&self, tray: &mut Tray, board: &Value) {
+        if self.root != root(&tray.detail["target"]) {
+            return;
+        }
+        if self.result {
+            tray.result = tray.result_text(board).ok();
+            if tray.result.is_some() {
+                tray.scroll = self.scroll;
+            }
+        } else if let Some(key) = &self.run {
+            if !items(&tray.detail["actions"]).contains(&json!("inspect_run")) {
+                return;
+            }
+            let Ok(checks) = destination::checks(board, &tray.detail["target"]) else {
+                return;
+            };
+            if let Some(i) = checks.iter().position(|r| run(r) == *key) {
+                if checks[i]["allowed"] == true {
+                    tray.note = self.note.clone();
+                }
+                tray.checks = checks;
+                tray.checking = i;
+                tray.scroll = self.scroll;
+            }
+        }
+    }
+}
+
+impl App {
+    async fn reopen_tray(&self, pos: Position) -> Result<Tray> {
+        let client = options()?.connect_client().await?;
+        let mut tray = Tray {
+            lane: pos.lane,
+            ..Default::default()
+        };
+        let detail = match &pos.query {
+            Some(q) => self.tray_read(&client, q.clone()).await.ok().filter(|d| {
+                ["assignment_ref", "operation_id", "revision"]
+                    .iter()
+                    .all(|k| d[*k] == q[*k])
+            }),
+            None => None,
+        };
+        if let Some(d) = &detail {
+            tray.lane = LANES
+                .iter()
+                .position(|name| d["lane"] == *name)
+                .ok_or(STALE)?;
+            tray.detail = d.clone(); // selection anchor only, cleared by tray_list
+            if tray.lane == pos.lane {
+                tray.after.clone_from(&pos.after);
+            }
+        }
+        if self.tray_list(&client, &mut tray, "reload").await.is_err() {
+            self.tray_list(&client, &mut tray, "first").await?;
+        }
+        if let Some(d) = detail.filter(|_| pos.expanded) {
+            tray.detail = d;
+            tray.notice_index = items(&tray.detail["notices"]["items"])
+                .iter()
+                .position(|n| n["notice_id"] == pos.notice)
+                .unwrap_or_default();
+            tray.request_index = items(&tray.detail["pending"])
+                .iter()
+                .position(|r| r["id"] == pos.request)
+                .unwrap_or_default();
+            if pos.result || pos.run.is_some() {
+                if let Some(project) = tray.detail["target"]["project"].as_str() {
+                    if let Ok(board) = client.work(project, json!({"action":"list"})).await {
+                        pos.restore_project(&mut tray, &board);
+                    }
+                }
+            } else {
+                tray.scroll = pos.scroll;
+            }
+        }
+        Ok(tray)
+    }
+
+    pub(in crate::console) async fn resume_tray(&mut self) {
+        if !self.personal.tray.as_ref().is_some_and(Tray::refreshing)
+            || !self.personal.cursor.related_ready()
+        {
+            return;
+        }
+        let Some(pos) = self.personal.tray.take().and_then(|t| t.paused) else {
+            return;
+        };
+        if !self.personal_home()
+            || !self.capability("personal.matters.v1")
+            || !pos.audience(&self.personal)
+        {
+            return;
+        }
+        match tokio::time::timeout(Duration::from_secs(2), self.reopen_tray(pos)).await {
+            Ok(Ok(t)) if self.personal.cursor.related_ready() => self.personal.tray = Some(t),
+            _ => self.notice = tr("Reopen assignments with F7", "请用 F7 重新查看交办").into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opaque() -> String {
+        mint_random_hex(12).unwrap()
+    }
+
+    #[test]
+    fn tray_suspension_hides_contents_and_requires_same_human_session() {
+        let id = opaque();
+        let mut t = Thread {
+            peer: json!({"address":{"role":"secretary","identity":id}}),
+            session: json!(opaque()),
+            ..Default::default()
+        };
+        let tray = Tray {
+            detail: json!({"assignment_ref":opaque(), "revision":3, "operation_id":opaque(),"summary":opaque()}),
+            result: Some(opaque()),
+            painted: true,
+            confirm: Some(json!({"id":opaque()})),
+            ..Default::default()
+        };
+        let query = tray.detail_query().unwrap();
+        let hidden = tray
+            .suspend(t.identity(), &t.session)
+            .unwrap()
+            .suspend(t.identity(), &Value::Null)
+            .unwrap();
+        assert!(!hidden.painted && hidden.result.is_none() && hidden.confirm.is_none());
+        assert!(hidden.detail.is_null() && hidden.page.is_null());
+        let pos = hidden.paused.unwrap();
+        assert_eq!(pos.query.as_ref(), Some(&query));
+        assert!(pos.audience(&t));
+        t.peer["address"]["identity"] = json!(opaque());
+        assert!(!pos.audience(&t));
+        t.peer["address"]["identity"] = json!(id);
+        t.session = json!(opaque());
+        assert!(!pos.audience(&t));
+    }
+
+    #[test]
+    fn tray_restores_draft_only_for_the_same_unknown_run_never_the_confirm() {
+        let run = opaque();
+        let target =
+            json!({"instance":opaque(),"project":opaque(),"order_id":opaque(),"order_version":4});
+        let mut board = json!({"instance":target["instance"],"project":target["project"],"enabled":true,"status":"active",
+            "version":10,"orders":[{"id":target["order_id"],"version":4,"state":"WAITING","reconciliation":run}]});
+        let detail = json!({"target":target, "state":"reconcile", "actions":["inspect_run"]});
+        let tray = Tray {
+            detail: detail.clone(),
+            checks: destination::checks(&board, &target).unwrap(),
+            note: Some(Editor::default()),
+            confirm: Some(json!({"run":run})),
+            ..Default::default()
+        };
+        let pos = tray
+            .suspend(&opaque(), &json!(opaque()))
+            .unwrap()
+            .paused
+            .unwrap();
+        let read = |b: &Value| {
+            let mut fresh = Tray {
+                detail: detail.clone(),
+                ..Default::default()
+            };
+            pos.restore_project(&mut fresh, b);
+            assert!(fresh.confirm.is_none());
+            fresh
+        };
+        board["version"] = json!(11);
+        assert!(read(&board).note.is_some());
+        board["enabled"] = json!(false);
+        assert!(read(&board).note.is_none());
+        board["enabled"] = json!(true);
+        board["orders"][0]["reconciliation"] = json!(opaque());
+        assert!(read(&board).checks.is_empty());
+    }
+
+    #[test]
+    fn tray_delivery_requires_current_project_instance_result_state_and_version() {
+        let target =
+            json!({"instance":opaque(),"project":opaque(),"order_id":opaque(),"order_version":5});
+        let result = opaque();
+        let mut board = json!({"project":target["project"],"instance":target["instance"],"version":8,
+            "orders":[{"id":target["order_id"],"state":"SUBMITTED","version":5,"result":result}]});
+        let mut tray = Tray {
+            detail: json!({"target":target,"state":"submitted","actions":[]}),
+            ..Default::default()
+        };
+        assert_eq!(tray.result_text(&board).unwrap(), result);
+        for (key, value) in [
+            ("version", json!(6)),
+            ("parent", json!(opaque())),
+            ("state", json!("CANCELLED")),
+            ("reconciliation", json!(opaque())),
+            ("result", Value::Null),
+        ] {
+            let mut stale = board.clone();
+            stale["orders"][0][key] = value;
+            assert!(tray.result_text(&stale).is_err());
+        }
+        tray.detail["state"] = json!("accepted");
+        assert!(tray.result_text(&board).is_err());
+        board["orders"][0]["state"] = json!("ACCEPTED");
+        assert_eq!(tray.result_text(&board).unwrap(), result);
+        board["instance"] = json!(opaque());
+        assert!(tray.result_text(&board).is_err());
+    }
+}

@@ -2,6 +2,7 @@
 //! shortcut is submitted to the conversation host by opening this view.
 use super::*;
 mod destination;
+mod restore;
 
 pub(in crate::console) const LANES: [&str; 4] = ["decision", "active", "review", "closed"];
 const STALE: &str = "Assignment changed · 交办已变化，请刷新";
@@ -21,11 +22,17 @@ pub(in crate::console) struct Tray {
     pub checking: usize,
     pub note: Option<Editor>,
     pub confirm: Option<Value>,
+    pub result: Option<String>,
+    paused: Option<restore::Position>,
 }
 
 impl Tray {
     pub fn focus(&self) -> (String, usize) {
-        let mode = if self.confirm.is_some() {
+        let mode = if self.refreshing() {
+            "refresh"
+        } else if self.result.is_some() {
+            "result"
+        } else if self.confirm.is_some() {
             "confirm"
         } else if self.note.is_some() {
             "note"
@@ -76,6 +83,7 @@ impl Tray {
         )
     }
     fn reset_detail(&mut self) {
+        self.result = None;
         self.detail = Value::Null;
         self.notice_index = 0;
         self.request_index = 0;
@@ -138,7 +146,17 @@ impl App {
             self.personal.tray = None;
             return None;
         }
+        if tray.refreshing() {
+            if key.code == Esc {
+                self.personal.tray = None;
+            }
+            return None;
+        }
         if key.code == Esc {
+            if tray.result.take().is_some() {
+                tray.scroll = 0;
+                return None;
+            }
             if tray.confirm.take().is_some() || tray.note.take().is_some() {
                 return None;
             }
@@ -152,6 +170,19 @@ impl App {
                 return action("reload");
             }
             self.personal.tray = None;
+            return None;
+        }
+        if tray.result.is_some() {
+            match key.code {
+                Up => tray.scroll = tray.scroll.saturating_sub(1),
+                Down => tray.scroll = tray.scroll.saturating_add(1),
+                PageUp => tray.scroll = tray.scroll.saturating_sub(6),
+                PageDown => tray.scroll = tray.scroll.saturating_add(6),
+                Home => tray.scroll = 0,
+                End => tray.scroll = u16::MAX,
+                Enter | F(6) if key.kind == KeyEventKind::Press => return action("go"),
+                _ => {}
+            }
             return None;
         }
         if tray.confirm.is_some() {
@@ -193,6 +224,7 @@ impl App {
             }
         } else if tray.detail.is_object() {
             match key.code {
+                Char('v' | 'V') if tray.has_result() => return action("result"),
                 Char('r' | 'R') => return action("detail"),
                 Char('m' | 'M')
                     if tray.notice()["read_ms"].is_null() && tray.notice().is_object() =>
@@ -385,7 +417,7 @@ impl App {
                 tray.reset_detail();
                 tray.detail = detail;
             }
-            "go" | "pending" | "preview" | "confirm" => {
+            "go" | "pending" | "preview" | "confirm" | "result" => {
                 let fresh = self.tray_read(client, tray.detail_query()?).await?;
                 if !tray.matches(&fresh) {
                     tray.reset_detail();
@@ -405,6 +437,15 @@ impl App {
 }
 
 impl Tray {
+    pub fn has_result(&self) -> bool {
+        self.detail["target"].is_object()
+            && matches!(
+                self.detail["state"].as_str(),
+                Some("submitted" | "accepted")
+            )
+            && !items(&self.detail["actions"]).contains(&json!("inspect_run"))
+    }
+
     fn matches(&self, fresh: &Value) -> bool {
         [
             "assignment_ref",

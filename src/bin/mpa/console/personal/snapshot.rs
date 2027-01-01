@@ -16,7 +16,13 @@ impl App {
         thread.activity.clear();
         thread.assignment_alerts.clear();
         thread.notices = Value::Null;
-        thread.tray = None;
+        thread.tray = thread.tray.take().and_then(|tray| {
+            if reload && thread.secretary() {
+                tray.suspend(thread.identity(), &thread.session)
+            } else {
+                None
+            }
+        });
         thread.has_activity = false;
         thread.live.clear();
         thread.reading = reading::Viewport::default();

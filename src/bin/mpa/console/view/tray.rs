@@ -33,6 +33,7 @@ fn label(item: &Value) -> &'static str {
         _ if !items(&item["pending"]).is_empty() => tr("Decision needed", "待你决定"),
         _ => match text(&item["state"]) {
             "registered" => tr("Registered", "已登记"),
+            "dispatch_queued" => tr("Queued for manager", "等待总经理受理"),
             "complete" => tr("Completed", "已完成"),
             "blocked" => tr("Waiting", "等待处理"),
             "awaiting_manager_decision" => tr("With manager", "总经理处理中"),
@@ -153,7 +154,12 @@ fn timeline(t: &Tray) -> (Vec<Line<'static>>, String) {
         );
         tr("Enter  Check outcome", "Enter  进入项目核查")
     } else if item["state"] == "submitted" {
-        tr("Enter  Review evidence", "Enter  核对证据并验收")
+        tr("Enter  View project result", "Enter  查看项目交付结果")
+    } else if t.has_result() {
+        tr(
+            "V  View result · Enter  Open order",
+            "V  查看交付结果 · Enter  打开工单",
+        )
     } else if item["target"].is_object() {
         tr("Enter  Open order", "Enter  打开工单")
     } else {
@@ -300,7 +306,19 @@ impl Tray {
         let checking = !self.checks.is_empty();
         let detail = self.detail.is_object();
         let writing = self.note.is_some() && self.confirm.is_none();
-        let title = if checking {
+        if self.refreshing() {
+            f.render_widget(
+                Paragraph::new(tr(
+                    "Refreshing assignments · Esc to close",
+                    "正在重新核对交办 · Esc 返回",
+                )),
+                area,
+            );
+            return;
+        }
+        let title = if self.result.is_some() {
+            tr("Project · Delivery", "项目 · 交付结果")
+        } else if checking {
             tr("Project · Check outcome", "项目 · 执行核查")
         } else if detail {
             tr("Assignment history", "交办详情")
@@ -312,7 +330,9 @@ impl Tray {
         f.render_widget(block, area);
         let [heading, badge, content, input, hints, footer] = Layout::vertical([
             Constraint::Length(1),
-            Constraint::Length(u16::from(detail && !checking && self.notice().is_object())),
+            Constraint::Length(u16::from(
+                detail && !checking && self.result.is_none() && self.notice().is_object(),
+            )),
             Constraint::Fill(1),
             Constraint::Length(if writing { 3 } else { 0 }),
             Constraint::Length(2),
@@ -351,6 +371,11 @@ impl Tray {
         } else {
             let heading_text = if self.confirm.is_some() {
                 tr("No effect · makes order runnable", "确认未生效后可重新执行")
+            } else if self.result.is_some() {
+                tr(
+                    "Team submission · check before accepting",
+                    "项目团队提交的内容，请核对后再决定",
+                )
             } else {
                 label(&self.detail)
             };
@@ -371,7 +396,34 @@ impl Tray {
                 f.render_widget(Paragraph::new(title).fg(ACCENT), badge);
                 self.painted = true;
             }
-            let (lines, hint) = if checking {
+            let (lines, hint) = if let Some(result) = &self.result {
+                let target = &self.detail["target"];
+                let mut lines = vec![Line::from(format!(
+                    "{}   {}   v{}",
+                    safe(&target["project"]),
+                    safe(&target["order_id"]),
+                    target["order_version"]
+                ))
+                .fg(ACCENT)];
+                lines.extend(
+                    visible(result)
+                        .lines()
+                        .map(|line| Line::from(line.to_owned())),
+                );
+                let action = if self.detail["state"] == "submitted" {
+                    tr("Enter  Accept or return", "Enter  验收或退回")
+                } else {
+                    tr("Enter  Open order", "Enter  打开工单")
+                };
+                (
+                    lines,
+                    format!(
+                        "{}    {}",
+                        action,
+                        tr("↑↓ PgUp/PgDn  Scroll", "↑↓ PgUp/PgDn 翻阅")
+                    ),
+                )
+            } else if checking {
                 inspection(self)
             } else {
                 timeline(self)

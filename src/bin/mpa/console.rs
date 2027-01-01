@@ -1295,6 +1295,7 @@ async fn session(
         if let Err(error) = app.pump_outbox(jobs) {
             app.notice = error;
         }
+        app.resume_tray().await;
         listener.prepare(app);
         terminal.draw(|f| app.draw(f))?;
         app.tray_drawn().await;

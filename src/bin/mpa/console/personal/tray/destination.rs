@@ -2,7 +2,7 @@
 //! destination. The home lookup supplies no permission for a project action.
 use super::*;
 
-fn checks(board: &Value, target: &Value) -> Result<Vec<Value>> {
+pub(super) fn checks(board: &Value, target: &Value) -> Result<Vec<Value>> {
     if !target["instance"].is_string()
         || !target["order_id"].is_string()
         || !target["order_version"].is_u64()
@@ -38,6 +38,32 @@ fn checks(board: &Value, target: &Value) -> Result<Vec<Value>> {
 }
 
 impl Tray {
+    pub(super) fn result_text(&self, board: &Value) -> Result<String> {
+        let target = &self.detail["target"];
+        if !self.has_result() || !checks(board, target)?.is_empty() {
+            return Err(STALE.into());
+        }
+        let state = if self.detail["state"] == "submitted" {
+            "SUBMITTED"
+        } else {
+            "ACCEPTED"
+        };
+        let order = items(&board["orders"])
+            .iter()
+            .find(|o| {
+                o["id"] == target["order_id"]
+                    && o["parent"].is_null()
+                    && o["version"] == target["order_version"]
+                    && o["state"] == state
+            })
+            .ok_or(STALE)?;
+        Ok(order["result"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or(STALE)?
+            .to_owned())
+    }
+
     fn prepare_check(&mut self, live: &[Value]) -> Result<()> {
         let pinned = self.checks.get(self.checking).ok_or(STALE)?;
         if pinned["allowed"] != true || !live.contains(pinned) {
@@ -100,6 +126,21 @@ impl App {
         }
         let project = target["project"].as_str().ok_or(STALE)?;
         let board = client.work(project, json!({"action":"list"})).await?;
+        if command == "result"
+            || (command == "go"
+                && tray.has_result()
+                && tray.result.is_none()
+                && tray.detail["state"] == "submitted")
+        {
+            tray.result = Some(tray.result_text(&board)?);
+            tray.scroll = 0;
+            return Ok(false);
+        }
+        if let Some(prior) = &tray.result {
+            if &tray.result_text(&board)? != prior {
+                return Err(STALE.into());
+            }
+        }
         let live = checks(&board, target)?;
         if command == "preview" {
             tray.prepare_check(&live)?;

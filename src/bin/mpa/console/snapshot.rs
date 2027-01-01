@@ -169,6 +169,10 @@ impl Cursor {
         self.epoch.is_some()
     }
 
+    pub(super) fn related_ready(&self) -> bool {
+        !self.blocked && self.ordered() && !self.expired()
+    }
+
     // A related read cannot establish an identity, roll back a page
     // or advance the floor for the full conversation.
     pub(super) fn allows_related(&self, value: &Value) -> bool {

@@ -253,6 +253,7 @@ impl Thread {
     }
 
     fn change_contact(&mut self, page: &Value, draft: &mut Draft) {
+        self.tray = None;
         let next = &page["peer"]["address"];
         if *next != self.peer["address"] {
             self.drafts
