@@ -1,0 +1,227 @@
+//! Local human receipts only. The assignment tools share neither this view
+//! nor its authority. Project the current board cut, never a model's report.
+use super::*;
+use crate::store::dispatch::Action;
+use facts::Record;
+
+// A completed root action binds an operation to one slot and one immutable
+// project instance. A matching project name or an order number alone does not.
+fn issued(db: &Connection, r: &Record, id: &str) -> Result<Option<i64>> {
+    let binding = match issuance::binding(db, r) {
+        Ok(binding) => binding,
+        Err(Error::Conflict(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let Ok(slot) = i64::try_from(binding.slot) else {
+        return Ok(None);
+    };
+    let Some(root) = binding.item().lookup(db, Action::Root)? else {
+        return Ok(None);
+    };
+    let Some(receipt) = root.receipt else {
+        return Ok(None);
+    };
+    if root.operation != r.operation
+        || root.state != "completed"
+        || receipt["goal"] != id
+        || receipt["operation_id"] != r.operation
+        || receipt["item"] != binding.slot + 1
+        || receipt["project_ref"] != binding.uid
+        || receipt["project"].as_str() != r.project.as_deref()
+    {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT d.created_ms FROM order_dispatch d
+         JOIN project_instances i ON i.uid=d.uid AND i.project=?5
+         WHERE d.uid=?1 AND d.source=?2 AND d.slot=?3 AND d.order_id=?4
+           AND d.constraints_json->>'dispatch_protocol'=3
+           AND d.constraints_json->>'assignment_ref'=?6
+           AND d.constraints_json->>'assignment_revision'=?7
+           AND d.constraints_json->>'project'=?5 AND d.constraints_json->>'project_ref'=?1",
+            params![
+                binding.uid,
+                binding.source,
+                slot,
+                id,
+                r.project,
+                r.id,
+                r.revision
+            ],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Queued,
+    Claimed,
+    Running,
+    Waiting,
+    Decision,
+    Blocked,
+    Reconcile,
+    Submitted,
+    Rework,
+    Failed,
+    Accepted,
+    Cancelled,
+    Unverified,
+}
+
+impl Phase {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Claimed => "claimed",
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Decision => "decision",
+            Self::Blocked => "blocked",
+            Self::Reconcile => "reconcile",
+            Self::Submitted => "submitted",
+            Self::Rework => "rework",
+            Self::Failed => "failed",
+            Self::Accepted => "accepted",
+            Self::Cancelled => "cancelled",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+// A finished child can leave an uncertain effect even when the leader is
+// working on something else. Check the precise Run the board points to.
+// Late receipts of earlier attempts cannot replace that pointer.
+fn attempt(db: &Connection, uid: &str, order: &Order, run: &str, uncertain: bool) -> Result<Phase> {
+    let Ok(version) = i64::try_from(order.version) else {
+        return Ok(Phase::Unverified);
+    };
+    let state = db
+        .query_row(
+            "SELECT a.state FROM order_attempts a
+         JOIN work_runs w ON w.id=a.run AND w.order_id=a.order_id AND w.owner=a.owner
+         JOIN project_instances i ON i.uid=a.uid AND i.project=w.project
+         WHERE a.uid=?1 AND a.order_id=?2 AND a.run=?3 AND a.input_version<=?4
+          AND ((?5 AND a.state='unknown' AND a.ended_ms IS NOT NULL AND w.ended_ms IS NOT NULL
+                AND a.waiting_for IS NOT 'checked_no_effect')
+            OR (NOT ?5 AND a.owner=?6 AND a.ended_ms IS NULL AND w.ended_ms IS NULL))",
+            params![uid, order.id, run, version, uncertain, order.owner],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    Ok(match state.as_deref() {
+        Some("unknown") if uncertain => Phase::Reconcile,
+        Some("claimed") => Phase::Claimed,
+        Some("sent" | "running") => Phase::Running,
+        _ => Phase::Unverified,
+    })
+}
+
+fn phase(
+    db: &Connection,
+    uid: &str,
+    p: &ProjectRecord,
+    board: &Board,
+    root: &Order,
+) -> Result<Phase> {
+    use Phase::*;
+    let mut active = None;
+    let mut blocked = board.dispatch.paused();
+    let mut decision = false;
+    for order in board
+        .orders
+        .iter()
+        .filter(|o| o.id == root.id || o.parent.as_deref() == Some(&root.id))
+    {
+        if let Some(run) = &order.reconciliation {
+            if order.state != "WAITING" || order.run.is_some() {
+                return Ok(Unverified);
+            }
+            return attempt(db, uid, order, run, true);
+        }
+        if let Some(run) = &order.run {
+            if order.state != "RUNNING" {
+                return Ok(Unverified);
+            }
+            match attempt(db, uid, order, run, false)? {
+                Running => active = Some(Running),
+                Claimed => {
+                    active.get_or_insert(Claimed);
+                }
+                _ => return Ok(Unverified),
+            }
+        } else if order.state == "RUNNING" {
+            return Ok(Unverified);
+        }
+        if order.state == "WAITING" && personal::reports::result_ref(order).is_some() {
+            // Internal meetings and questions addressed to the leader are
+            // excluded by the same rule the report producer uses.
+            decision = true;
+        }
+        if order.state == "FAILED"
+            || order.state == "READY"
+                && (!board.blockers(order, p).is_empty()
+                    || !matches!(board.dispatch.reason(order), None | Some("queued")))
+        {
+            blocked = true;
+        }
+    }
+    Ok(match root.state.as_str() {
+        "ACCEPTED" => Accepted,
+        "CANCELLED" => Cancelled,
+        "FAILED" => Failed,
+        _ if decision => Decision,
+        "SUBMITTED" => Submitted,
+        _ if active == Some(Running) => Running,
+        _ if active == Some(Claimed) => Claimed,
+        _ if blocked || p.status == "paused" => Blocked,
+        "WAITING" => Waiting,
+        "READY" if !root.feedback.is_empty() => Rework,
+        "READY" | "DRAFT" => Queued,
+        _ => Unverified,
+    })
+}
+
+/// Called only on the original user's local page after current session and
+/// project visibility checks. No actor, child identifier, waiting object,
+/// project-wide counter, file name or text is disclosed by this projection.
+#[derive(Default)]
+pub(super) struct Page(BTreeMap<String, (ProjectRecord, Board)>);
+
+impl Page {
+    pub(super) fn local(&mut self, db: &Connection, r: &Record, order: &str) -> Result<Value> {
+        let unknown = || json!({"phase":"unverified"});
+        let (Some(name), Some(uid)) = (&r.project, &r.uid) else {
+            return Ok(unknown());
+        };
+        let Some(issued_ms) = issued(db, r, order)? else {
+            return Ok(unknown());
+        };
+        let (p, b) = match self.0.entry(uid.clone()) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let Some(p) = Store::query_project(db, name)?
+                    .filter(|p| matches!(p.status.as_str(), "active" | "paused"))
+                else {
+                    return Ok(unknown());
+                };
+                let b = Board::load(db, &p)?;
+                e.insert((p, b))
+            }
+        };
+        let Some(root) = b
+            .orders
+            .iter()
+            .find(|o| o.id == order && o.parent.is_none())
+        else {
+            return Ok(unknown());
+        };
+        let status = phase(db, uid, p, b, root)?;
+        if status == Phase::Unverified {
+            return Ok(unknown());
+        }
+        Ok(json!({"phase":status.name(),"issued_ms":issued_ms,"order_version":root.version}))
+    }
+}

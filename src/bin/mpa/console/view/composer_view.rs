@@ -721,7 +721,9 @@ impl App {
                                 tr("Item", "分项"),
                                 handoff["item"],
                                 visible(order),
-                                if handoff["progress"].is_object() {
+                                if handoff["local_status"].is_object() {
+                                    matter_progress::execution(&handoff["local_status"]).into()
+                                } else if handoff["progress"].is_object() {
                                     conversation::cards::order_phase(&handoff["progress"])
                                 } else if handoff["claimed"] == true {
                                     tr("Claim recorded", "已有领取记录").into()
