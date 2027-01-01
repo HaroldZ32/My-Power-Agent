@@ -267,6 +267,9 @@ pub fn reviewed_order_schema(native: &Value) -> Value {
             .unwrap()
             .push(branch(&keys, &[action], &required));
     }
+    schema["properties"]["question_id"]["description"] = json!("For answer, use order.order_question.question_id from progress or attention with the exact order_id. For answer_question use the project question_id from decisions. Never substitute an order_id.");
+    schema["properties"]["choices"]["description"] =
+        json!("One-based positions in the current question options. Use answer for a text reply.");
     schema["properties"]["orders"]["description"] = json!("For clear_queue use one array of exact order_ids for all selected queued orders in this project. Omit only for a request covering the entire eligible queue.");
     schema
 }
