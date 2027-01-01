@@ -287,6 +287,20 @@ fn assignment_inventory_checks_imports_by_operation_and_instance() {
     assert_eq!(audit["reviews"][0]["uid"], "u");
     assert_eq!(audit["reviews"][0]["import_bound"], true);
     assert!(!audit.to_string().contains("private"));
+    // Keep the good approval first. Every later approval with the same
+    // operation must still prove its own intake and step.
+    db.execute_batch("INSERT INTO chat_requests SELECT 2,'later',revision,kind,state,
+        json_set(body,'$.import_approval.draft_id','other'),
+        json_set(decision,'$.id','later'),json_set(receipt,'$.id','later'),'later-call' FROM chat_requests WHERE id='r';
+        INSERT INTO chat_plan_steps SELECT 'later',step,body FROM chat_plan_steps WHERE request='r'").unwrap();
+    let pair = inventory(&db).unwrap();
+    assert_eq!(pair["reviews"][0]["import_bound"], true);
+    assert!(approvals::approved(&pair["reviews"][1]));
+    assert_ne!(pair["reviews"][1]["import_bound"], true);
+    assert_eq!(
+        pair["decisions"][0]["disposition"]["reason"],
+        "import_receipt_mismatch"
+    );
     // An approved review alone is not evidence that the correct draft ran.
     db.execute(
         "UPDATE intake_receipts SET reply=json_set(reply,'$.steps[0].instance','v')",
@@ -420,4 +434,95 @@ fn assignment_inventory_requires_evidence_of_a_retired_manager_revision() {
         conflict[field] = value;
         assert_eq!(check(&conflict), "reconcile", "{field}");
     }
+}
+
+#[test]
+fn unmapped_workbench_keeps_active_obligations_and_checks_the_original_receipt() {
+    let mut ledger = json!({"operation":"op","source":"s","uid":"u","receipt":1,
+        "source_matches":true,"receipt_operation":"op","state":"waiting"});
+    let check = |w: &Value, attempt: Option<&Value>, review: Option<&Value>| {
+        Evidence {
+            ledger: Some(w),
+            attempts: attempt.into_iter().collect(),
+            reviews: review.into_iter().collect(),
+            ..Default::default()
+        }
+        .decision("op")
+    };
+    assert_eq!(check(&ledger, None, None).reason, "workbench_waiting");
+    let sent = json!({"current":1,"state":"sent","action":"manager"});
+    let pending = json!({"state":"pending"});
+    let executing = json!({"state":"executing"});
+    assert_eq!(check(&ledger, Some(&sent), None).reason, "unconfirmed_send");
+    assert_eq!(check(&ledger, None, Some(&pending)).reason, "open_decision");
+    assert_eq!(
+        check(&ledger, None, Some(&executing)).reason,
+        "unverified_decision"
+    );
+    ledger["state"] = json!("done");
+    assert_eq!(
+        check(&ledger, None, None).reason,
+        "missing_workbench_mapping"
+    );
+    ledger["creates_root"] = json!(1);
+    assert_eq!(check(&ledger, None, None).reason, "receipt_mismatch");
+    ledger["state"] = json!("waiting");
+    for field in ["source_matches", "receipt", "receipt_operation"] {
+        let mut bad = ledger.clone();
+        bad[field] = Value::Null;
+        assert_eq!(
+            check(&bad, None, None).reason,
+            "receipt_mismatch",
+            "{field}"
+        );
+    }
+    let mut manager = json!({"action":"manager","current":1,"state":"completed","receipt":1,
+        "attempt":"a","manager_operation":"op","manager_attempt":"a","ticket_matches":true,
+        "same_assignee":1,"review_requested":1});
+    ledger["state"] = json!("needs_review");
+    ledger["review"] = json!("id");
+    ledger["revision"] = json!(2);
+    ledger["requires_confirm"] = json!(1);
+    assert_eq!(check(&ledger, Some(&manager), None).reason, "open_decision");
+    manager["ticket_matches"] = json!(false);
+    assert_eq!(
+        check(&ledger, Some(&manager), None).reason,
+        "manager_receipt_mismatch"
+    );
+}
+
+#[test]
+fn unmapped_root_still_checks_office_project_and_assignment_approvals() {
+    let mut slot = json!({"uid":"u","source":"s","item":1,"order_id":"o","same_constraints":1});
+    let root = json!({"uid":"u","source":"s","item":1,"current":1,"state":"completed",
+        "action":"root","order_id":"o","receipt":1,"receipt_operation":"op","receipt_uid":"u"});
+    let check = |slot: &Value, assignment: Option<&Value>, review: Option<&Value>| {
+        Evidence {
+            slot: Some(slot),
+            root: Some(&root),
+            attempts: vec![&root],
+            assignment,
+            reviews: review.into_iter().collect(),
+            ..Default::default()
+        }
+        .decision("op")
+    };
+    assert_eq!(check(&slot, None, None).reason, "missing_root_mapping");
+    assert_eq!(
+        check(&slot, None, Some(&json!({"uid":"other"}))).reason,
+        "project_mismatch"
+    );
+    slot["manager_required"] = json!(1);
+    assert_eq!(check(&slot, None, None).reason, "missing_manager_receipt");
+    slot["manager_required"] = json!(0);
+    slot["direct"] = json!(1);
+    slot["assignment"] = json!("a");
+    slot["revision"] = json!(1);
+    let mut a = json!({"assignment":"a","uid":"u","source":"s","item":1,"revision":1});
+    assert_eq!(
+        check(&slot, Some(&a), None).reason,
+        "direct_approval_mismatch"
+    );
+    a["needs_appointment"] = json!(1);
+    assert_eq!(check(&slot, Some(&a), None).reason, "appointment_mismatch");
 }

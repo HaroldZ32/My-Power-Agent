@@ -118,6 +118,11 @@ fn verify_managers(db: &Connection, audit: &mut Value) -> Result<()> {
 // revision 2 manager decisions. Check the immutable input without exporting
 // the device, the grant, the original request, or its outcome text.
 fn verify_workbench(db: &Connection, audit: &mut Value) -> Result<()> {
+    if !has_table(db, "dispatch_sources")? {
+        // No sealed input can be proven on these older mailboxes.
+        // The decision code treats a missing match as unresolved.
+        return Ok(());
+    }
     for row in audit["workbench"].as_array_mut().into_iter().flatten() {
         let matched = db.prepare_cached("SELECT 1 FROM secretary_requests a
             JOIN dispatch_sources s ON s.id=a.body->>'source_id' AND s.original=a.input
@@ -127,6 +132,7 @@ fn verify_workbench(db: &Connection, audit: &mut Value) -> Result<()> {
               AND s.session=a.input->>'expected_instance' AND s.session=s.audience
               AND s.session=a.body->>'instance' AND s.session=a.body->>'$.receipt.instance'
               AND a.input->>'action'='work.submit'
+              AND a.input->>'$.operation.kind'=a.body->>'$.receipt.kind'
               AND (coalesce(a.input->>'$.operation.review','')<>'before_dispatch'
                 OR (a.input->>'operation_id'=?1 AND a.input->>'revision'=a.body->>'$.receipt.revision'
                 AND a.input->>'review_id'=a.body->>'$.receipt.review_id'
@@ -231,6 +237,7 @@ pub(super) fn facts(db: &Connection) -> Result<Value> {
           'revision',body->>'$.receipt.revision','review',body->>'$.receipt.review_id',
           'approved',json_type(body,'$.receipt.approved'),
           'requires_confirm',json_type(body,'$.receipt.requires_confirm')='true',
+          'creates_root',input->>'$.operation.kind'='create',
           'pre_review',input->>'$.operation.review'='before_dispatch')
           FROM secretary_requests WHERE body->>'dispatch_protocol'=2 ORDER BY op"),
         ("steps","chat_plan_steps","SELECT json_object(

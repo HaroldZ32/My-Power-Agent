@@ -2,23 +2,30 @@ use super::*;
 
 impl Evidence<'_> {
     fn conflict(&self, op: &str) -> Option<Disposition> {
-        if self.mapping.is_none() && self.ledger.is_some() {
-            return Some(history("missing_workbench_mapping"));
+        // Missing mapping means we cannot attribute a new effect. It must
+        // not hide an independent conflict, live reservation or decision.
+        if let Some(m) = self.mapping {
+            let linked = |r: &Value| r["source"] == m["source"] && r["item"] == m["item"];
+            if self.assignment.is_some_and(|a| {
+                !linked(a) || m["protocol"] != 3 || a["assignment"] != m["assignment"]
+            }) || m["protocol"] == 3 && self.assignment.is_none()
+                || self.staffing.iter().any(|d| !linked(d))
+                || self.slot.is_some_and(|s| !linked(s) || m["kind"] != "root")
+                || !self.attempts.is_empty() && self.slot.is_none()
+            {
+                return Some(reconcile("dispatch", "mapping_mismatch"));
+            }
         }
-        let m = self.mapping?;
-        let linked = |r: &Value| r["source"] == m["source"] && r["item"] == m["item"];
-        if self
-            .assignment
-            .is_some_and(|a| !linked(a) || m["protocol"] != 3 || a["assignment"] != m["assignment"])
-            || m["protocol"] == 3 && self.assignment.is_none()
-            || self.staffing.iter().any(|d| !linked(d))
-            || self.slot.is_some_and(|s| !linked(s) || m["kind"] != "root")
-            || self
-                .attempts
-                .iter()
-                .any(|t| !linked(t) || self.slot.is_none_or(|s| s["uid"] != t["uid"]))
-        {
-            return Some(reconcile("dispatch", "mapping_mismatch"));
+        // Older records may have only the original slot and attempts.
+        if let Some(s) = self.slot {
+            let matches_slot = |r: &Value| {
+                r["uid"] == s["uid"] && r["source"] == s["source"] && r["item"] == s["item"]
+            };
+            if self.attempts.iter().any(|t| !matches_slot(t))
+                || self.assignment.is_some_and(|a| !matches_slot(a))
+            {
+                return Some(reconcile("dispatch", "mapping_mismatch"));
+            }
         }
         // Both protocol-2 channels and assignments use the same manager
         // ticket. Direct issuance need not have a manager at all.
@@ -76,21 +83,28 @@ impl Evidence<'_> {
                 }
             }
         }
-        if m["api_ref"].is_string() && self.ledger.is_none() {
+        if self.mapping.is_some_and(|m| m["api_ref"].is_string()) && self.ledger.is_none() {
             return Some(reconcile("workbench", "missing_receipt"));
         }
         if let Some(w) = self.ledger {
-            if m["api_ref"] != op
-                || w["source_matches"] != true
+            let creation = w["creates_root"] == 1;
+            if self.mapping.is_some_and(|m| {
+                m["api_ref"] != op
+                    || w["source"] != m["source"]
+                    || (m["kind"] == "root") != creation
+            }) || w["source_matches"] != true
                 || w["receipt"] != 1
                 || w["receipt_operation"] != op
-                || w["source"] != m["source"]
-                || self
-                    .slot
-                    .is_some_and(|s| s["uid"] != w["uid"] || s["order_id"] != w["order_id"])
-                || m["kind"] == "root"
-                    && (w["order_id"].is_string() && w["state"] != "done"
-                        || w["state"] == "declined" && w["approved"] != "false")
+                || creation
+                    && w["state"] == "done"
+                    && (!w["order_id"].is_string() || self.root.is_none())
+                || self.slot.is_some_and(|s| {
+                    s["source"] != w["source"]
+                        || s["uid"] != w["uid"]
+                        || s["order_id"] != w["order_id"]
+                })
+                || creation && w["order_id"].is_string() && w["state"] != "done"
+                || w["state"] == "declined" && w["approved"] != "false"
             {
                 return Some(reconcile("workbench", "receipt_mismatch"));
             }
@@ -188,12 +202,12 @@ impl Evidence<'_> {
         }) {
             return reconcile("review", "receipt_mismatch");
         }
-        if let Some(import) = self.reviews.iter().find(|r| {
-            r["tool"] == "chat_import" && (r["state"] == "done" || r["import_step"] == true)
+        if self.reviews.iter().any(|r| {
+            r["tool"] == "chat_import"
+                && (r["state"] == "done" || r["import_step"] == true)
+                && (!approvals::approved(r) || r["import_bound"] != true)
         }) {
-            if !approvals::approved(import) || import["import_bound"] != true {
-                return reconcile("intake", "import_receipt_mismatch");
-            }
+            return reconcile("intake", "import_receipt_mismatch");
         }
         if let Some(s) = slot {
             if assignment.is_some_and(|a| {
@@ -217,7 +231,9 @@ impl Evidence<'_> {
         }
         if let Some(attempt) = self.root {
             if attempt["state"] == "completed" {
-                if (assignment.is_some() || mapping.is_some_and(|m| m["protocol"] == 2))
+                if (assignment.is_some()
+                    || self.ledger.is_some()
+                    || mapping.is_some_and(|m| m["protocol"] == 2))
                     && (attempt["receipt_operation"] != op || attempt["receipt_uid"] != *uid)
                     || !attempt["order_id"].is_string()
                     || !slot.is_some_and(|s| s["order_id"] == attempt["order_id"])
@@ -227,10 +243,9 @@ impl Evidence<'_> {
                 {
                     return reconcile("dispatch", "missing_or_conflicting_order");
                 }
-                if !root {
-                    return history("missing_root_mapping");
+                if root {
+                    return recorded("issued_root");
                 }
-                return recorded("issued_root");
             }
         }
         if self
@@ -268,26 +283,33 @@ impl Evidence<'_> {
             if r["state"] == "needs_review" {
                 return pending("review", "open_decision");
             }
-            if r["state"] == "denied" {
-                return closed("denied");
-            }
-            if r["state"] == "declined" {
-                return closed("declined");
-            }
-            if r["receipt"] != 1 || r["receipt_operation"] != op || !r["order_id"].is_null() && root
-            {
-                return reconcile("workbench", "receipt_mismatch");
-            }
-            if mapping.is_some() && !root && r["state"] == "done" {
-                return recorded("workbench_receipt");
-            }
             if matches!(
                 r["state"].as_str(),
                 Some("waiting" | "queued" | "pending" | "dispatching" | "dispatched_to_manager")
             ) {
                 return pending("dispatch", "workbench_waiting");
             }
+            if mapping.is_none()
+                && matches!(r["state"].as_str(), Some("done" | "declined" | "denied"))
+            {
+                return history("missing_workbench_mapping");
+            }
+            if r["state"] == "denied" {
+                return closed("denied");
+            }
+            if r["state"] == "declined" {
+                return closed("declined");
+            }
+            if !r["order_id"].is_null() && root {
+                return reconcile("workbench", "receipt_mismatch");
+            }
+            if !root && r["state"] == "done" {
+                return recorded("workbench_receipt");
+            }
             return reconcile("workbench", "unsettled_receipt");
+        }
+        if self.root.is_some_and(|t| t["state"] == "completed") {
+            return history("missing_root_mapping");
         }
 
         if self
