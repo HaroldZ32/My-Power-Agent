@@ -151,14 +151,44 @@ fn assignment_execution_distinguishes_a_human_question_from_team_waits() {
 }
 
 #[test]
+fn assignment_execution_pause_blocks_a_waiting_root_even_before_the_first_child_claim() {
+    let (mut s, _, root) = issued();
+    let result = complete(
+        &mut s,
+        &root,
+        json!({"action":"wait","note":opaque(),
+        "plan":{"scope":opaque(),"acceptance":opaque(),"verification":opaque(),"write_paths":[]},
+        "actions":[{"action":"create","scope":opaque(),"outcome":opaque(),"acceptance":opaque(),
+            "owner":"8382","work_kind":"read_only"}]}),
+    );
+    assert_eq!(result["state"], "WAITING");
+    let prior = current(&s);
+    assert_eq!(prior["phase"], "waiting", "{prior}");
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    s.db.execute(
+        "INSERT INTO project_pauses VALUES(?,'0',?,?)",
+        params![uid, opaque(), now_ms()],
+    )
+    .unwrap();
+    assert_eq!(current(&s)["phase"], "blocked");
+    s.db.execute("DELETE FROM project_pauses WHERE uid=?", [uid])
+        .unwrap();
+    assert_eq!(current(&s), prior);
+}
+
+#[test]
 fn assignment_execution_requires_the_actual_run_and_the_sealed_root_operation() {
-    let (s, _, job) = issued();
+    let (mut s, rec, job) = issued();
     let run = field(&job, "run").unwrap();
     let correct = current(&s);
     assert_eq!(correct["phase"], "claimed");
     s.db.execute("UPDATE work_runs SET owner='0' WHERE id=?", [run])
         .unwrap();
     assert_eq!(current(&s), json!({"phase":"unverified"}));
+    let unverified = super::matters::detail(&mut s, &rec).unwrap();
+    assert_eq!(unverified["state"], "unverified");
+    assert!(unverified.get("target").is_none());
+    assert_eq!(unverified["actions"], json!(["history"]));
     s.db.execute(
         "UPDATE work_runs SET owner=? WHERE id=?",
         params![field(&job, "owner").unwrap(), run],

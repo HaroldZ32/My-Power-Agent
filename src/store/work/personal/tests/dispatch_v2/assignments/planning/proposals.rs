@@ -78,6 +78,17 @@ fn assignment_proposal_detached_from_finished_turn_checks_every_binding() {
     finish(&s.db,&json!({"request_id":t["request_id"],"attempt":t["starts"],"answer":mint_random_hex(10).unwrap()})).unwrap();
     let q = offer(&mut s);
     let ok = approve(&q);
+    let matters = s
+        .secretary(&json!({"action":"personal.matters","lane":"decision"}))
+        .unwrap()
+        .value;
+    assert_eq!(
+        matters["items"][0]["pending"][0]["id"], q["id"],
+        "{matters}"
+    );
+    assert_eq!(matters["items"][0]["pending"][0]["revision"], q["revision"]);
+    assert_eq!(matters["items"][0]["assignment_ref"], q["assignment_ref"]);
+    assert_ne!(matters["items"][0]["operation_id"], q["operation_id"]);
     for key in [
         "assignment_ref",
         "assignment_revision",

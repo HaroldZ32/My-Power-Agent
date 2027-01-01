@@ -121,7 +121,43 @@ fn assignment_matters_expansion_requires_current_operation_and_revision() {
     assert_eq!(live["origin_turn"], initial["origin_turn"]);
     assert_eq!(live["history"]["revisions"][0]["kind"], "revise");
     assert_eq!(live["history"]["revisions"][1]["kind"], "create");
+    for (before, valid) in [
+        (Value::Null, true),
+        (json!(1), false),
+        (json!(2), true),
+        (json!(3), false),
+    ] {
+        let result = s.secretary(
+            &json!({"action":"personal.matter","assignment_ref":updated["assignment_ref"],
+            "operation_id":updated["operation_id"],"revision":updated["revision"],"before":before}),
+        );
+        assert_eq!(result.is_ok(), valid, "{before}");
+    }
     updated["operation_id"] = json!(mint_random_hex(32).unwrap());
     assert!(detail(&mut s, &updated).is_err());
+    verify(&s);
+}
+
+#[test]
+fn assignment_matters_revision_can_change_session_without_losing_its_origin() {
+    let (mut s, t) = lab(false, false);
+    let rec = create(&mut s, &t, 1, false);
+    advance(&mut s);
+    let initial = detail(&mut s, &rec).unwrap();
+    finish(&s.db,&json!({"action":"personal.finish","request_id":t["request_id"],"attempt":t["starts"],"answer":mint_random_hex(12).unwrap()})).unwrap();
+    s.db.execute(
+        "UPDATE chat_sessions SET session=?",
+        [mint_random_hex(16).unwrap()],
+    )
+    .unwrap();
+    assert_eq!(page(&mut s)["items"], json!([]));
+    let turn = begin_turn(&mut s);
+    let receipt = edit(&mut s, &turn, &rec, false).unwrap();
+    advance(&mut s);
+    let live = detail(&mut s, &receipt).unwrap();
+    assert_eq!(live["revision"], 2);
+    assert_eq!(live["origin_turn"], initial["origin_turn"]);
+    assert_eq!(page(&mut s)["items"].as_array().unwrap().len(), 1);
+    assert!(detail(&mut s, &rec).is_err());
     verify(&s);
 }
