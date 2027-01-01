@@ -36,7 +36,10 @@ struct Job {
     constraints: Value,
 }
 
-pub(super) fn last_update(db: &Connection, operation: &str) -> Result<Option<Value>> {
+pub(in crate::store::work) fn last_update(
+    db: &Connection,
+    operation: &str,
+) -> Result<Option<Value>> {
     // A dependency review can predate any manager or root reservation.
     let update=db.query_row("SELECT u.value FROM dispatch_call_items m
         JOIN dispatch_sources s ON s.id=m.source_id AND s.sealed=1
@@ -145,7 +148,7 @@ pub(in crate::store::work) fn recover(db: &Connection) -> Result<()> {
         job.binding.item().unknown(db, Manager, &job.attempt)?;
         job.update(db, "reconcile", None, Some("manager_reply_unknown"))?;
     }
-    Ok(())
+    assignment::recover_attention(db)
 }
 
 impl Job {
@@ -200,6 +203,9 @@ impl Job {
             &self.operation,
             &change,
         )?;
+        if let Some(id) = self.assignment.as_deref() {
+            assignment::refresh_attention(db, id, now_ms())?;
+        }
         Ok(json!({"update":change,"changed":changed,"request_id":self.parent}))
     }
 
@@ -527,7 +533,8 @@ impl Job {
         let reply = json!({"ticket":ticket,"submission":args});
         let replay = self.receipt.as_ref() == Some(&reply);
         if !replay {
-            if self.state != "sent" || self.receipt.is_some() {
+            let late = self.assignment.is_some() && self.state == "unknown";
+            if (self.state != "sent" && !late) || self.receipt.is_some() {
                 return conflict("conflicting_dispatch_receipt");
             }
             if let Some(id) = &self.assignment {
@@ -541,6 +548,20 @@ impl Job {
             self.binding
                 .item()
                 .record_reply(db, Manager, &self.attempt, &reply)?;
+            if late {
+                // The exact ticket above recovered a recommendation, not a
+                // grant. Return only this attempt to the received queue.
+                // A sent slot with a receipt cannot be sent or inspected
+                // by a new host. Finish still rechecks the entire mandate.
+                if db.execute("UPDATE dispatch_attempts SET state='sent'
+                    WHERE operation=? AND action='manager' AND attempt=? AND state='unknown' AND receipt=?",
+                    params![self.operation,self.attempt,reply.to_string()])?!=1{
+                    return conflict("conflicting_dispatch_receipt")
+                }
+                if let Some(id) = self.assignment.as_deref() {
+                    assignment::refresh_attention(db, id, now_ms())?;
+                }
+            }
         }
         Ok(json!({"operation_id":self.operation,"recorded":true,"replay":replay}))
     }
@@ -696,6 +717,9 @@ pub(in crate::store::work) fn handle(tx: &Transaction<'_>, req: &Value) -> Resul
                 return conflict("manager_service_changed");
             }
             job.binding.item().sent(tx, Manager, &job.attempt)?;
+            if let Some(id) = job.assignment.as_deref() {
+                assignment::refresh_attention(tx, id, now_ms())?;
+            }
             ControlOutcome::plain(json!({"sent":true}))
         }
         "live" if job.state == "sent" && job.receipt.is_none() => {

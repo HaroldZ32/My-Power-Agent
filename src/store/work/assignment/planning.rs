@@ -3,6 +3,10 @@
 use super::*;
 use facts::Record;
 use outbox::delivery::{self, Target};
+mod attention;
+pub(in crate::store::work) use attention::{
+    recover as recover_attention, refresh as refresh_attention,
+};
 mod host;
 mod notice;
 pub(in crate::store::work) mod questions;
