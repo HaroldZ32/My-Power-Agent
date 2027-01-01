@@ -211,6 +211,56 @@ fn approval(q: &Value) -> Value {
 }
 
 #[test]
+fn assignment_inventory_binds_an_approved_handoff_to_its_archived_revision() {
+    let (mut s, t) = lab(true, true);
+    let rec = create(&mut s, &t, 1, true);
+    assert!(advance(&mut s));
+    let original = review_card(&s);
+    let result = s.secretary(&approval(&original)).unwrap().value;
+    assert_eq!(result["state"], "dispatched_to_manager");
+    let later = next(&mut s, &t);
+    let changed = edit(&mut s, &later, &rec, false).unwrap();
+    assert_eq!(changed["revision"], 2);
+    assert_eq!(changed["operation_id"], rec["operation_id"]);
+    assert!(advance(&mut s));
+    assert_eq!(disposition(&s, &rec)["status"], "continue_or_withdraw");
+    let replacement = review_card(&s);
+    assert_ne!(replacement["manager_attempt"], original["manager_attempt"]);
+    s.secretary(&approval(&replacement)).unwrap();
+    let new = ticket(&mut s);
+    tool(&mut s, &new, "manager_submit", &submit(&new)).unwrap();
+    phase(&mut s, "finish", &new).unwrap();
+    assert_eq!(orders(&s), 1);
+    verify(&s);
+    assert_eq!(disposition(&s, &rec)["reason"], "issued_root");
+
+    let replace_attempt = |t: &Value| {
+        assert_eq!(
+            s.db.execute(
+                "UPDATE chat_requests SET body=json_set(body,'$.manager_attempt',?1) WHERE id=?2",
+                params![t["manager_attempt"].as_str(), original["id"].as_str()]
+            )
+            .unwrap(),
+            1
+        );
+    };
+    replace_attempt(&replacement);
+    assert_eq!(disposition(&s, &rec)["reason"], "receipt_mismatch");
+    replace_attempt(&original);
+    assert_eq!(disposition(&s, &rec)["reason"], "issued_root");
+
+    // Removing the original approval from the archived constraints cannot
+    // be repaired by another approved attempt on this operation.
+    s.db.execute(
+        "UPDATE dispatch_attempts SET receipt=json_remove(receipt,'$.prior_constraints.reviewed')
+        WHERE action='manager' AND attempt=?",
+        [original["manager_attempt"].as_str().unwrap()],
+    )
+    .unwrap();
+    assert_eq!(disposition(&s, &rec)["reason"], "receipt_mismatch");
+}
+
+#[test]
 fn assignment_review_is_bound_to_one_attempt_and_the_actual_effect() {
     for mode in ["before", "manager", "stale", "deny", "withdraw"] {
         let (mut s, t) = lab(true, true);

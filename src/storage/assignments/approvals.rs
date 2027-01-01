@@ -92,6 +92,61 @@ fn verify_steps(db: &Connection, audit: &mut Value) -> Result<()> {
     Ok(())
 }
 
+// An acknowledged handoff stays on the original ticket even if the same
+// operation now has another manager attempt or a direct replacement.
+fn handoff_matches(
+    r: &Value,
+    body: &Value,
+    decision: &Value,
+    attempt: &Value,
+    slot: Option<&Value>,
+) -> bool {
+    let effect = &body["effect"];
+    if body["manager_attempt"].is_null() {
+        return r["tool"] == "chat_goal" && r["assignment"].is_null() && attempt["current"] == 1;
+    }
+    if body["manager_attempt"] != attempt["attempt"]
+        || effect["attempt"] != attempt["attempt"]
+        || effect["manager_state"] != "reserved"
+        || attempt["uid"] != r["uid"]
+    {
+        return false;
+    }
+    if r["assignment"].is_null() {
+        return r["tool"] == "chat_goal" && attempt["current"] == 1;
+    }
+    let fmt = crate::secretary::ASSIGNMENT_REVIEW_FORMAT;
+    if r["tool"] != "assignment_create"
+        || effect["assignment_format"] != fmt
+        || decision["presented_format"] != fmt
+        || decision["review_id"] != r["review"]
+        || effect["assignment_ref"] != r["assignment"]
+        || effect["assignment_revision"] != r["assignment_revision"]
+        || r["review"]
+            != crate::store::sha256_hex(
+                &json!([r["operation"], effect, body["limits"]]).to_string(),
+            )
+    {
+        return false;
+    }
+    let Some(s) = slot else {
+        return false;
+    };
+    if attempt["current"] == 1 && attempt["prior_protocol"].is_null() {
+        return s["assignment"] == r["assignment"]
+            && s["revision"] == r["assignment_revision"]
+            && s["reviewed"] == 1;
+    }
+    attempt["state"] == "cancelled"
+        && attempt["prior_protocol"] == 3
+        && attempt["prior_assignment"] == r["assignment"]
+        && attempt["prior_uid"] == r["uid"]
+        && attempt["prior_reviewed"] == 1
+        && attempt["prior_revision"] == r["assignment_revision"]
+        && matches!((attempt["prior_revision"].as_i64(),s["revision"].as_i64()),
+            (Some(old),Some(next)) if old>0 && old<next)
+}
+
 // A plan can be closed while the action it authorized is still pending.
 // A supplementary consent has no order of its own. A goal approval can
 // instead carry the actual creation receipt, including the new order state.
@@ -102,6 +157,15 @@ fn verify_outcomes(db: &Connection, audit: &mut Value) -> Result<()> {
         .filter(|a| a["current"] == 1)
         .map(|a| Ok(((key(a, "operation")?, key(a, "action")?), a)))
         .collect::<Result<BTreeMap<_, _>>>()?;
+    let managers = list(audit, "attempts")
+        .iter()
+        .filter(|a| a["action"] == "manager")
+        .map(|a| Ok(((key(a, "operation")?, key(a, "attempt")?), a)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let slots = list(audit, "slots")
+        .iter()
+        .filter_map(|s| s["operation"].as_str().map(|op| (op, s)))
+        .collect::<BTreeMap<_, _>>();
     for r in approvals.as_array_mut().into_iter().flatten() {
         if r["state"] != "done"
             || r["decision"] != "approve"
@@ -148,7 +212,10 @@ fn verify_outcomes(db: &Connection, audit: &mut Value) -> Result<()> {
             && effect["action"] == "create"
             && body["dispatch_protocol"] == 2
         {
-            let manager = attempts.get(&(op, "manager"));
+            let manager = match body["manager_attempt"].as_str() {
+                Some(id) => managers.get(&(op, id)),
+                None => attempts.get(&(op, "manager")),
+            };
             let root = attempts.get(&(op, "root"));
             receipt["operation_id"] == op
                 && !op.is_empty()
@@ -157,9 +224,7 @@ fn verify_outcomes(db: &Connection, audit: &mut Value) -> Result<()> {
                         r["direct"] != 1
                             && receipt["goal"].is_null()
                             && manager.is_some_and(|m| {
-                                body["manager_attempt"].is_null()
-                                    || (effect["manager_state"] == "reserved"
-                                        && body["manager_attempt"] == m["attempt"])
+                                handoff_matches(r, &body, &decision, m, slots.get(op).copied())
                             })
                     }
                     Some("blocked") => {
