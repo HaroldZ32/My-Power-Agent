@@ -5,6 +5,7 @@ use std::cmp::Reverse;
 mod appointments;
 mod edit;
 mod history;
+pub(super) use appointments::on_demand_appointment;
 pub(super) use edit::check_appointment;
 pub(super) use history::Assignment;
 

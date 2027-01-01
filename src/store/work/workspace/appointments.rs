@@ -1,5 +1,24 @@
 use super::*;
 
+// Keep the appointment key identical across the People view and reviewed
+// model changes. Legacy boards may have no stored appointment identifier.
+pub(in crate::store::work) fn on_demand_appointment(
+    project: &str,
+    instance: &str,
+    version: u64,
+    id: &str,
+    identity: &str,
+    role: &str,
+    appointment: Option<&str>,
+) -> Value {
+    let appointment = appointment
+        .map(str::to_owned)
+        .unwrap_or_else(|| sha256_hex(&format!("legacy:{instance}:{id}")));
+    json!({"project":project,"instance":instance,"version":version,
+        "agent_id":id,"person_id":id,"identity":identity,
+        "mode":"on_demand","role":role,"appointment":appointment})
+}
+
 pub(super) struct Project {
     pub project: String,
     pub instance: String,
@@ -155,11 +174,24 @@ pub(super) fn load(
                 .pending_runtimes
                 .get(id)
                 .map(|seat| runtime(&json!(seat), &Value::Null));
-            person.appointments.push(json!({"project":p.project,"instance":p.instance,
-                "agent_id":id,"person_id":id,"identity":person.identity,"status":p.status,
-                "mode":"on_demand","role":if p.board.leader(id){"leader"}else{"member"},
-                "version":p.board.version,"appointment":p.board.appointments.get(id).cloned().unwrap_or_else(||sha256_hex(&format!("legacy:{}:{id}",p.instance))),
-                "runtime":runtime(&json!(seat),&observation),"pending":pending,"after_run":p.board.pending_after.get(id)}));
+            let mut appointment = on_demand_appointment(
+                &p.project,
+                &p.instance,
+                p.board.version,
+                id,
+                &person.identity,
+                if p.board.leader(id) {
+                    "leader"
+                } else {
+                    "member"
+                },
+                p.board.appointments.get(id).map(String::as_str),
+            );
+            appointment["status"] = json!(p.status);
+            appointment["runtime"] = runtime(&json!(seat), &observation);
+            appointment["pending"] = json!(pending);
+            appointment["after_run"] = json!(p.board.pending_after.get(id));
+            person.appointments.push(appointment);
         }
     }
     if q.instance.is_none() {
