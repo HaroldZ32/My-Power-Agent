@@ -272,7 +272,7 @@ pub(super) fn assistant(
         {
             // Only a verified newly returned finding is useful to the parent.
             // A fresh ticket, a request replay or an interrupted answer is not.
-            liveness::checkpoint(db, run, answer)?;
+            liveness::assistant_checkpoint(db, run, answer)?;
             receipt["status"] = json!("completed");
             scope["answer"] = r["answer"].clone();
         } else {

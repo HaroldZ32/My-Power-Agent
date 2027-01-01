@@ -206,6 +206,14 @@ pub(super) fn history(db: &Connection, p: &ProjectRecord, req: &Value) -> Result
         "SELECT w.rowid,w.id,w.owner,w.order_id,w.started_ms,w.ended_ms,e.claim,json_remove(e.host,'$._group'),e.session,e.mcp_protocol,
             (SELECT json_object('state',a.state,'started_ms',a.started_ms,
               'heartbeat_ms',a.heartbeat_ms,'progress_ms',a.progress_ms,'waiting_for',a.waiting_for,
+              'last_report_ms',(SELECT i.created_ms FROM work_interactions i
+                WHERE i.run=a.run AND i.kind='progress' ORDER BY i.rowid DESC LIMIT 1),
+              'last_active_command_ms',coalesce(e.host->>'last_active_command_ms',
+                CASE WHEN a.waiting_for='active_command' THEN a.heartbeat_ms END),
+              'checkpoint_kind',CASE
+                WHEN a.checkpoint GLOB 'tool:*' THEN 'tool'
+                WHEN a.checkpoint GLOB 'assistant:*' THEN 'assistant'
+                WHEN a.checkpoint IS NOT NULL THEN 'legacy' END,
               'diagnostic',CASE WHEN a.ended_ms IS NULL AND a.waiting_for='active_command'
                 AND a.heartbeat_ms-coalesce(a.progress_ms,a.started_ms)>=?5 THEN 'active_command_without_checkpoint' END,
               'ended_ms',a.ended_ms,'retry_ms',a.retry_ms) FROM order_attempts a WHERE a.run=w.id)

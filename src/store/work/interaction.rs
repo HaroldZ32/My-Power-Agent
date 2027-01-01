@@ -304,7 +304,18 @@ pub(super) fn handle(
         if text.len() > 2048 {
             return invalid("progress_too_long");
         }
-        liveness::checkpoint(&tx, run, text)?;
+        // A report belongs to the interaction ledger. A new request ID or
+        // different prose cannot establish progress or clear a CPU alert.
+        if text.trim().is_empty() {
+            return invalid("missing_work_checkpoint");
+        }
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM order_attempts WHERE run=? AND ended_ms IS NULL)",
+            [run],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return conflict("stale_order_attempt");
+        }
         receipt["status"] = json!("recorded");
         receipt["text"] = json!(text);
         json!({"text":text})

@@ -65,8 +65,16 @@ fn v20_many_distinct_checkpoints_and_no_stale_tool_or_heartbeat_after_completion
             "recorded"
         );
     }
+    assert!(internal(&mut s, observation(&job, U::Probe(false))).is_null());
+    for n in 0..259 {
+        internal(
+            &mut s,
+            observation(&job, U::Evidence(format!("sample-{n}"))),
+        );
+    }
     let key = internal(&mut s, observation(&job, U::Probe(false)));
     assert!(key.is_string());
+    internal(&mut s, observation(&job, U::Evidence("sample-1".into())));
     progress(&mut s, &job, 260, " batch     1 ").unwrap();
     assert_eq!(internal(&mut s, observation(&job, U::Probe(false))), key);
     assert!(internal(&mut s, W::Next).is_null());
@@ -76,6 +84,9 @@ fn v20_many_distinct_checkpoints_and_no_stale_tool_or_heartbeat_after_completion
         json!({"action":"run.history","run":job["run"]}),
     );
     assert_eq!(report["items"][0]["attempt"]["state"], "running");
+    assert_eq!(report["items"][0]["attempt"]["checkpoint_kind"], "tool");
+    assert!(report["items"][0]["attempt"]["last_report_ms"].is_i64());
+    assert!(!report.to_string().contains("batch 1"));
     assert!(!report.to_string().contains("host_group"));
     complete(
         &mut s,
@@ -118,6 +129,12 @@ fn v20_active_command_diagnostics_do_not_advance_or_terminate_the_order() {
     assert!(before["progress_ms"].is_null() && before["ended_ms"].is_null());
     assert!(internal(&mut s, W::Next).is_null());
     progress(&mut s, &job, 1, "verified test group completed").unwrap();
+    let reported = health(&mut s);
+    assert_eq!(reported["diagnostic"], before["diagnostic"]);
+    assert!(reported["progress_ms"].is_null());
+    assert!(reported["last_report_ms"].is_i64());
+    assert_eq!(reported["last_active_command_ms"], before["heartbeat_ms"]);
+    internal(&mut s, observation(&job, U::Evidence("native-test".into())));
     let after = health(&mut s);
     assert!(after["diagnostic"].is_null() && after["progress_ms"].is_i64());
 }
