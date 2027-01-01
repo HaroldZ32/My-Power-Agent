@@ -46,6 +46,10 @@ impl Cursor {
 }
 
 fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
+    Ok(project_with_step(db, r, detail)?.0)
+}
+
+fn project_with_step(db: &Connection, r: &Record, detail: bool) -> Result<(Value, Step)> {
     let f = r.facts(db)?;
     let next = decide::decide(&f);
     let state = match next {
@@ -151,7 +155,7 @@ fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
         entry["sources"] = json!(r.sources);
         entry["sources_ready"] = json!(f.sources_ready);
     }
-    Ok(entry)
+    Ok((entry, next))
 }
 
 fn opt(args: &Value, key: &str) -> Result<Option<String>> {

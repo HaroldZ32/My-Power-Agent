@@ -66,7 +66,7 @@ fn project_row(
     if !r.visible(db, audience)? {
         return Ok(None);
     }
-    let base = project(db, &r, false)?;
+    let (base, next) = project_with_step(db, &r, false)?;
     if base["authorized"] != true {
         return Ok(None);
     }
@@ -83,6 +83,12 @@ fn project_row(
         .as_str()
         .or_else(|| base["state"].as_str())
         .unwrap_or("unverified");
+    // The secretary's registration receipt also covers the short wait
+    // before the consumer reserves a manager. Only record-only work is done.
+    let state = match (state, next) {
+        ("registered", Step::ReserveManager) => "dispatch_queued",
+        _ => state,
+    };
     let unknown = execution["needs_reconciliation"] == true || state == "reconcile";
     let verified = r.order.is_some() && state != "unverified";
     let intervention = r.order.is_none()

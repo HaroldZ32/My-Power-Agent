@@ -15,6 +15,41 @@ fn page(s: &mut Store) -> Value {
 }
 
 #[test]
+fn assignment_matters_registration_distinguishes_record_from_dispatch_queue() {
+    let (mut s, t) = lab(true, false);
+    let task = create(&mut s, &t, 1, false);
+    let active = s
+        .secretary(&json!({"action":"personal.matters","lane":"active"}))
+        .unwrap()
+        .value;
+    assert_eq!(active["counts"]["active"], 1, "{active}");
+    assert_eq!(active["counts"]["closed"], 0);
+    assert_eq!(active["items"][0]["assignment_ref"], task["assignment_ref"]);
+    assert_eq!(active["items"][0]["state"], "dispatch_queued");
+    assert_eq!(active["items"][0]["handler"], "intake");
+    let t = next(&mut s, &t);
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let mut req = dispatch_v2::tool(
+        &t,
+        &json!({"item":1,"goal":mint_random_hex(10).unwrap(),
+        "project_ref":uid,"intent":"record","constraints":{"work_kind":"read_only"}}),
+    );
+    req["tool"] = json!("assignment_create");
+    let record = s.secretary(&req).unwrap().value;
+    let closed = s
+        .secretary(&json!({"action":"personal.matters","lane":"closed"}))
+        .unwrap()
+        .value;
+    assert_eq!(closed["counts"]["closed"], 1, "{closed}");
+    assert_eq!(
+        closed["items"][0]["assignment_ref"],
+        record["assignment_ref"]
+    );
+    assert_eq!(closed["items"][0]["state"], "registered");
+    assert!(closed["items"][0]["handler"].is_null());
+}
+
+#[test]
 fn assignment_matters_page_is_private_and_scoped_before_counts() {
     let (mut s, mut t) = lab(false, false);
     let mut refs = vec![];
