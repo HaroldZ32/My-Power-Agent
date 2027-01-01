@@ -208,8 +208,8 @@ impl Op {
     fn prompt(self) -> Option<&'static str> {
         match self {
             Self::Personal(personal::Operation::Source) => Some(tr(
-                "Local directory · absolute path",
-                "本机目录 · 填写绝对路径",
+                "Local source or delivery destination · absolute path",
+                "本机来源或交付位置 · 填写绝对路径",
             )),
             Self::Assist(step) => step.prompt(),
             Self::DraftReceipt => Some(tr("Original draft request number", "原拟办请求号")),

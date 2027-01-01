@@ -610,7 +610,7 @@ pub fn personal_chat_tools(
             ));
             available.push(mcp_tool(
                 "chat_delivery",
-                "Propose delivery of a verified, accepted version. publish proposes an archive or directory (output = 1-based user path) or a git/github branch from an approved mapping. Git destinations first require user approval for registration and inspection, then publication. prepare registers only. revise replaces a specified delivery. cancel stops unissued work. revoke withdraws the grant without undoing issued work. reassign requires person (project seat) and invalidates the old grant. retry immediately retries a FAILED step with a live grant, preserving a completed push. For ISSUED or UNCERTAIN use reconcile to check a missing receipt without publishing. Never merge or deploy. Select existing orders by delivery. No credentials, paths, remote URLs, commits or approval flags.",
+                "Propose delivery of a verified, accepted version. publish proposes an archive or directory (output selects a local attachment, never a path in chat) or a git/github branch from an approved mapping. Git destinations first require user approval for registration and inspection, then publication. prepare registers only. revise replaces a specified delivery. cancel stops unissued work. revoke withdraws the grant without undoing issued work. reassign requires person (project seat) and invalidates the old grant. retry immediately retries a FAILED step with a live grant, preserving a completed push. For ISSUED or UNCERTAIN use reconcile to check a missing receipt without publishing. Never merge or deploy. Select existing orders by delivery. No credentials, paths, remote URLs, commits or approval flags.",
                 &["action"],
                 json!({
                     "action":{"type":"string","enum":["prepare","publish","cancel","revise","reconcile","retry","reassign","revoke"]},
@@ -619,7 +619,8 @@ pub fn personal_chat_tools(
                     "method":{"type":"string","enum":["archive","directory","git","github"]},
                     "goal":{"type":"string"},
                     "delivery":{"type":"string"},
-                    "output":{"type":"integer","minimum":1,"maximum":32},
+                    "output":{"type":"integer","minimum":1,"maximum":32,
+                        "description":"Directory or archive destination. One-based index into this turn's local attachments (local_source_count). An absent count means zero. If the user specifies a destination without attaching it, explain how to select it privately with Add local source. Never ask for a path in chat or substitute a default. Without an attachment, omit output only to propose a default location for review."},
                     "source":{"type":"integer","minimum":1,"maximum":8},
                     "base":{"type":"string"},
                     "branch":{"type":"string"},
