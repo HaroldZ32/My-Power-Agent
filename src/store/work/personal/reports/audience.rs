@@ -36,16 +36,8 @@ pub(super) enum Route {
     Secretary,
 }
 
-/// Missing authorization withholds the entire report.
-pub(super) fn access(
-    db: &Connection,
-    uid: &str,
-    p: &ProjectRecord,
-    root: &str,
-    board: &Board,
-) -> Result<Option<Route>> {
-    let project = p.name.as_str();
-    let origin = db
+fn source(db: &Connection, uid: &str, root: &str) -> Result<Option<Source>> {
+    Ok(db
         .query_row(
             "SELECT d.intent,d.source,s.issuer,s.device,s.request,s.audience,s.session,d.constraints_json
          FROM order_dispatch d LEFT JOIN dispatch_sources s ON d.source=s.id
@@ -64,7 +56,42 @@ pub(super) fn access(
                 })
             },
         )
-        .optional()?;
+        .optional()?)
+}
+
+pub(super) fn assigned(
+    db: &Connection,
+    uid: &str,
+    project: &str,
+    root: &str,
+    id: &str,
+    audience: &str,
+) -> Result<bool> {
+    let Some(origin) = source(db, uid, root)? else {
+        return Ok(false);
+    };
+    if matches!(origin.intent.as_str(), "historical" | "reconcile")
+        || origin.issuer.as_deref() != Some("0")
+        || origin.device.as_deref() != Some("local")
+        || origin.audience.as_deref() != Some(audience)
+        || origin.limits["dispatch_protocol"] != 3
+        || origin.limits["assignment_ref"] != id
+    {
+        return Ok(false);
+    }
+    structured::item(db, uid, project, root, &origin)
+}
+
+/// Missing authorization withholds the entire report.
+pub(super) fn access(
+    db: &Connection,
+    uid: &str,
+    p: &ProjectRecord,
+    root: &str,
+    board: &Board,
+) -> Result<Option<Route>> {
+    let project = p.name.as_str();
+    let origin = source(db, uid, root)?;
     if origin
         .as_ref()
         .is_some_and(|d| matches!(d.intent.as_str(), "historical" | "reconcile"))

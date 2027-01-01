@@ -6,6 +6,7 @@ use crate::store::dispatch::OrderEvent;
 
 mod audience;
 mod delivery;
+pub(in crate::store::work) mod origin;
 mod references;
 pub(super) use references::{by_reference, references};
 mod parked;
@@ -153,6 +154,7 @@ pub(in crate::store::work) fn changes(
     let current = facts(after);
     let mut refresh = false;
     for prev in old.difference(&current) {
+        origin::retire(db, uid, prev)?;
         let status = match after
             .orders
             .iter()
@@ -210,6 +212,7 @@ impl Fact {
             audience: USER,
         }
         .enqueue(db)?;
+        origin::queue(db, uid, self)?;
         Ok(())
     }
 }
@@ -223,7 +226,7 @@ struct Event {
 }
 
 const SELECT_EVENT: &str =
-    "SELECT seq,uid,order_id,kind,object,version,state,visible_ref FROM order_events";
+    "SELECT seq,uid,order_id,kind,object,version,state,visible_ref,created_ms FROM order_events";
 
 fn event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Event> {
     Ok(Event {

@@ -10,6 +10,7 @@ mod command;
 pub(super) mod creation;
 mod decide;
 mod facts;
+pub(super) mod inbox;
 pub(super) mod issuance;
 mod node;
 mod outbox;
