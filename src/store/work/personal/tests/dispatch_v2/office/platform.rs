@@ -227,6 +227,26 @@ fn platform_seats_partial_issuance_repreview_reuses_verified_steps() {
     let stale = s.secretary(&run).unwrap().value;
     assert_eq!(stale["state"], "obsolete", "{stale}");
     assert_eq!(stale["completed"][0]["request"], q["id"]);
+    let audit = |s: &Store| {
+        let copy = crate::storage::StorageGuard::test_inventory_copy(&s.db);
+        let decision = copy["decisions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["operation"] == q["operation_id"])
+            .unwrap();
+        let original = copy["reviews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["request"] == q["id"])
+            .unwrap();
+        (
+            decision["disposition"].clone(),
+            original["accounted_by"].clone(),
+        )
+    };
+    assert_eq!(audit(&s).0["status"], "reconcile");
     let repreview = control(&s, &t, "repreview");
     let r = s.secretary(&repreview).unwrap().value;
     assert_eq!(r["state"], "queued", "{r}");
@@ -241,6 +261,7 @@ fn platform_seats_partial_issuance_repreview_reuses_verified_steps() {
     assert_eq!(fresh["kind"], "plan");
     assert_ne!(fresh["review_id"], q["review_id"]);
     assert_eq!(fresh["completed"][0]["request"], q["id"]);
+    assert_eq!(audit(&s).0["status"], "reconcile");
     assert!(s.secretary(&run).is_err());
     assert_eq!(
         requests::get(&s.db, field(&q, "id").unwrap()).unwrap()["receipt"],
@@ -256,6 +277,19 @@ fn platform_seats_partial_issuance_repreview_reuses_verified_steps() {
     assert_eq!(done["completed"][1]["request"], fresh["id"]);
     assert_eq!(count(&s.db, "chat_plan_steps"), 2);
     database::staffing::verify(&s.db, 60).unwrap();
+    let (closed, replacement) = audit(&s);
+    assert_eq!(closed["status"], "receipt_only", "{closed}");
+    assert_eq!(replacement, fresh["id"]);
+    assert_eq!(count(&s.db, "chat_plan_steps"), 2);
+    // The replacement can no longer attest to the first step.
+    s.db.execute(
+        "UPDATE chat_requests SET receipt=json_remove(receipt,'$.completed[0]') WHERE id=?",
+        [fresh["id"].as_str().unwrap()],
+    )
+    .unwrap();
+    let (blocked, replacement) = audit(&s);
+    assert_eq!(blocked["status"], "reconcile");
+    assert!(replacement.is_null());
 }
 
 #[test]

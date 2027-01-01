@@ -142,6 +142,14 @@ fn assignment_two_existing_items_share_a_source_but_each_manager_reply_issues_on
     }
 }
 
+fn disposition(s: &Store, rec: &Value) -> Value {
+    let audit = crate::storage::StorageGuard::test_inventory_copy(&s.db);
+    let decisions = audit["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["operation"], rec["operation_id"]);
+    decisions[0]["disposition"].clone()
+}
+
 #[test]
 fn assignment_revisions_retire_known_attempts_and_freeze_unknown_results() {
     for mode in ["withdraw", "revise", "unknown", "recorded", "reserved"] {
@@ -162,6 +170,7 @@ fn assignment_revisions_retire_known_attempts_and_freeze_unknown_results() {
             );
             assert!(!advance(&mut s));
             assert_eq!(orders(&s), 0);
+            assert_eq!(disposition(&s, &rec)["status"], "reconcile");
             verify(&s);
             continue;
         }
@@ -176,6 +185,7 @@ fn assignment_revisions_retire_known_attempts_and_freeze_unknown_results() {
         assert_eq!(advance(&mut s), mode != "withdraw");
         assert_eq!(orders(&s), 0);
         if mode != "withdraw" {
+            assert_eq!(disposition(&s, &rec)["status"], "continue_or_withdraw");
             let new = ticket(&mut s);
             assert_ne!(old["attempt"], new["attempt"]);
             assert_eq!(new["assignment_revision"], 2);
@@ -187,6 +197,9 @@ fn assignment_revisions_retire_known_attempts_and_freeze_unknown_results() {
             tool(&mut s, &new, "manager_submit", &submit(&new)).unwrap();
             phase(&mut s, "finish", &new).unwrap();
             assert_eq!(orders(&s), 1);
+            assert_eq!(disposition(&s, &rec)["reason"], "issued_root");
+        } else {
+            assert_eq!(disposition(&s, &rec)["reason"], "withdrawn");
         }
         verify(&s);
     }
@@ -195,6 +208,110 @@ fn assignment_revisions_retire_known_attempts_and_freeze_unknown_results() {
 fn approval(q: &Value) -> Value {
     json!({"action":"personal.decide","decision":"approve","id":q["id"],"revision":q["revision"],
        "review_id":q["review_id"],"presented_format":q["effect"]["assignment_format"]})
+}
+
+#[test]
+fn assignment_inventory_keeps_a_paused_revision_open_after_revocation() {
+    let (mut s, t) = lab(true, true);
+    let rec = create(&mut s, &t, 1, true);
+    assert!(advance(&mut s));
+    let original = review_card(&s);
+    let toggle = |s: &mut Store, turn: &Value, r: &Value, paused: bool| {
+        let mut req = dispatch_v2::tool(
+            turn,
+            &json!({"item":1,"assignment_ref":r["assignment_ref"],"expected_revision":r["revision"],
+                "changes":{"paused":paused}}),
+        );
+        req["tool"] = json!("assignment_revise");
+        s.secretary(&req).unwrap().value
+    };
+    let later = next(&mut s, &t);
+    let paused = toggle(&mut s, &later, &rec, true);
+    assert_eq!(paused["revision"], 2);
+    assert!(!advance(&mut s));
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM chat_requests WHERE state='revoked'"
+        ),
+        1
+    );
+    assert!(s.secretary(&approval(&original)).is_err());
+    let decision = disposition(&s, &rec);
+    assert_eq!(decision["status"], "continue_or_withdraw", "{decision}");
+    assert_eq!(decision["reason"], "paused");
+    assert_eq!(orders(&s), 0);
+
+    let last = next(&mut s, &later);
+    let resumed = toggle(&mut s, &last, &paused, false);
+    assert_eq!(resumed["revision"], 3);
+    assert_eq!(disposition(&s, &rec)["status"], "continue_or_withdraw");
+    assert!(advance(&mut s));
+    let replacement = review_card(&s);
+    assert_ne!(replacement["id"], original["id"]);
+    assert!(s.secretary(&approval(&original)).is_err());
+    assert_eq!(review_card(&s)["id"], replacement["id"]);
+    let decision = disposition(&s, &rec);
+    assert_eq!(decision["status"], "continue_or_withdraw");
+    assert_eq!(decision["reason"], "unfinished_reservation");
+    assert_eq!(orders(&s), 0);
+    s.secretary(&approval(&replacement)).unwrap();
+    let new = ticket(&mut s);
+    tool(&mut s, &new, "manager_submit", &submit(&new)).unwrap();
+    phase(&mut s, "finish", &new).unwrap();
+    assert_eq!(orders(&s), 1);
+    verify(&s);
+    assert_eq!(disposition(&s, &rec)["reason"], "issued_root");
+}
+
+#[test]
+fn assignment_inventory_binds_an_approved_handoff_to_its_archived_revision() {
+    let (mut s, t) = lab(true, true);
+    let rec = create(&mut s, &t, 1, true);
+    assert!(advance(&mut s));
+    let original = review_card(&s);
+    let result = s.secretary(&approval(&original)).unwrap().value;
+    assert_eq!(result["state"], "dispatched_to_manager");
+    let later = next(&mut s, &t);
+    let changed = edit(&mut s, &later, &rec, false).unwrap();
+    assert_eq!(changed["revision"], 2);
+    assert_eq!(changed["operation_id"], rec["operation_id"]);
+    assert!(advance(&mut s));
+    assert_eq!(disposition(&s, &rec)["status"], "continue_or_withdraw");
+    let replacement = review_card(&s);
+    assert_ne!(replacement["manager_attempt"], original["manager_attempt"]);
+    s.secretary(&approval(&replacement)).unwrap();
+    let new = ticket(&mut s);
+    tool(&mut s, &new, "manager_submit", &submit(&new)).unwrap();
+    phase(&mut s, "finish", &new).unwrap();
+    assert_eq!(orders(&s), 1);
+    verify(&s);
+    assert_eq!(disposition(&s, &rec)["reason"], "issued_root");
+
+    let replace_attempt = |t: &Value| {
+        assert_eq!(
+            s.db.execute(
+                "UPDATE chat_requests SET body=json_set(body,'$.manager_attempt',?1) WHERE id=?2",
+                params![t["manager_attempt"].as_str(), original["id"].as_str()]
+            )
+            .unwrap(),
+            1
+        );
+    };
+    replace_attempt(&replacement);
+    assert_eq!(disposition(&s, &rec)["reason"], "receipt_mismatch");
+    replace_attempt(&original);
+    assert_eq!(disposition(&s, &rec)["reason"], "issued_root");
+
+    // Removing the original approval from the archived constraints cannot
+    // be repaired by another approved attempt on this operation.
+    s.db.execute(
+        "UPDATE dispatch_attempts SET receipt=json_remove(receipt,'$.prior_constraints.reviewed')
+        WHERE action='manager' AND attempt=?",
+        [original["manager_attempt"].as_str().unwrap()],
+    )
+    .unwrap();
+    assert_eq!(disposition(&s, &rec)["reason"], "receipt_mismatch");
 }
 
 #[test]
@@ -251,6 +368,7 @@ fn assignment_review_is_bound_to_one_attempt_and_the_actual_effect() {
                 assert_eq!(s.secretary(&request).unwrap().value["replay"], true);
                 if mode == "before" {
                     assert_eq!(result["state"], "dispatched_to_manager");
+                    assert_eq!(disposition(&s, &rec)["status"], "continue_or_withdraw");
                     let ticket = ticket(&mut s);
                     let mut advice = submit(&ticket);
                     advice["recommendation"] = json!("needs_review");
@@ -265,6 +383,9 @@ fn assignment_review_is_bound_to_one_attempt_and_the_actual_effect() {
             i64::from(matches!(mode, "before" | "manager")),
             "{mode}"
         );
+        if matches!(mode, "before" | "manager") {
+            assert_eq!(disposition(&s, &rec)["reason"], "issued_root");
+        }
         verify(&s);
     }
 }
@@ -683,6 +804,13 @@ fn assignment_direct_office_vacant_and_explicit_bypass_issue_only_after_exact_re
         assert_eq!(count(&s, "SELECT count(*) FROM chat_requests"), 1);
         assert_eq!(view(&mut s, &rec)["state"], "issued");
         verify(&s);
+        assert_eq!(disposition(&s, &rec)["reason"], "issued_root");
+        s.db.execute(
+            "UPDATE chat_requests SET receipt=json_set(receipt,'$.state','execution_authorized')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(disposition(&s, &rec)["reason"], "direct_approval_mismatch");
     }
 }
 
@@ -913,6 +1041,12 @@ fn assignment_direct_dependencies_recheck_the_approved_item_on_every_wake() {
             assert_eq!(count(&s, "SELECT count(*) FROM dispatch_actions"), 2);
         }
         verify(&s);
+        let inventory = crate::storage::StorageGuard::test_inventory_copy(&s.db);
+        let rows = inventory["decisions"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row["disposition"]["reason"], "issued_root");
+        }
     }
 }
 

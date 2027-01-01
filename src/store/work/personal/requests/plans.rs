@@ -87,6 +87,18 @@ fn summary(db: &Connection, id: &str) -> Result<Vec<Value>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+impl Store {
+    /// Compare against the same ordered facts used when publishing a plan.
+    /// A staffing re-preview may refer to steps on an earlier, obsolete card.
+    pub(crate) fn plan_steps_match(db: &Connection, id: &str, completed: &Value) -> Result<bool> {
+        match summary(db, id) {
+            Ok(steps) => Ok(completed.as_array() == Some(&steps)),
+            Err(e @ Error::Storage(_)) => Err(e),
+            Err(_) => Ok(false),
+        }
+    }
+}
+
 enum Preview {
     Plan(Value),
     Inspect(Value),

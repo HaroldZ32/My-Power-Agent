@@ -1,5 +1,6 @@
 //! Exclusive startup and offline inspection of the mailbox, workspaces and MemOS.
 //! The inspection phase must not initialize schemas or trigger Run recovery.
+mod assignments;
 pub mod backup;
 pub(crate) mod database;
 pub mod maintenance;

@@ -258,7 +258,31 @@ def inventory(report, boards, orders, limited):
     return data
 
 
-def rehearse(version, old, candidate, experiment, fresh, target):
+def verify_inventory(lab, candidate, path, boards):
+    """Inspect the original instance/order pairs, including pre-dispatch boards."""
+    prior = lab.root
+    before = digest(path)
+    try:
+        lab.roots(path.parent.parent)
+        assert lab.mailbox == path
+        report = lab.doctor(candidate, "--assignments")
+        assert report == lab.doctor(candidate, "--assignments")
+    finally:
+        lab.roots(prior)
+    assert digest(path) == before
+    expected = {(b["instance"], order["id"]) for b in boards.values() for order in b["orders"]}
+    actual = [(order["uid"], order["order_id"]) for order in report["orders"]]
+    assert len(actual) == len(expected) and set(actual) == expected
+    # This fixture uses direct board controls, never a dispatch source. A
+    # backfill may add order_dispatch rows but cannot infer any delegation.
+    exceptions = [(r["uid"], r["order_id"]) for r in report["without_operation"]
+                  if r["entry"] == "root" and r["disposition"]["status"] == "unlinked"]
+    assert len(exceptions) == len(expected) and set(exceptions) == expected
+    assert not report["assignments"] and not report["attempts"] and not report["runs"]
+    assert not any(row["disposition"]["reason"] == "issued_root" for row in report["decisions"])
+
+
+def rehearse(version, old, candidate, experiment, fresh, target, audit):
     old_binary = old / "agent-channel"
     binary = candidate / "agent-channel"
     with tempfile.TemporaryDirectory(prefix="v25-") as tmp:
@@ -276,6 +300,8 @@ def rehearse(version, old, candidate, experiment, fresh, target):
         check = lab.storage(binary)
         assert not check["writable"] and check["maintenance"]["phase"] == "paused"
         inventory(check, boards, orders, grant)
+        if audit:
+            verify_inventory(lab, candidate, lab.mailbox, boards)
         assert digest(lab.mailbox) == before
         assert lab.doctor(old, "--resume", pause["id"])["writable"]
         assert lab.storage(binary)["writable"]
@@ -284,6 +310,8 @@ def rehearse(version, old, candidate, experiment, fresh, target):
         updated = lab.storage(binary, "storage-migrate")
         assert writer(lab.mailbox) == target
         inventory(updated, boards, orders, grant)
+        if audit:
+            verify_inventory(lab, candidate, lab.mailbox, boards)
         verify_records(lab.mailbox, boards)
         same_schema(lab.mailbox, fresh)
         assert lab.storage(binary, "storage-migrate")["counts"] == updated["counts"]
@@ -325,12 +353,16 @@ def rehearse(version, old, candidate, experiment, fresh, target):
                 ]
         current = restore(lab, candidate, current_copy, sha, lab.home / "current", target, updated_boards)
         same_schema(current, fresh)
+        if audit:
+            verify_inventory(lab, candidate, current, updated_boards)
         restore(lab, old, bundle, checksum, lab.home / "rollback", version, boards)
         path = restore(lab, candidate, bundle, checksum, lab.home / "forward", target, boards)
         same_schema(path, fresh)
+        if audit:
+            verify_inventory(lab, candidate, path, boards)
         print(json.dumps(dict(writer=version, orders=sum(len(v["orders"]) for v in boards.values()),
                               projects=len(boards), legacy_grant=bool(grant), upgrade=target,
-                              historical_runs=0, interrupted=(version == 57), rollback=version, isolated_restore=target, restored_current_orders=1 + sum(len(v["orders"]) for v in boards.values()))), flush=True)
+                              historical_runs=0, inventory_checks=4 if audit else 0, interrupted=(version == 57), rollback=version, isolated_restore=target, restored_current_orders=1 + sum(len(v["orders"]) for v in boards.values()))), flush=True)
 
 
 def main():
@@ -339,6 +371,8 @@ def main():
     parser.add_argument("--candidate", type=Path, required=True, help="Candidate binary directory")
     parser.add_argument("--candidate-writer", type=int, choices=(59, 60, 61, 62, 63), default=63)
     parser.add_argument("--experimental", type=Path, required=True, help="Writer 58 agent-channel binary")
+    parser.add_argument("--audit-assignments", action="store_true",
+                        help="Check the candidate's offline inventory before and after migration and restores")
     args = parser.parse_args()
     if not __debug__:
         parser.error("run with Python assertions enabled")
@@ -368,7 +402,7 @@ def main():
         refused(lab, candidate / "agent-channel")
         print(json.dumps(dict(writer=58, rejected_by=target)), flush=True)
     for version, bins in sorted(old.items()):
-        rehearse(version, bins, candidate, experiment, fresh, target)
+        rehearse(version, bins, candidate, experiment, fresh, target, args.audit_assignments)
 
 
 if __name__ == "__main__":
