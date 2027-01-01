@@ -202,6 +202,73 @@ fn manager_queue_never_applies_a_recorded_reply_after_revocation() {
 }
 
 #[test]
+fn assignment_inventory_verifies_manager_receipts_for_chat_and_workbench() {
+    for mode in ["chat", "workbench", "old_board_version"] {
+        let (s, op) = if mode == "chat" {
+            let (mut s, target) = reservation();
+            let ticket = phase(&mut s, "inspect", &target).unwrap()["ticket"].clone();
+            phase(&mut s, "send", &ticket).unwrap();
+            tool(&mut s, &ticket, "manager_submit", &submit(&ticket)).unwrap();
+            phase(&mut s, "finish", &ticket).unwrap();
+            (s, ticket["operation_id"].clone())
+        } else {
+            let (mut s, digest, input, _, card) = api_review(true, mode == "old_board_version");
+            let vote = api_approval(&input, &card);
+            let result = s.conversation(vote, Some(digest.as_str())).unwrap().value;
+            assert_eq!(result["status"], "done");
+            (s, card["operation_id"].clone())
+        };
+        let audit = || {
+            let inventory = crate::storage::StorageGuard::test_inventory_copy(&s.db);
+            inventory["decisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|d| d["operation"] == op)
+                .unwrap()["disposition"]
+                .clone()
+        };
+        assert_eq!(audit()["reason"], "issued_root", "{mode}");
+        let str_op = op.as_str().unwrap();
+        let receipt: String =
+            s.db.query_row(
+                "SELECT receipt FROM dispatch_attempts
+            WHERE operation=? AND action='manager' AND state='completed'",
+                [str_op],
+                |r| r.get(0),
+            )
+            .unwrap();
+        for field in [
+            "$.submission.operation_id",
+            "$.ticket.operation_id",
+            "$.ticket.attempt",
+            "$.ticket.appointment",
+            "$.ticket.epoch",
+            "$.ticket.manager",
+            "$.submission.assignee_ref",
+        ] {
+            assert_eq!(
+                s.db.execute(
+                    "UPDATE dispatch_attempts SET receipt=json_remove(?1,?2)
+                WHERE operation=?3 AND action='manager'",
+                    params![receipt, field, str_op]
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(
+                audit()["reason"],
+                "manager_receipt_mismatch",
+                "{mode} {field}"
+            );
+        }
+        s.db.execute("UPDATE dispatch_attempts SET receipt=json_set(?1,'$.submission.assignee_ref',?2,'$.ticket.assignee_ref',?2)
+            WHERE operation=?3 AND action='manager'",params![receipt,mint_random_hex(32).unwrap(),str_op]).unwrap();
+        assert_eq!(audit()["reason"], "manager_receipt_mismatch", "{mode}");
+    }
+}
+
+#[test]
 fn manager_queue_recovery_applies_saved_advice_once() {
     let (mut s, target) = reservation();
     let ticket = phase(&mut s, "inspect", &target).unwrap()["ticket"].clone();

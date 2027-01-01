@@ -1,4 +1,5 @@
 use super::*;
+use rusqlite::{params, OptionalExtension};
 
 // Each query has a fixed projection. In particular do not include user text,
 // file paths, login details, prompts, full payloads or host process handles.
@@ -36,6 +37,83 @@ fn mappings(db: &Connection) -> Result<Vec<Value>> {
     )
 }
 
+// Validate the sealed recipient and office without exposing the ticket,
+// submission or scope in the report. Project API replies can also use the
+// earlier board-version encoding, just like the interactive queue.
+fn manager_ticket(a: &Value, reply: &Value, limits: &Value) -> bool {
+    let t = &reply["ticket"];
+    let selected = &limits["resolved_assignee"];
+    let (agent, identity, term) = if selected.is_object() {
+        (
+            &selected["agent"],
+            &selected["identity"],
+            &selected["appointment"],
+        )
+    } else {
+        (
+            &limits["leader"],
+            &limits["leader_identity"],
+            &limits["appointment"],
+        )
+    };
+    let mut bound = json!([a["operation"], a["uid"], agent, t["identity"], term]);
+    if let Some(version) = t.get("board_version") {
+        if !version.is_u64() {
+            return false;
+        }
+        bound.as_array_mut().unwrap().push(version.clone());
+    }
+    t["operation_id"] == a["operation"]
+        && t["attempt"] == a["attempt"]
+        && t["manager"].is_string()
+        && t["manager"] == limits["manager"]
+        && t["epoch"].is_i64()
+        && t["epoch"] == limits["manager_epoch"]
+        && t["version"] == limits["manager_version"]
+        && t["agent"] == *agent
+        && agent.is_string()
+        && !term.is_null()
+        && t["appointment"] == *term
+        && t["identity"].is_string()
+        && (identity.is_null() || *identity == t["identity"])
+        && t["assignee_ref"] == crate::store::sha256_hex(&bound.to_string())
+        && matches!(
+            reply["submission"]["recommendation"].as_str(),
+            Some("as_requested" | "needs_review")
+        )
+}
+
+fn verify_managers(db: &Connection, audit: &mut Value) -> Result<()> {
+    for t in audit["attempts"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["action"] == "manager" && t["current"] == 1 && t["state"] == "completed")
+    {
+        let proof = db
+            .prepare_cached(
+                "SELECT t.receipt,i.constraints_json FROM dispatch_attempts t
+            JOIN dispatch_actions a USING(action,operation,attempt)
+            JOIN dispatch_items i USING(uid,source,slot)
+            WHERE t.action='manager' AND t.operation=? AND t.attempt=? AND t.receipt IS NOT NULL",
+            )?
+            .query_row(params![key(t, "operation")?, key(t, "attempt")?], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .optional()?;
+        let valid = match proof {
+            Some((receipt, limits)) => manager_ticket(
+                t,
+                &serde_json::from_str(&receipt)?,
+                &serde_json::from_str(&limits)?,
+            ),
+            None => false,
+        };
+        t["ticket_matches"] = json!(valid);
+    }
+    Ok(())
+}
+
 pub(super) fn facts(db: &Connection) -> Result<Value> {
     let mut audit = json!({});
     audit["operations"] = Value::Array(mappings(db)?);
@@ -65,6 +143,7 @@ pub(super) fn facts(db: &Connection) -> Result<Value> {
         'direct_request',i.constraints_json->>'$.direct_approval.id',
         'direct_revision',i.constraints_json->>'$.direct_approval.revision',
         'direct_review',i.constraints_json->>'$.direct_approval.review_id',
+        'manager_required',json_type(i.constraints_json,'$.manager')='text',
         'reviewed',i.constraints_json->>'reviewed',
         'same_constraints',i.constraints_json=o.constraints_json)
         FROM dispatch_items i LEFT JOIN order_dispatch o USING(uid,source,slot)
@@ -188,5 +267,6 @@ pub(super) fn facts(db: &Connection) -> Result<Value> {
             audit[key] = Value::Array(rows(db, table, sql)?);
         }
     }
+    verify_managers(db, &mut audit)?;
     Ok(audit)
 }

@@ -17,8 +17,38 @@ impl Evidence<'_> {
         {
             return Some(reconcile("dispatch", "mapping_mismatch"));
         }
-        // Direct dispatch has no manager ticket. When a manager was used,
-        // the root alone must not mask missing or mismatched evidence.
+        // Both protocol-2 channels and assignments use the same manager
+        // ticket. Direct issuance need not have a manager at all.
+        let manager = self
+            .attempts
+            .iter()
+            .copied()
+            .find(|t| t["action"] == "manager" && t["current"] == 1);
+        if self.slot.is_some_and(|s| {
+            s["order_id"].is_string()
+                && (s["manager_required"] == 1 || self.assignment.is_some() && s["direct"] != 1)
+        }) && manager.is_none_or(|t| t["state"] != "completed")
+        {
+            return Some(reconcile("dispatch", "missing_manager_receipt"));
+        }
+        if manager.is_some_and(|t| {
+            t["state"] == "completed"
+                && (t["ticket_matches"] != true
+                    || t["manager_operation"] != op
+                    || t["manager_attempt"] != t["attempt"]
+                    || t["same_assignee"] != 1
+                    || match self.assignment {
+                        Some(a) => {
+                            t["manager_assignment"] != a["assignment"]
+                                || t["manager_revision"] != a["revision"]
+                        }
+                        None => {
+                            !t["manager_assignment"].is_null() || !t["manager_revision"].is_null()
+                        }
+                    })
+        }) {
+            return Some(reconcile("dispatch", "manager_receipt_mismatch"));
+        }
         if let (Some(a), Some(s)) = (self.assignment, self.slot) {
             if s["order_id"].is_string() {
                 if a["needs_appointment"] == 1 && s["appointment_bound"] != true
@@ -41,26 +71,6 @@ impl Evidence<'_> {
                 {
                     return Some(reconcile("review", "direct_approval_mismatch"));
                 }
-            }
-            let manager = self
-                .attempts
-                .iter()
-                .find(|t| t["action"] == "manager" && t["current"] == 1);
-            if s["order_id"].is_string()
-                && s["direct"] != 1
-                && manager.is_none_or(|t| t["state"] != "completed")
-            {
-                return Some(reconcile("dispatch", "missing_manager_receipt"));
-            }
-            if manager.is_some_and(|t| {
-                t["state"] == "completed"
-                    && (t["manager_operation"] != op
-                        || t["manager_assignment"] != a["assignment"]
-                        || t["manager_revision"] != a["revision"]
-                        || t["manager_attempt"] != t["attempt"]
-                        || t["same_assignee"] != 1)
-            }) {
-                return Some(reconcile("dispatch", "manager_receipt_mismatch"));
             }
         }
         if let Some(w) = self.ledger {
@@ -179,7 +189,7 @@ impl Evidence<'_> {
         }
         if let Some(attempt) = self.root {
             if attempt["state"] == "completed" {
-                if assignment.is_some()
+                if (assignment.is_some() || mapping.is_some_and(|m| m["protocol"] == 2))
                     && (attempt["receipt_operation"] != op || attempt["receipt_uid"] != *uid)
                     || !attempt["order_id"].is_string()
                     || !slot.is_some_and(|s| s["order_id"] == attempt["order_id"])

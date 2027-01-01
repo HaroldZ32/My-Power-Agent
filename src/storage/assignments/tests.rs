@@ -68,10 +68,23 @@ fn assignment_inventory_uses_only_matched_completed_receipts() {
     };
     assert_eq!(check(&t), "receipt_only");
     for field in ["order_id", "receipt_operation", "receipt_uid"] {
-        let mut bad = t.clone();
-        bad[field] = json!("other");
-        assert_eq!(check(&bad), "reconcile");
+        for invalid in [json!("other"), Value::Null] {
+            let mut bad = t.clone();
+            bad[field] = invalid;
+            assert_eq!(check(&bad), "reconcile");
+        }
     }
+    let mut delegated = slot.clone();
+    delegated["manager_required"] = json!(1);
+    let missing = Evidence {
+        mapping: Some(&op),
+        slot: Some(&delegated),
+        root: Some(&t),
+        attempts: vec![&t],
+        ..Default::default()
+    }
+    .decision("op");
+    assert_eq!(missing.reason, "missing_manager_receipt");
     for state in ["unknown", "sent", "cancelled", "reserved"] {
         t["state"] = json!(state);
         assert_eq!(check(&t), "reconcile");
@@ -135,7 +148,7 @@ fn assignment_inventory_requires_the_same_manager_ticket_but_allows_direct_issua
         "receipt_operation":"op","receipt_uid":"u","order_id":"o"});
     let t = json!({"operation":"op","action":"manager","uid":"u","source":"s","item":1,
         "attempt":"c","current":1,"state":"completed","receipt":1,
-        "manager_operation":"op","manager_revision":3,"manager_assignment":"a","manager_attempt":"c","same_assignee":1});
+        "ticket_matches":true,"manager_operation":"op","manager_revision":3,"manager_assignment":"a","manager_attempt":"c","same_assignee":1});
     let check = |slot: &Value, t: Option<&Value>| {
         let mut attempts = vec![&r];
         attempts.extend(t);
@@ -155,6 +168,7 @@ fn assignment_inventory_requires_the_same_manager_ticket_but_allows_direct_issua
         "uid",
         "manager_revision",
         "manager_assignment",
+        "ticket_matches",
         "manager_attempt",
         "manager_operation",
         "same_assignee",
