@@ -993,17 +993,13 @@ pub(super) fn tool_inner(
             &json!({"kind":"assignment","view":"private_assignments"}),
             result,
         )?;
-        // An earlier independent action still needs a complete host reply.
+        // A registration receipt cannot answer a question that prompted an
+        // earlier read. Only the sole call of a turn can finish it here.
         if call.tool == "assignment_create"
             && req["finish_handoff"] == true
             && t["resume_id"].is_null()
             && !tx
-                .prepare(
-                    "SELECT 1 FROM chat_calls WHERE turn=? AND id<>?
-                AND tool NOT IN ('chat_lookup','assignment_read')
-                AND NOT (tool='chat_follow' AND coalesce(args->>'action','') IN ('status','matters')
-                         AND coalesce(result->>'state','')='verified')",
-                )?
+                .prepare("SELECT 1 FROM chat_calls WHERE turn=? AND id<>?")?
                 .exists(params![call.key(), call.id])?
         {
             if let Some(answer) = assignment::issuance::handoff_receipt(tx, &out)? {

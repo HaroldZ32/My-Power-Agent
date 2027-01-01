@@ -33,7 +33,17 @@ fn assignment_disclosed_existing_team_requires_one_effect_review_before_manager_
         let registered = s.secretary(&req).unwrap().value;
         assert_eq!(registered["state"], "registered");
         assert_eq!(registered["review"]["state"], "needs_review");
-        assert_eq!(registered["handoff_finished"], true, "{registered}");
+        // A lookup and a delegation can be independent parts of the same turn.
+        // The review must survive the original host's substantive answer.
+        assert!(registered["handoff_finished"].is_null(), "{registered}");
+        let answer = mint_random_hex(16).unwrap();
+        let done = finish(
+            &s.db,
+            &json!({"action":"personal.finish","request_id":t["request_id"],
+            "attempt":t["starts"],"answer":answer}),
+        )
+        .unwrap();
+        assert_eq!(done["answer"], answer);
         let card = review_card(&s);
         assert_eq!(registered["review"]["request"], card["id"]);
         assert_eq!(registered["review"]["revision"], card["revision"]);
@@ -74,6 +84,10 @@ fn assignment_disclosed_existing_team_requires_one_effect_review_before_manager_
         phase(&mut s, "finish", &ticket).unwrap();
         assert_eq!(phase(&mut s, "finish", &ticket).unwrap()["replay"], true);
         assert_eq!(orders(&s), 1);
+        assert_eq!(
+            receipt(&s.db, field(&t, "request_id").unwrap()).unwrap()["answer"],
+            answer
+        );
         assert_eq!(count(&s, "SELECT count(*) FROM chat_requests"), 1);
         assert_eq!(
             count(
@@ -82,6 +96,40 @@ fn assignment_disclosed_existing_team_requires_one_effect_review_before_manager_
             ),
             0
         );
+        verify(&s);
+    }
+}
+
+#[test]
+fn assignment_reads_before_execution_leave_the_response_to_the_host() {
+    for (name, args) in [
+        ("chat_lookup", json!({"view":"projects"})),
+        ("assignment_read", json!({})),
+    ] {
+        let (mut s, t) = lab(true, true);
+        let mut read = dispatch_v2::tool(&t, &args);
+        read["tool"] = json!(name);
+        assert_eq!(s.secretary(&read).unwrap().value["state"], "verified");
+        let created = handoff(&mut s, &t, "single");
+        assert_eq!(created["state"], "registered");
+        assert!(created["handoff_finished"].is_null(), "{name}");
+        let key = field(&t, "request_id").unwrap();
+        assert_eq!(receipt(&s.db, key).unwrap()["status"], "generating");
+        assert!(advance(&mut s));
+        let job = ticket(&mut s);
+        assert_eq!(orders(&s), 0);
+        tool(&mut s, &job, "manager_submit", &submit(&job)).unwrap();
+        phase(&mut s, "finish", &job).unwrap();
+        assert_eq!(orders(&s), 1);
+        let answer = mint_random_hex(16).unwrap();
+        let done = finish(
+            &s.db,
+            &json!({"action":"personal.finish","request_id":key,
+            "attempt":t["starts"],"answer":answer}),
+        )
+        .unwrap();
+        assert_eq!(done["answer"], answer);
+        assert_eq!(count(&s, "SELECT count(*) FROM assignments"), 1);
         verify(&s);
     }
 }
