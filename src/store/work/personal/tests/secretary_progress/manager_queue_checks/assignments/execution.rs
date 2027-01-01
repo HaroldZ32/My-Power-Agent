@@ -54,6 +54,42 @@ fn delegate(s: &mut Store, root: &Value) -> Value {
 }
 
 #[test]
+fn assignment_matters_issued_goal_requires_a_live_destination() {
+    for status in ["aborted", "deleted"] {
+        let (mut s, rec, _) = issued();
+        let item = matters::detail(&mut s, &rec).unwrap();
+        let project = item["target"]["project"].as_str().unwrap();
+        assert_eq!(
+            s.db.execute(
+                "UPDATE projects SET status='paused' WHERE name=?",
+                [project]
+            )
+            .unwrap(),
+            1
+        );
+        assert!(matters::detail(&mut s, &rec).is_ok());
+        assert_eq!(
+            s.db.execute(
+                "UPDATE projects SET status=? WHERE name=?",
+                [status, project]
+            )
+            .unwrap(),
+            1
+        );
+        let page = s
+            .secretary(&json!({"action":"personal.matters"}))
+            .unwrap()
+            .value;
+        assert_eq!(page["items"], json!([]));
+        assert_eq!(
+            page["counts"],
+            json!({"decision":0,"active":0,"review":0,"closed":0})
+        );
+        assert!(matters::detail(&mut s, &rec).is_err());
+    }
+}
+
+#[test]
 fn assignment_execution_tracks_member_review_rework_and_final_acceptance() {
     let (mut s, rec, root) = issued();
     let start = current(&s);

@@ -73,7 +73,19 @@ fn project_row(
     if !r.visible(db, audience)? {
         return Ok(None);
     }
-    let (base, next) = project_with_step(db, &r, false)?;
+    // A goal-only receipt may remain in private history even after a
+    // project ends. Only present issued work with a live destination.
+    if r.order.is_some()
+        && !db
+            .prepare(
+                "SELECT 1 FROM project_instances i JOIN projects p ON p.name=i.project
+            WHERE i.project=? AND i.uid=? AND p.status IN ('active','paused')",
+            )?
+            .exists(params![r.project, r.uid])?
+    {
+        return Ok(None);
+    }
+    let (base, next) = project_with_step(db, &r, Projection::Matter)?;
     if base["authorized"] != true {
         return Ok(None);
     }
