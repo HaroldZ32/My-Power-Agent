@@ -62,7 +62,62 @@ impl Tray {
         }
     }
     pub fn notice(&self) -> &Value {
-        &self.detail["notices"]["items"][self.notice_index]
+        if self.manager_notice() {
+            &self.detail["alert"]
+        } else {
+            &self.detail["notices"]["items"][self.notice_index]
+        }
+    }
+    fn manager_notice(&self) -> bool {
+        let alert = &self.detail["alert"];
+        matches!(
+            alert["kind"].as_str(),
+            Some("manager_attention" | "manager_offline")
+        ) && alert["notice_id"].is_string()
+            && alert["revision"].is_number()
+            && alert["operation_id"].is_string()
+            && alert["assignment_ref"].is_string()
+            && ["assignment_ref", "operation_id", "revision"]
+                .iter()
+                .all(|k| alert[*k] == self.detail[*k])
+            && items(&self.detail["notices"]["items"]).is_empty()
+    }
+    fn ack_request(&self, stage: &str) -> Result<Value> {
+        let id = self.notice()["notice_id"].as_str().ok_or(STALE)?;
+        let mut request = json!({"action":"personal.notice_ack","notice_id":id,"stage":stage});
+        if self.manager_notice() {
+            for key in ["assignment_ref", "revision", "operation_id"] {
+                request[key] = self.detail[key].clone();
+            }
+        }
+        Ok(request)
+    }
+    fn apply_ack(&mut self, reply: &Value) -> Result<()> {
+        if !reply["notice_id"].is_string()
+            || reply["notice_id"] != self.notice()["notice_id"]
+            || !reply["displayed_ms"].is_i64()
+        {
+            return Err(STALE.into());
+        }
+        let selected = if self.manager_notice() {
+            if ["assignment_ref", "revision", "operation_id", "kind"]
+                .iter()
+                .any(|k| reply[*k] != self.notice()[*k])
+            {
+                return Err(STALE.into());
+            }
+            &mut self.detail["alert"]
+        } else {
+            &mut self.detail["notices"]["items"][self.notice_index]
+        };
+        // Never replace the selected occurrence with a different response
+        // shape or roll back a read when a display reply is replayed.
+        for key in ["displayed_ms", "read_ms"] {
+            if selected[key].is_null() && reply[key].is_i64() {
+                selected[key] = reply[key].clone();
+            }
+        }
+        Ok(())
     }
     pub fn pending(&self) -> &Value {
         &self.detail["pending"][self.request_index]
@@ -305,17 +360,16 @@ impl App {
         if !std::mem::take(&mut tray.painted) || tray.notice()["displayed_ms"].is_number() {
             return;
         }
-        let Some(id) = tray.notice()["notice_id"].as_str() else {
+        let Ok(req) = tray.ack_request("displayed") else {
             return;
         };
-        let req = json!({"action":"personal.notice_ack","notice_id":id,"stage":"displayed"});
         let result = tokio::time::timeout(Duration::from_millis(500), async {
             options()?.connect_client().await?.secretary(req).await
         })
         .await;
         if let Ok(Ok(reply)) = result {
-            if reply["notice_id"] == id && self.personal.cursor.allows_related(&reply) {
-                tray.detail["notices"]["items"][tray.notice_index] = reply;
+            if self.personal.cursor.allows_related(&reply) {
+                let _ = tray.apply_ack(&reply);
             }
         }
     }
@@ -389,20 +443,14 @@ impl App {
                 self.tray_list(client, &mut tray, command).await?;
             }
             "read" => {
-                let id = tray.notice()["notice_id"].as_str().ok_or(STALE)?;
                 if !tray.notice()["displayed_ms"].is_number() {
                     return Err(tr("Refresh this notice first", "请先刷新并查看此提醒").into());
                 }
-                let ack = self
-                    .tray_read(
-                        client,
-                        json!({"action":"personal.notice_ack","notice_id":id,"stage":"read"}),
-                    )
-                    .await?;
-                if ack["notice_id"] != id || !ack["read_ms"].is_number() {
+                let ack = self.tray_read(client, tray.ack_request("read")?).await?;
+                if !ack["read_ms"].is_number() {
                     return Err(STALE.into());
                 }
-                tray.detail["notices"]["items"][tray.notice_index] = ack;
+                tray.apply_ack(&ack)?;
                 self.personal.outbox.invalidate();
             }
             "detail" | "history" | "more_notices" => {
@@ -447,6 +495,17 @@ impl Tray {
     }
 
     fn matches(&self, fresh: &Value) -> bool {
+        let alert = |row: &Value| {
+            let mut a = row["alert"].clone();
+            if let Some(obj) = a.as_object_mut() {
+                obj.remove("displayed_ms");
+                obj.remove("read_ms");
+            }
+            a
+        };
+        if alert(fresh) != alert(&self.detail) {
+            return false;
+        }
         [
             "assignment_ref",
             "revision",
@@ -455,7 +514,6 @@ impl Tray {
             "state",
             "actions",
             "pending",
-            "alert",
             "execution",
         ]
         .iter()

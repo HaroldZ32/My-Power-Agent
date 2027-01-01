@@ -320,6 +320,48 @@ mod tests {
     }
 
     #[test]
+    fn tray_acknowledges_only_the_visible_manager_occurrence_and_revision() {
+        let mut row = detail(&target());
+        row["notices"] = json!({"items":[]});
+        row["target"] = Value::Null;
+        row["alert"] = json!({"assignment_ref":row["assignment_ref"],"revision":row["revision"],
+            "operation_id":row["operation_id"],"kind":"manager_offline","notice_id":opaque(),
+            "created_ms":123,"reason":"manager_offline"});
+        let mut app = home();
+        app.personal.tray = Some(Tray {
+            detail: row.clone(),
+            ..Tray::default()
+        });
+        let mut term = Terminal::new(TestBackend::new(96, 29)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let tray = app.personal.tray.as_mut().unwrap();
+        assert!(tray.painted);
+        let ack = tray.ack_request("displayed").unwrap();
+        for k in ["assignment_ref", "operation_id", "revision", "notice_id"] {
+            assert_eq!(ack[k], row["alert"][k]);
+        }
+        let mut reply = row["alert"].clone();
+        reply["displayed_ms"] = json!(210);
+        let mut stale = reply.clone();
+        stale["revision"] = json!(2);
+        assert!(tray.apply_ack(&stale).is_err());
+        assert!(tray.notice()["displayed_ms"].is_null());
+        tray.apply_ack(&reply).unwrap();
+        assert!(tray.matches(&row));
+        assert_eq!(tray.notice()["displayed_ms"], 210);
+        assert!(tray.notice()["read_ms"].is_null());
+        let mut read = reply.clone();
+        read["read_ms"] = json!(240);
+        tray.apply_ack(&read).unwrap();
+        tray.apply_ack(&reply).unwrap();
+        assert_eq!(tray.notice()["read_ms"], 240);
+        row["alert"]["notice_id"] = json!(opaque());
+        assert!(!tray.matches(&row));
+        tray.detail["revision"] = json!(4);
+        assert!(tray.ack_request("displayed").is_err());
+    }
+
+    #[test]
     fn tray_related_reads_never_roll_back_the_conversation_or_survive_scope_loss() {
         let mut app = home();
         let doc = |e: &str, n: u64| json!({"view_epoch":e,"snapshot_seq":n});

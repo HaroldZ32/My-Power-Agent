@@ -46,6 +46,7 @@ fn event(kind: &str) -> &'static str {
     match kind {
         "create" => tr("Brief received", "收到交办"),
         "revise" => tr("Brief updated", "修订交办"),
+        "manager_attention" | "manager_offline" => tr("Manager needs attention", "经理派工需关注"),
         "root_submitted" => tr("Submitted", "已提交"),
         "root_failed" => tr("Failure", "执行失败"),
         "root_question" => tr("Question", "团队提问"),
