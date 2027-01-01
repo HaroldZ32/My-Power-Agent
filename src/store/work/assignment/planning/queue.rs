@@ -4,7 +4,7 @@ pub(in crate::store::work::assignment) fn next(db: &Connection) -> Result<Option
     let local = origin(db)?;
     Ok(db.query_row("SELECT min(due_ms) FROM (
         SELECT min(due_ms) due_ms FROM assignment_outbox WHERE kind IN ('stop','notify') AND state IN ('pending','leased')
-        AND (target->>'$.notify.event' IN ('manager_offline','origin_order') OR target->>'$.stop.attempt' IN
+        AND (target->>'$.notify.event' IN ('manager_offline','manager_attention','manager_expiry','origin_order') OR target->>'$.stop.attempt' IN
             (SELECT attempt_id FROM assignment_attempts WHERE purpose='manager_plan'))
         UNION ALL SELECT min(next_check_ms) FROM assignment_hosts
             WHERE phase IN ('reserved','permitted','running','stopping','reconcile') AND node_id=? AND purpose=?)",
@@ -33,9 +33,14 @@ pub(in crate::store::work::assignment) fn signal(
                 && tx.execute("UPDATE assignment_hosts SET next_check_ms=? WHERE host_ref=? AND released_ms IS NULL AND phase IN ('stopping','reconcile')",
                     params![time,field(&t,"host_ref")?])?==1 {event["interrupt"]=t;}
             json!({"reconcile":true})
+        } else if lease.target["notify"]["event"] == "manager_expiry" {
+            attention::refresh(tx, &lease.id, time)?;
+            json!({"checked_ms":time})
         } else {
             let target = &lease.target["notify"];
-            let notify = if target["event"] == "origin_order" {
+            let notify = if target["event"] == "manager_attention" {
+                attention::visible(tx, &lease.id, target, time)?.is_some()
+            } else if target["event"] == "origin_order" {
                 inbox::eligible(tx, &lease.id, target)?.is_some()
             } else {
                 notice::eligible(tx, &lease.id, target)?

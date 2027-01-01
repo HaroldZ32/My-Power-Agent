@@ -392,8 +392,10 @@ fn snapshot_leader_previews_integration_before_the_review_run_is_captured() {
     for verify in [false, true] {
         let p = TestProject::new();
         let script = r#"    if job.get("integration_check"):
+        assert os.environ["MPA_VERIFICATION_RUN"]=="1"
         assert Path("src/data").read_text()=="new"
         return dict(action="submit",passed=True,evidence="independently checked")
+    assert os.environ["MPA_VERIFICATION_RUN"]=="0"
     if not info["is_leader"]:
         Path("src/data").write_text("new")
         return dict(action="submit",evidence="changed")

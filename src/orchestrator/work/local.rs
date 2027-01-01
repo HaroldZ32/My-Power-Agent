@@ -318,6 +318,7 @@ impl ControlPlaneHandle {
         } = local;
         let paths = &self.orchestrator().paths;
         let snapshot = job["snapshot"].is_object();
+        let snapshot_verification = snapshot && job["order"]["integration_check"].is_object();
         let (workspace, workspace_commit) = if snapshot {
             (
                 self.prepare_snapshot_run(job)
@@ -468,7 +469,12 @@ impl ControlPlaneHandle {
                 ),
                 (
                     "MPA_VERIFICATION_RUN".into(),
-                    if verification.is_some() { "1" } else { "0" }.into(),
+                    if verification.is_some() || snapshot_verification {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                    .into(),
                 ),
                 (
                     "MPA_SNAPSHOT_RUN".into(),
@@ -531,7 +537,7 @@ impl ControlPlaneHandle {
             LEAD
         } else if verification.is_some() {
             r#"Verify order.git_check.commit in this clean read-only copy without Git. Use project_candidate without order_id to compare it to the bound author's starting commit (action diff, or tree/file with side baseline). Run the requested tests. Put temporary outputs under target/. Return {"action":"submit","passed":true,"evidence":"commands and results"} or passed=false. Never edit source or submit a commit."#
-        } else if snapshot && job["order"]["integration_check"].is_object() {
+        } else if snapshot_verification {
             r#"You are verifying order.integration_check.snapshot_id in a fresh read-only source tree. This integration is the candidate for local approval, not the later read-only run output. Check snapshot.input, run the requested acceptance tests here and report {"action":"submit","passed":true,"evidence":"commands and results"} or passed=false with failures. If unable to run, use wait and explain the blocker. Never edit the source or report an untested success."#
         } else if snapshot && job["order"]["resolution"].is_object() {
             r#"Resolve the conflict in order.resolution. The workspace holds the draft with independent changes and the left side of conflicting edits. Use project_snapshot with {"action":"conflict","path":"..."} to compare each specified path and resolve only those paths. Inspect differences, test the result, explain each choice in evidence and submit for review. Ask via wait if uncertain."#
@@ -548,7 +554,7 @@ impl ControlPlaneHandle {
         let role = if leader {
             let rework = rework_guidance(&job["order"]);
             format!(
-                r#"{role}{rework} When order.planning is true, first inspect the project read-only. Supply a plan object on your wait or submit reply with scope, acceptance, verification and write_paths. Preserve all user constraints. A read_only order must use an empty array. For an authorized change choose only necessary paths inside the permitted workspace. You may create the corresponding tasks in the same reply. For another batch return action wait with note and continue:true after creating tasks or supplying the missing plan. Preserve completed work. Read later board pages via project_work read with after=next_after. On a child with pending scope_request, check the exact request. Only within order.write_paths and when requires_user is false may you resolve it in actions via {{"action":"scope.decide","id":"child order","scope_id":"exact id","approve":true,"note":"reason"}}. Otherwise wait for the human. Child create actions must specify write_paths within this goal. Omission is read-only."#
+                r#"{role}{rework} When order.planning is true, inspect the authorized inputs read-only. Include result.plan on first delegation or submission. Its scope, acceptance and verification are three nonempty strings. Its write_paths is an array. Once planning is complete omit plan. Preserve all user constraints. A read_only order must use an empty array. For an authorized change choose only necessary paths inside the permitted workspace. You may batch the plan and child actions in the same reply. Proceed to execution once the plan is ready. For another batch return action wait with note and continue:true after creating tasks or supplying the missing plan. Preserve completed work. Read later board pages via project_work read with after=next_after. On a child with pending scope_request, check the exact request. Only within order.write_paths and when requires_user is false may you resolve it in actions via {{"action":"scope.decide","id":"child order","scope_id":"exact id","approve":true,"note":"reason"}}. Otherwise wait for the human. Child create actions must specify write_paths within this goal. Omission is read-only."#
             )
         } else {
             format!("{role} Never write outside order.write_paths. The default empty list is read-only. If more access is needed, stop first and return action scope.request with reason, write_paths (relative files or subtrees, or a single dot for the project copy) and optional checkpoint. After refusal narrow the task or ask a question. Report staffing gaps to the Leader using wait and a note. Only the Leader can make a staffing request.")

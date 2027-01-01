@@ -68,6 +68,28 @@ fn lock(file: File, path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Close-on-exec still leaves the open file description shared from fork
+/// until exec. Release the advisory lock as soon as its last *owner* leaves.
+/// Do not clone this owner. Workspaces share it via Arc and memory moves it.
+pub(crate) struct StorageLease(File);
+
+impl StorageLease {
+    fn acquire(file: File, path: &Path) -> Result<Self> {
+        lock(file, path).map(Self)
+    }
+
+    pub(crate) fn metadata(&self) -> io::Result<fs::Metadata> {
+        self.0.metadata()
+    }
+}
+
+impl Drop for StorageLease {
+    fn drop(&mut self) {
+        // Closing the descriptor remains the fallback on an unlock error.
+        let _ = self.0.unlock();
+    }
+}
+
 fn directory(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => Ok(true),
@@ -164,9 +186,9 @@ fn inspect_memory(root: &Path) -> Result<Vec<Database>> {
     Ok(dbs)
 }
 
-pub(crate) fn lock_memory(root: &Path) -> Result<File> {
+pub(crate) fn lock_memory(root: &Path) -> Result<StorageLease> {
     ensure_private_dir(root)?;
-    let guard = lock(File::open(root)?, root)?;
+    let guard = StorageLease::acquire(File::open(root)?, root)?;
     maintenance::ensure_unmarked(root)?;
     if !inspect_memory(root)?.iter().all(Database::writable) {
         return Err("unsupported_storage_format: newer memory writer required".into());
@@ -475,7 +497,7 @@ impl Report {
 /// daemon shares this handle between preflight and its first project creation.
 /// State-only channel servers never need to create a workspace directory.
 #[derive(Clone, Default)]
-pub(crate) struct WorkspaceLease(Arc<Mutex<Option<File>>>);
+pub(crate) struct WorkspaceLease(Arc<Mutex<Option<StorageLease>>>);
 
 impl WorkspaceLease {
     pub(crate) fn claim(&self, data: &Path, create: bool) -> Result<()> {
@@ -502,7 +524,7 @@ impl WorkspaceLease {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(&path)?;
-        let guard = lock(dir, &path)?;
+        let guard = StorageLease::acquire(dir, &path)?;
         if create {
             maintenance::ensure_unmarked(&path)?;
         }
@@ -515,12 +537,12 @@ impl WorkspaceLease {
 /// channel.lock interoperates with pre-M17 daemons on an existing state tree.
 pub struct StorageGuard {
     pub(crate) workspaces: WorkspaceLease,
-    _channel: Option<File>,
-    memory_lock: Option<File>,
+    _channel: Option<StorageLease>,
+    memory_lock: Option<StorageLease>,
     report: Report,
     // Drop the state lease last. It also signals that readers may now
     // acquire the channel and both data leases.
-    _state: File,
+    _state: StorageLease,
 }
 
 impl StorageGuard {
@@ -545,7 +567,7 @@ impl StorageGuard {
         Ok(guard)
     }
 
-    pub(crate) fn take_memory_lock(&mut self, path: &Path) -> Result<File> {
+    pub(crate) fn take_memory_lock(&mut self, path: &Path) -> Result<StorageLease> {
         if resolve(path)? != self.report.memory {
             return Err("memory directory changed during preflight".into());
         }
@@ -586,6 +608,7 @@ impl StorageGuard {
         offline: bool,
         manage_workspaces: bool,
     ) -> Result<Self> {
+        let state_lock = StorageLease(state_lock);
         let channel = state.join("channel.lock");
         let legacy = if database::regular_file(&channel)? || !offline {
             let file = OpenOptions::new()
@@ -595,7 +618,7 @@ impl StorageGuard {
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&channel)?;
-            Some(lock(file, &channel)?)
+            Some(StorageLease::acquire(file, &channel)?)
         } else {
             None
         };
@@ -609,7 +632,10 @@ impl StorageGuard {
                         .into(),
                 );
             }
-            Some(lock(File::open(&memory_path)?, &memory_path)?)
+            Some(StorageLease::acquire(
+                File::open(&memory_path)?,
+                &memory_path,
+            )?)
         } else {
             None
         };

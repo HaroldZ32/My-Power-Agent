@@ -403,6 +403,57 @@ fn assignment_creation_clarification_only_opens_the_answered_project() {
 }
 
 #[test]
+fn assignment_creation_complete_without_root_needs_no_manager_wake() {
+    let (mut s, first, _) = setup();
+    close(&s, &first);
+    s.execute_control(ControlCommand::SpawnAgent {
+        id: "8921".into(),
+        name: "Desk".into(),
+        token_hash: sha256_hex("8921"),
+        credentials_path: "/unused".into(),
+    })
+    .unwrap();
+    planning::online(&mut s, true);
+    let old = director::appointment(&s.db).unwrap();
+    let appoint = json!({"action":"appoint","agent":"8921","scope":"organization","epoch":old["epoch"],"level":2});
+    let (agent, mut policy) = Store::manager_policy(&s.db, &appoint, &old).unwrap();
+    policy["expires_ms"] = json!(now_ms() + 60_000);
+    director::replace_appointment(&s.db, agent.as_deref(), &policy).unwrap();
+    let t = open(&mut s);
+    let (row, ask) = setup_project(&mut s, &t, "brook", 1, "create");
+    let q = present(&mut s, &ask);
+    close(&s, &t);
+    let clocks = |store: &Store| {
+        store
+            .db
+            .query_row(
+                "SELECT count(*) FROM assignment_outbox
+        WHERE state='pending' AND target->>'$.notify.event'='manager_expiry'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    drain(&mut s);
+    assert_eq!(clocks(&s), 1);
+    approve_project(&mut s, &q);
+    commit(&mut s, &q).unwrap();
+    drain(&mut s);
+    assert_eq!(detail(&mut s, &row)["state"], "complete");
+    assert_eq!(clocks(&s), 0);
+    planning::online(&mut s, false);
+    drain(&mut s);
+    s.secretary(&json!({"action":"recover_turns"})).unwrap();
+    drain(&mut s);
+    assert_eq!(clocks(&s), 0);
+    assert_eq!(
+        list(&s.db, &json!({})).unwrap()["assignment_alerts"],
+        json!([])
+    );
+    no_work(&s);
+}
+
+#[test]
 fn assignment_creation_only_hands_a_verified_enabled_project_to_the_original_office() {
     for scope in ["organization", "limited", "replaced", "manual"] {
         let (mut s, t, _) = setup();

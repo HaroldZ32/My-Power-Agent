@@ -33,6 +33,9 @@ pub(in crate::store::work::assignment) fn restored(db: &Connection, id: &str) ->
 pub(super) fn eligible(db: &Connection, id: &str, target: &Value) -> Result<bool> {
     let r = facts::load(db, id)?;
     if target["audience"] != r.audience
+        || r.withdrawn
+        || !r.facts(db)?.authorized
+        || matches!(r.dispatch.as_deref(), Some("sent" | "unknown"))
         || target["object"]
             .as_str()
             .and_then(|s| s.parse::<i64>().ok())
@@ -50,21 +53,33 @@ pub(super) fn eligible(db: &Connection, id: &str, target: &Value) -> Result<bool
 // Only a durable delivery to the original authorized human constitutes a
 // notice. The event stream carries an invalidation, never the private goal.
 pub(in crate::store::work) fn alerts(db: &Connection, audience: &str) -> Result<Value> {
-    let mut stmt=db.prepare("SELECT o.assignment_id,o.target,o.dedup FROM assignment_plans p
-        JOIN assignment_outbox o ON o.assignment_id=p.assignment_id AND o.kind='notify' AND o.state='done'
+    let mut stmt=db.prepare("SELECT o.assignment_id,o.target,o.dedup FROM assignment_outbox o
         JOIN assignments s ON s.id=o.assignment_id AND s.withdrawn_ms IS NULL
-        WHERE p.purpose=? AND o.target->>'$.notify.event'='manager_offline'
-        AND o.target->>'$.notify.version'=p.blocked_since_ms AND o.target->>'$.notify.audience'=?
-        AND o.receipt->>'inbox'=1 ORDER BY p.blocked_since_ms DESC,p.assignment_id LIMIT 8")?;
-    let mut rows = stmt.query(params![PURPOSE, audience])?;
+        WHERE o.kind='notify' AND o.state='done' AND s.audience=?1 AND o.target->>'$.notify.audience'=?1
+          AND o.receipt->>'inbox'=1 AND o.receipt->>'resolved_ms' IS NULL
+          AND (o.target->>'$.notify.event'='manager_attention' OR
+              (o.target->>'$.notify.event'='manager_offline' AND EXISTS(
+              SELECT 1 FROM assignment_plans p WHERE p.assignment_id=o.assignment_id
+              AND p.purpose=?2 AND o.target->>'$.notify.version'=p.blocked_since_ms)))
+        ORDER BY o.target->>'$.notify.version' DESC,o.dedup")?;
+    let mut rows = stmt.query(params![audience, PURPOSE])?;
     let mut alerts = vec![];
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        if eligible(db, &id, &stored_json(row.get(1)?)?["notify"])? {
+        let target = stored_json(row.get(1)?)?;
+        if target["notify"]["event"] == "manager_attention" {
+            if let Some(mut alert) = attention::visible(db, &id, &target["notify"], now_ms())? {
+                alert["notice_id"] = json!(row.get::<_, String>(2)?);
+                alerts.push(alert);
+            }
+        } else if eligible(db, &id, &target["notify"])? {
             let r = facts::load(db, &id)?;
             alerts.push(json!({"notice_id":row.get::<_,String>(2)?,"assignment_ref":id,"revision":r.revision,
                 "project":r.project,"manager":r.ceiling["office"]["agent"],"reason":"manager_offline",
-                "options":["configure","wait","pause","request_direct_review"]}));
+                "operation_id":r.operation,"options":attention::options(&r,&r.facts(db)?,"manager_offline")}));
+        }
+        if alerts.len() == 8 {
+            break;
         }
     }
     Ok(json!(alerts))
