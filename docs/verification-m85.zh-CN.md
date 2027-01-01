@@ -23,7 +23,11 @@
 
 ### 集成检查与复验范围
 
-本轮权限与存储改动合入 `develop` 前，执行[仓库集成检查](../AGENT.md#verification)。[合并索引](verification-integration-m85.csv)截至 #427，覆盖 #361 至 #427。每行列出已合并的 PR 编号、审查提交、合并提交、GitHub CI 运行编号和已解决的讨论数。核对时匹配了合并提交的第二个父提交、PR 最终提交、Antigravity 审查记录以及同一次 CI 的 lint 和 test。合计 67 个 PR，已解决 17 条讨论，未解决 0。[CI 工作流](../.github/workflows/ci.yml)按变更范围执行 lint 和 test。汇总任务 verify 只在目标为 `main` 或合并队列时运行，未计为本次已执行的检查。
+本轮权限与存储改动合入 `develop` 前，执行[仓库集成检查](../AGENT.md#verification)。[合并索引](verification-integration-m85.csv)截至 #427，覆盖 #361 至 #427。每行列出已合并的 PR 编号、审查提交、合并提交、GitHub CI 运行编号和已解决的讨论数。核对时匹配了合并提交的第二个父提交、PR 最终提交、Antigravity 审查记录以及同一次 CI 的 lint 和 test。合计 67 个 PR，已解决 17 条讨论，未解决 0。
+
+按 GitHub 的 `reviewThreads` 统计，7 个 PR 有行内讨论。#366 有 2 条，#369、#370、#385、#408、#419 各 1 条，#422 有 10 条，其余 60 个 PR 没有行内讨论。同一串内的答复和 PR 页面上的普通留言不另计。
+
+[CI 工作流](../.github/workflows/ci.yml)按变更范围执行 lint 和 test。汇总任务 verify 只在目标为 `main` 或合并队列时运行，未计为本次已执行的检查。
 
 | 提交与范围 | 本地检查 | GitHub CI |
 |---|---|---|

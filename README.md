@@ -98,7 +98,7 @@ Installing My-Power-Agent places **5 Rust binaries** in `~/.local/bin`:
 > [!IMPORTANT]
 > **Pause writes and verify a backup before upgrading to 0.7.1.** The minimum writer versions are unchanged from 0.7.0 at 54 for the mailbox, 3 for private and work memory, and 2 for shared knowledge. Upgrading from 0.6.0 raises the mailbox minimum from 53 to 54. Keep a compatible copy and [test the restore](docs/storage-preflight.zh-CN.md) in a separate directory.
 
-> **Development builds** require mailbox writer **63**. Pause writes, verify a backup with the original program and rehearse the upgrade on an isolated copy. Experimental format 58 supports read-only preflight. Keep the original program and backup for rollback. See [storage preflight](docs/storage-preflight.zh-CN.md) and [recovery](docs/recovery.zh-CN.md).
+> **Development builds** require mailbox writer **63**. Pause writes, verify a backup with the original program and rehearse the upgrade on an isolated copy. Experimental format 58 supports read-only preflight. Keep the original program and backup for rollback. Never lower the writer version or use an older program to write to an upgraded mailbox. See [storage preflight](docs/storage-preflight.zh-CN.md) and [recovery](docs/recovery.zh-CN.md).
 
 - **Linux x86_64** prebuilt archives bundle local **Git** and **Node** and run on clean Debian 12 slim or Ubuntu 24.04 containers with no compiler, Python, or preinstalled AI client.
 - **macOS** archives require local Git and the appropriate runtime.
