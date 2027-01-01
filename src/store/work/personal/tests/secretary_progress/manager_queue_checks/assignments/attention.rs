@@ -35,6 +35,19 @@ fn assignment_attention_unbound_and_unavailable_manager_needs_no_project_or_root
     s.secretary(&json!({"action":"profile","role":"manager","profile":{"harness":"pi","model":"fixture/lead"},"version":service})).unwrap();
     advance(&mut s);
     assert_eq!(alerts(&s), json!([]));
+    // No recovery, expiry or assignment edit between these transitions.
+    let service = secretary::Service::load(&s.db).unwrap().version();
+    s.secretary(&json!({"action":"profile","role":"manager","profile":null,"version":service}))
+        .unwrap();
+    advance(&mut s);
+    let removed = alerts(&s);
+    assert_eq!(removed[0]["reason"], "manager_offline", "{removed}");
+    assert_ne!(removed[0]["notice_id"], first[0]["notice_id"]);
+    director::replace_appointment(&s.db, None, &json!({})).unwrap();
+    advance(&mut s);
+    let changed = alerts(&s);
+    assert_eq!(changed[0]["reason"], "manager_changed", "{changed}");
+    assert_eq!(changed[0]["operation_id"], rec["operation_id"]);
     assert_eq!(count(&s, "SELECT count(*) FROM dispatch_attempts"), 0);
     assert_eq!(orders(&s), 0);
     verify(&s);
