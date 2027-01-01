@@ -625,9 +625,11 @@ impl App {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let home = self.personal_home();
+        let tray_available =
+            home && self.personal.secretary() && self.capability("personal.matters.v1");
         let draft = &mut self.composer.draft;
         match key.code {
-            F(7) if home && self.personal.secretary() => {
+            F(7) if tray_available => {
                 return Some((Op::Personal(personal::Operation::Tray), "open".into()));
             }
             F(4) | F(5) if home => self.outbox_control(key.code == F(5)),

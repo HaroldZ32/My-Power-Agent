@@ -100,7 +100,10 @@ fn action(command: &str) -> Option<(Op, String)> {
 impl App {
     pub(in crate::console) fn home_actions(&self) -> Option<String> {
         let ready = self.ready_notice();
-        if !self.personal_home() || !self.personal.secretary() {
+        if !self.personal_home()
+            || !self.personal.secretary()
+            || !self.capability("personal.matters.v1")
+        {
             return ready;
         }
         let unread = &self.personal.notices;

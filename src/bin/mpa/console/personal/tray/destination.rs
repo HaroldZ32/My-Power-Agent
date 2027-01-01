@@ -221,13 +221,22 @@ mod tests {
             tab: Tab::Conversation,
             ..Default::default()
         };
-        app.room.status = json!({"capabilities":["personal.chat.v1","personal.dispatch.v2"]});
+        app.room.status = json!({"capabilities":["personal.chat.v1","personal.dispatch.v2","personal.matters.v1"]});
         app.personal.model = json!({"harness":"pi","model":"fixture"});
         app.personal.cursor = crate::console::snapshot::Cursor::from_page(
             &json!({"view_epoch":"e","snapshot_seq":8}),
         )
         .unwrap();
         app
+    }
+
+    #[test]
+    fn tray_requires_an_advertised_home_interface() {
+        let mut app = home();
+        app.room.status = json!({"capabilities":["personal.chat.v1","personal.dispatch.v2"]});
+        assert!(app.home_actions().is_none());
+        assert!(app.key(KeyCode::F(7).into()).is_none());
+        assert!(app.personal.tray.is_none());
     }
 
     #[test]
