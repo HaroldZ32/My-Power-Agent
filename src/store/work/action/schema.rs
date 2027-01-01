@@ -45,7 +45,7 @@ fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
     });
     properties["item"]["description"] = json!("Stable number within this action and source. Defaults to the array position or 1. Reuse on retry.");
     properties["after"]["description"] =
-        json!("Required receipts from registered operations or items in this batch.");
+        json!("Prerequisite receipts from registered operations or items in this batch. Without a dependency, separate orders can run concurrently.");
     properties["outcome"]["description"] = json!("Only the requested result for this item.");
     properties["work_kind"]["description"] = json!("read_only requests a report or investigation without edits. change requests modifications and uses write_scope for explicit write limits.");
     properties["dispatch"]["default"] = json!(Dispatch::Execute);
@@ -54,9 +54,9 @@ fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
     properties["review"]["default"] = json!(Review::Policy);
     properties["require_independent"]["default"] = json!(false);
     properties["require_independent"]["description"] = json!(concat!(
-        "Set true when the deliverable needs independent verification. ",
-        "This binds the order to a verifier independent of the authors. ",
-        "Describe the checks and any required verifier in the outcome as well."
+        "Set true on the order producing a deliverable that needs independent verification. ",
+        "Verification of its integrated candidate is part of this order. ",
+        "Include the checks and any required verifier in the same outcome."
     ));
     properties["delivery"]["default"] = json!(Delivery::Policy);
     properties["delivery"]["description"] = json!(concat!(

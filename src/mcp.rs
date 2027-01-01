@@ -757,7 +757,7 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
         } else {
             "Use the authenticated project_ref for each item."
         };
-        goal["description"]=json!(format!("Register work with action=create. {project} Use outcome and work_kind (change or read_only) on a single request or on each entry in items. Keep read-only inspection limits in outcome. For independent verification set require_independent=true and preserve verification details in outcome. Only for explicit write limits on changes use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only permanently blocks export, including local archives and directories. delivery=policy preserves separate delivery authorization. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order. For action=create set finish_handoff=true on the last independent dispatch. The local receipt ends the turn and the system reports results later."));
+        goal["description"]=json!(format!("Register work with action=create. {project} Use outcome and work_kind (change or read_only) on a single request or on each entry in items. Keep read-only inspection limits in outcome. Each item is a separate root order. For independent verification of a deliverable set require_independent=true on the item producing it and include the checks and verifier in its outcome. Only for explicit write limits on changes use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only permanently blocks export, including local archives and directories. delivery=policy preserves separate delivery authorization. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order. For action=create set finish_handoff=true on the last independent dispatch. The local receipt ends the turn and the system reports results later."));
         let schema = if role == "personal_secretary" {
             if intake {
                 goal["description"]=json!("Propose a local decision for an existing order or replay a prior dispatch. For accept or rework bind project_ref, order_id, the submitted order version as revision, and the human decision in note. For rework describe the required changes and preserve the user's limits exactly. The order ID already keeps the original goal. Do not infer restrictions on its internal subtasks or add permissions. This opens a review. Acceptance of an integrated snapshot also advances the local project baseline. It never publishes externally. Publish releases a draft internally. Other order controls use chat_order. New work uses assignment_create and corrections before issuance use assignment_revise. Preserve write_scope mode=restricted with allow or exclude lists and delivery=local_only on replay.");
@@ -803,7 +803,7 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
             } else {
                 "team_names in this project"
             };
-            let constraint=json!(format!("For a named member, copy their exact assignee_ref from chat_lookup view={source}. Required to bind that member. A name or an ID in outcome sets no assignment. Omit for the leader or when no member is specified."));
+            let constraint=json!(format!("To bind the member producing the deliverable, copy their exact assignee_ref from chat_lookup view={source}. This field binds the contributor. The leader coordinates independent verification within that order. Omit for the leader or when no member is specified."));
             schema["properties"]["assignee_ref"]["description"] = constraint.clone();
             schema["properties"]["items"]["items"]["properties"]["assignee_ref"]["description"] =
                 constraint;
@@ -2123,7 +2123,9 @@ mod tests {
                         } else {
                             "view=team_names"
                         };
-                        assert!(single["description"].as_str().unwrap().contains(view));
+                        let description = single["description"].as_str().unwrap();
+                        assert!(description.contains(view));
+                        assert!(description.contains("contributor"));
                     }
                     assert!(schema["properties"]["items"]["items"]["properties"]
                         .get("finish_handoff")
@@ -2146,6 +2148,11 @@ mod tests {
                             .is_some_and(|d| d.contains("independent verification")));
                         if matches!(role, "direct_manager" | "personal_dispatch") {
                             assert!(desc.contains("require_independent=true"));
+                            assert!(desc.contains("separate root order"));
+                            assert!(fields["after"]["description"]
+                                .as_str()
+                                .unwrap()
+                                .contains("receipt"));
                         }
                         let scope = &fields["write_scope"];
                         assert_eq!(scope["required"], json!(["mode"]));
