@@ -425,6 +425,9 @@ pub(super) fn preview(
                 return Ok(Preview::Unavailable("integration_not_failed"));
             }
             let target_oid = field(&comp_row["plan"], "target")?.to_owned();
+            if raw_order.is_some_and(|id| id != target_oid) {
+                return Ok(Preview::Unavailable("stale_integration"));
+            }
             let Ok(t_idx) = b.index(&target_oid) else {
                 return Ok(Preview::Unavailable("stale_integration"));
             };

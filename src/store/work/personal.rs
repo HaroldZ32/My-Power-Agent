@@ -9437,6 +9437,31 @@ mod tests {
             .unwrap()
             .to_owned();
 
+        let decision_detail = |db: &mut Connection, id: &str, oid: &str| {
+            begin(db, &message(db, id)).unwrap();
+            launch_round(db, id, Some(0)).unwrap();
+            let detail = requests::tool(
+                db,
+                &json!({"request_id":id,"actor":actor,"attempt":1,"tool":"chat_lookup",
+                "args":{"project":"alpha","view":"progress","order_id":oid}}),
+            )
+            .unwrap();
+            finish(db, &json!({"request_id":id,"attempt":1,"text":"done"})).unwrap();
+            assert_eq!(detail["order"]["order_id"], oid);
+            detail["order"].clone()
+        };
+        let sc = decision_detail(db, "c6-pending", &sub_id);
+        let req = &sc["scope_request"];
+        assert_eq!(req["scope_id"], scope_id);
+        assert_eq!(req["extend_goal"], true);
+        assert!(req["requested_write_paths"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("tests/c6.rs")));
+        assert!(req.get("run").is_none());
+        let parent = decision_detail(db, "c6-parent", &root_id);
+        assert!(parent.get("scope_request").is_none());
+
         let stale_sc = run_order_plan(
             db,
             "c6-scope-stale",
@@ -9528,15 +9553,36 @@ mod tests {
             .unwrap();
         }
 
+        let decided = decision_detail(db, "c6-decided", &sub_id);
+        assert!(decided.get("scope_request").is_none());
+        assert!(decided.get("integration").is_none());
+        let failed = decision_detail(db, "c6-failed", &root_id);
+        let integration = &failed["integration"];
+        assert_eq!(integration["state"], "failed");
+        assert_eq!(integration["integration_id"], "COMP-C6-1");
+        assert!(integration.get("detail").is_none());
+        let wrong = run_order_plan(
+            db,
+            "c6-other-order",
+            "c6-mismatch",
+            json!({
+                "action":"integration_retry","project":"alpha","integration_id":integration["integration_id"],"order":sub_id
+            }),
+        );
+        assert_eq!(wrong["state"], "unavailable");
+        assert_eq!(wrong["reason"], "stale_integration");
+
         let int_done = run_order_plan(
             db,
             "c6-int-retry",
             "重试失败的快照集成任务 COMP-C6-1",
-            json!({"action": "integration_retry", "project": "alpha", "integration_id": "COMP-C6-1"}),
+            json!({"action": "integration_retry", "project": "alpha", "integration_id": integration["integration_id"], "order":root_id}),
         );
         assert_eq!(int_done["state"], "done");
         assert_eq!(int_done["result"]["integration_state"], "queued");
 
+        let queued = decision_detail(db, "c6-queued", &root_id);
+        assert!(queued.get("integration").is_none());
         let int_dup = run_order_plan(
             db,
             "c6-int-retry-dup",

@@ -515,10 +515,10 @@ pub fn personal_chat_tools(
                     },
                     "priority":{"type":"integer","minimum":0,"maximum":100},
                     "automatic":{"type":"boolean"},
-                    "scope_id":{"type":"string","maxLength":128},
+                    "scope_id":{"type":"string","maxLength":128,"description":"Use order.scope_request.scope_id from progress or attention with the exact order_id. Check the requested paths and extend_goal."},
                     "approve":{"type":"boolean"},
                     "extend_goal":{"type":"boolean"},
-                    "integration_id":{"type":"string","maxLength":128},
+                    "integration_id":{"type":"string","maxLength":128,"description":"Use order.integration.integration_id for the failed composition from progress or attention with the exact order_id."},
                     "input_baseline":{"type":"string","maxLength":256},
 
                     "note":{"type":"string","maxLength":500}
