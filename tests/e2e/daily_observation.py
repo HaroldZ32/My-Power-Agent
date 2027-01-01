@@ -79,14 +79,22 @@ def pi_usage(paths):
         with path.open(encoding="utf-8") as stream:
             for line in stream:
                 entry = json.loads(line)
+                if not isinstance(entry, dict):
+                    raise ValueError("invalid Pi session entry")
                 if entry.get("type") == "session":
-                    session = entry["id"]
+                    session = entry.get("id")
+                    if not isinstance(session, str) or not session:
+                        raise ValueError("missing Pi session identity")
                     continue
-                msg = entry.get("message", {})
-                if entry.get("type") != "message" or msg.get("role") != "assistant":
+                if entry.get("type") != "message":
                     continue
-                key = (session, entry["id"])
-                if not all(key):
+                msg = entry.get("message")
+                if not isinstance(msg, dict):
+                    raise ValueError("invalid Pi message")
+                if msg.get("role") != "assistant":
+                    continue
+                key = (session, entry.get("id"))
+                if not all(isinstance(k, str) and k for k in key):
                     raise ValueError("missing Pi session or message identity")
                 identity = (msg.get("provider"), msg.get("model"))
                 counts = msg.get("usage") or {}
@@ -109,15 +117,20 @@ def pi_usage(paths):
 
 
 def sample(root):
-    mailbox = root / "state/mailbox.sqlite3"
-    with closing(sqlite3.connect(mailbox.resolve(strict=True).as_uri() + "?mode=ro", uri=True)) as db:
+    root = root.resolve(strict=True)
+    if root == Path.home().resolve():
+        raise ValueError("expected a disposable lab, not the user home")
+    mailbox = (root / "state/mailbox.sqlite3").resolve(strict=True)
+    hosts = (root / "data/work-hosts").resolve()
+    if not all(path.is_relative_to(root) for path in (mailbox, hosts)):
+        raise ValueError("lab path escapes disposable root")
+    with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         result = observe(db)
-    hosts = root / "data/work-hosts"
     result["pi"] = pi_usage(path for path in sorted(hosts.rglob("*.jsonl"))
-                            if not path.is_symlink() and path.resolve().is_relative_to(hosts.resolve()))
+                            if not path.is_symlink() and path.resolve().is_relative_to(hosts))
     return result
 
 
