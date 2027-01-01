@@ -40,6 +40,7 @@ fn assignment_matters_page_is_private_and_scoped_before_counts() {
     for row in [&first, &tail] {
         for entry in row["items"].as_array().unwrap() {
             assert_eq!(entry["reason"], "manager_offline");
+            assert_eq!(entry["alert"]["item"], entry["item"]);
             assert_eq!(entry["actions"], json!(["history"]));
             assert!(entry["alert"]["notice_id"].is_string());
             ids.push(entry["assignment_ref"].clone());

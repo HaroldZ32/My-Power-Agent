@@ -31,23 +31,28 @@ pub(in crate::store::work::assignment) fn restored(db: &Connection, id: &str) ->
 }
 
 pub(super) fn eligible(db: &Connection, id: &str, target: &Value) -> Result<bool> {
+    Ok(offline_record(db, id, target)?.is_some())
+}
+
+fn offline_record(db: &Connection, id: &str, target: &Value) -> Result<Option<(Record, Facts)>> {
     let r = facts::load(db, id)?;
+    let f = r.facts(db)?;
     if target["audience"] != r.audience
         || r.withdrawn
-        || !r.facts(db)?.authorized
+        || !f.authorized
         || matches!(r.dispatch.as_deref(), Some("sent" | "unknown"))
         || target["object"]
             .as_str()
             .and_then(|s| s.parse::<i64>().ok())
             != r.ceiling["office"]["epoch"].as_i64()
         || !r.visible(db, &r.audience)?
-        || (route(db, &r, &r.facts(db)?)? != Some(Route::Offline)
-            && issuance::route(&r, &r.facts(db)?) != Some(Route::Offline))
+        || (route(db, &r, &f)? != Some(Route::Offline)
+            && issuance::route(&r, &f) != Some(Route::Offline))
     {
-        return Ok(false);
+        return Ok(None);
     }
     Ok(db.prepare("SELECT 1 FROM assignment_plans WHERE assignment_id=? AND purpose=? AND blocked_since_ms=?")?
-        .exists(params![id,PURPOSE,target["version"].as_i64()])?)
+        .exists(params![id,PURPOSE,target["version"].as_i64()])?.then_some((r,f)))
 }
 
 // Only a durable delivery to the original authorized human constitutes a
@@ -61,7 +66,7 @@ pub(in crate::store::work::assignment) fn alerts_for(
     audience: &str,
     assignment: Option<&str>,
 ) -> Result<Value> {
-    let mut stmt=db.prepare("SELECT o.assignment_id,o.target,o.dedup FROM assignment_outbox o
+    let mut stmt=db.prepare("SELECT o.assignment_id,o.target,o.dedup,s.item FROM assignment_outbox o
         JOIN assignments s ON s.id=o.assignment_id AND s.withdrawn_ms IS NULL
         WHERE o.kind='notify' AND o.state='done' AND s.audience=?1 AND o.target->>'$.notify.audience'=?1
           AND (?3 IS NULL OR s.id=?3) AND o.receipt->>'inbox'=1 AND o.receipt->>'resolved_ms' IS NULL
@@ -80,11 +85,11 @@ pub(in crate::store::work::assignment) fn alerts_for(
                 alert["notice_id"] = json!(row.get::<_, String>(2)?);
                 alerts.push(alert);
             }
-        } else if eligible(db, &id, &target["notify"])? {
-            let r = facts::load(db, &id)?;
+        } else if let Some((r, f)) = offline_record(db, &id, &target["notify"])? {
             alerts.push(json!({"notice_id":row.get::<_,String>(2)?,"assignment_ref":id,"revision":r.revision,
+                "item":row.get::<_,i64>(3)?,
                 "project":r.project,"manager":r.ceiling["office"]["agent"],"reason":"manager_offline",
-                "operation_id":r.operation,"options":attention::options(&r,&r.facts(db)?,"manager_offline")}));
+                "operation_id":r.operation,"options":attention::options(&r,&f,"manager_offline")}));
         }
         if alerts.len() == 8 {
             break;
