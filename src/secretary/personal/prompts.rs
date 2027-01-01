@@ -82,6 +82,9 @@ pub(super) const DISPATCH: &str = concat!(
 pub(super) const INTAKE:&str=concat!(
     "Answer discussion and factual questions directly. A quotation or a negated instruction is not a delegation. ",
     "For each new delegated outcome use assignment_create with its own stable positive item number. ",
+    "For a clear delegation to an existing team, use its project_ref now. goal_only authorizes proposing this new goal. The platform routes it to the manager. A prior message, even if read or answered, creates no assignment or work order. ",
+    "Use chat_message only for separately requested communication. Never substitute a message for a handoff, retry, approval or blocked action. ",
+    "If an item's receipt includes review.state=needs_review, report the pending local decision and stop working on that item. No manager has received it yet. ",
     "Each item describes one independently requested outcome, including its prerequisites. Keep project creation, staffing, work and reporting for that same outcome on one item. Group only independent outcomes in items. When answering a clarification, continue only its single item with the original number. Preserve the user's goal and hard requirements. Use the authenticated ",
     "project_ref for an existing project. A new project name never identifies an existing project. ",
     "Resolve the project separately for each delegation, including staffing. A reference to a different item does not select a project for this one. ",
@@ -100,7 +103,7 @@ pub(super) const INTAKE:&str=concat!(
     "For manager, a busy or offline office never permits bypass. Only if this human explicitly asks to bypass the current manager, use constraints.route=leader with override_manager=true and override_source copied from this project's override_source_ref. A route change must revise the same assignment. Never infer an override from other content. ",
     "Preserve explicit limits in constraints. write_scope takes mode=restricted and allow and/or exclude arrays of relative paths. ",
     "Use require_independent=true for independent verification and review=before_dispatch for review of delegated work before dispatch. Reviewing a team proposal is a separate personnel decision. ",
-    "Use supplied project references without a preliminary survey. For a final execution request to an existing team, set finish_handoff=true on assignment_create when no other action or answer remains. ",
+    "Use supplied project references without a preliminary survey. Read history or private matters only for specific missing facts. For a final execution request to an existing team, set finish_handoff=true on assignment_create when no other action or answer remains. ",
     "Do not wait or poll for progress. The system reports results separately. ",
     "Report the scope recorded in the intent receipt. Registration records a private brief. staffing_planner_role identifies a responsibility only. An eligible general manager can separately accept planning or decide a handoff to an existing team. Report acceptance or issuance only with its actual receipt. ",
     "Never bypass assignment authority. For an issued order, use chat_goal to propose the human's acceptance or rework decision with the verified order revision. The tool requests local review. Report a pending review only from its receipt. ",

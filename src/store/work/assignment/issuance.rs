@@ -83,7 +83,46 @@ pub(super) fn binding(db: &Connection, r: &Record) -> Result<Binding> {
         |row|Ok(Binding{uid:row.get(0)?,source:row.get(1)?,slot:row.get::<_,i64>(2)? as u64})).optional()?.ok_or_else(stale)
 }
 
+// Later revisions retain any original disclosure references. Recheck
+// the recorded calls that preceded the proposal, including
+// reads on a clarification leaf, at reservation, approval and issuance.
+fn check_disclosures(db: &Connection, r: &Record) -> Result<()> {
+    let frozen = r.ceiling["disclosures"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if frozen != r.reviews.as_slice() {
+        return Err(stale());
+    }
+    if frozen.is_empty() {
+        return Ok(());
+    }
+    let seen: i64 = db.query_row(
+        "SELECT count(DISTINCT d.id) FROM assignment_revisions first
+         JOIN personal_turns p ON p.request_id=first.turn AND p.identity=?1
+         JOIN chat_calls c ON c.id=coalesce(first.call_id,first.authority->>'$.answer.call')
+         JOIN json_each(first.review_refs) ref
+         JOIN chat_calls d ON d.id=ref.value->>'call_id' AND d.session=c.session AND d.seq<c.seq
+         JOIN personal_turns t ON t.request_id=d.turn AND t.identity=p.identity
+         WHERE first.assignment_id=?2 AND first.revision=1 AND first.review_refs=?3
+           AND p.body->>'review_required'=1 AND p.body->>'session'=c.session
+           AND coalesce(t.body->>'parent_turn',t.request_id)=p.request_id
+           AND t.body->>'session'=c.session AND ref.value->>'audience'=p.identity
+           AND d.tool IN ('chat_lookup','chat_follow','assignment_read')
+           AND d.result->>'state'='verified' AND d.result->>'call_id'=d.id
+           AND ref.value->>'view'=CASE WHEN d.tool='chat_follow' THEN d.result->>'$.source.kind'
+                                    ELSE d.result->>'$.source.view' END",
+        params![r.audience, r.id, json!(frozen).to_string()],
+        |row| row.get(0),
+    )?;
+    if seen as usize != frozen.len() {
+        return Err(stale());
+    }
+    Ok(())
+}
+
 pub(super) fn proposal(db: &Connection, r: &Record, f: &Facts, b: &Binding) -> Result<Value> {
+    check_disclosures(db, r)?;
     let mut args = r.constraints.clone();
     args.as_object_mut()
         .ok_or_else(stale)?
@@ -167,9 +206,36 @@ pub(super) fn retire(db: &Connection, r: &Record) -> Result<()> {
         .retire_assignment(db, &r.id, r.revision, &r.operation)
 }
 
-// A local registration receipt is safe only when the unchanged execution
-// batch can proceed without a question, review or another secretary action.
-// Never reserve, disclose or issue from this read path.
+// A replay may reference the original open decision, never recreate it
+// or describe a decided, expired or superseded card as awaiting approval.
+pub(super) fn pending_review(db: &Connection, r: &Record) -> Result<Option<Value>> {
+    Ok(db.query_row(
+        "SELECT id, revision FROM chat_requests WHERE kind='plan' AND identity=?1
+         AND body->>'assignment_ref'=?2 AND body->>'assignment_revision'=?3 AND body->>'operation_id'=?4
+         AND body->>'manager_attempt' IS NOT NULL AND decision IS NULL
+         AND state IN ('item_pending','item_deferred') AND expires_ms>?5",
+        params![r.audience,r.id,r.revision,r.operation,now_ms()],
+        |row| Ok(json!({"state":"needs_review","request":row.get::<_,String>(0)?,
+            "revision":row.get::<_,i64>(1)?,"operation_id":r.operation})),
+    ).optional()?)
+}
+
+// This path can only freeze an existing-team proposal and its local
+// decision. No host is contacted. The manager cannot read the proposal
+// until the approval transaction has revalidated that exact reservation.
+pub(super) fn review_intake(db: &Connection, r: &Record) -> Result<Value> {
+    if r.revision != 1
+        || r.needs_appointment
+        || r.reviews.is_empty()
+        || !advance(db, r, &r.facts(db)?)?
+    {
+        return conflict("review_required");
+    }
+    pending_review(db, r)?.ok_or_else(stale)
+}
+
+// Never reserve, disclose or issue from this read path. A decision already
+// committed with registration has a different receipt from a manager handoff.
 pub(in crate::store::work) fn handoff_receipt(
     db: &Connection,
     result: &Value,
@@ -179,16 +245,25 @@ pub(in crate::store::work) fn handoff_receipt(
         .map(Vec::as_slice)
         .unwrap_or_else(|| std::slice::from_ref(result));
     let mut lines = Vec::new();
+    let review = items
+        .first()
+        .is_some_and(|item| item["review"]["state"] == "needs_review");
     for item in items {
-        if item["state"] != "registered" {
+        if item["state"] != "registered" || review != (item["review"]["state"] == "needs_review") {
             return Ok(None);
         }
         let r = facts::load(db, field(item, "assignment_ref")?)?;
-        if item["revision"] != r.revision
-            || item["operation_id"] != r.operation
-            || r.dispatch.is_some()
-            || !r.reviews.is_empty()
-        {
+        if item["revision"] != r.revision || item["operation_id"] != r.operation {
+            return Ok(None);
+        }
+        if review {
+            if pending_review(db, &r)?.as_ref() != Some(&item["review"]) {
+                return Ok(None);
+            }
+            lines.push(format!("{} · {}", item["item"], r.id));
+            continue;
+        }
+        if r.dispatch.is_some() || !r.reviews.is_empty() {
             return Ok(None);
         }
         let Some((_, limits)) = eligible(db, &r, &r.facts(db)?)? else {
@@ -199,12 +274,12 @@ pub(in crate::store::work) fn handoff_receipt(
         }
         lines.push(format!("{} · {}", item["item"], r.id));
     }
-    Ok((!lines.is_empty()).then(|| {
-        format!(
-            "已登记，待经理决定 · Registered, awaiting manager decision\n{}",
-            lines.join("\n")
-        )
-    }))
+    let status = if review {
+        "已登记，待你核对后转交总经理决定 · Registered, awaiting your review before manager handoff"
+    } else {
+        "已登记，待总经理决定 · Registered, awaiting manager decision"
+    };
+    Ok((!lines.is_empty()).then(|| format!("{status}\n{}", lines.join("\n"))))
 }
 
 fn eligible(db: &Connection, r: &Record, f: &Facts) -> Result<Option<(Binding, Value)>> {

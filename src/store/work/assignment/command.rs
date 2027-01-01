@@ -432,12 +432,27 @@ impl Input<'_> {
             if !stored.visible(db, field(&self.turn["to"], "identity")?)? {
                 return not_found("assignment_not_found");
             }
-            return Ok(receipt(&stored, &op, revision, item, kind, json!(intent)));
+            let mut reply = receipt(&stored, &op, revision, item, kind, json!(intent));
+            if revision == stored.revision && !stored.reviews.is_empty() {
+                if let Some(review) = issuance::pending_review(db, &stored)? {
+                    reply["review"] = review;
+                }
+            }
+            return Ok(reply);
         }
         if consumed_answer(db, self.turn)? {
             return conflict("resume_already_consumed");
         }
-        if self.turn["review_required"] == true {
+        // Only a new proposal to the appointed manager can be recorded
+        // together with its exact local review. Editing or withdrawing an
+        // existing assignment could already retire another live attempt.
+        let disclosed = self.turn["review_required"] == true;
+        if disclosed
+            != self.turn["review_sources"]
+                .as_array()
+                .is_some_and(|s| !s.is_empty())
+            || disclosed && (kind != "create" || self.turn["assignment_capability"] != CAPABILITY)
+        {
             return conflict("review_required");
         }
         let mut r = if kind == "create" {
@@ -498,14 +513,13 @@ impl Input<'_> {
         if !outbox::register(db, &r.id)? {
             return conflict("assignment_registration_failed");
         }
-        Ok(receipt(
-            &r,
-            &r.operation,
-            r.revision,
-            item,
-            kind,
-            json!(r.intent),
-        ))
+        let mut reply = receipt(&r, &r.operation, r.revision, item, kind, json!(r.intent));
+        if disclosed {
+            // An unavailable route or a failed card write rolls the entire
+            // tool call back, including every earlier item in this batch.
+            reply["review"] = issuance::review_intake(db, &r)?;
+        }
+        Ok(reply)
     }
 }
 

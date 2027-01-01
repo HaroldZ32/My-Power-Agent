@@ -421,7 +421,15 @@ impl Panel {
             && effect["input"]["item"].is_i64()
             && effect["input"]["outcome"].is_string()
             && effect["target"]["instance"].is_string())
-        .then(|| json!([r["id"], r["revision"], r["review_id"], effect]))
+        .then(|| {
+            json!([
+                r["id"],
+                r["revision"],
+                r["review_id"],
+                effect,
+                r["review_sources"]
+            ])
+        })
     }
 
     fn assignment_direct_binding(&self) -> Option<Value> {
@@ -1477,17 +1485,19 @@ fn assignment_review_requires_the_displayed_recipient_and_revision() {
         json!({"kind":"plan","id":"q","dispatch_protocol":2,"revision":1,"review_id":"v",
         "assignment_ref":"a","assignment_revision":2,
         "effect":{"kind":"goal","action":"create","assignment_format":agent_channel::secretary::ASSIGNMENT_REVIEW_FORMAT,
-        "dispatcher":"8390","manager_epoch":18,"leader":"8391","assignee":"8392","assignment_ref":"a",
+        "dispatcher":"8390","manager_epoch":18,"manager_state":"reserved","leader":"8391","assignee":"8392","assignment_ref":"a",
         "assignment_revision":2,"target":{"project":"a","instance":"p"},
         "input":{"item":1,"outcome":"x","dispatch":"execute"}}}),
     );
     let sent = |p: &Panel| serde_json::from_str::<Value>(&p.send("approve").1).unwrap();
     assert!(sent(&panel)["presented_format"].is_null());
-    assert!(plans::review(&panel.request)
-        .lines()
-        .next()
-        .unwrap()
-        .contains("8392"));
+    let review = plans::review(&panel.request);
+    let heading = review.lines().next().unwrap();
+    assert!(heading.contains("8392") && heading.contains("8390"));
+    assert!(heading.contains(tr("Send to manager for decision", "转交总经理决定")));
+    let mut after = panel.request.clone();
+    after["effect"]["manager_state"] = json!("completed");
+    assert!(plans::review(&after).starts_with(tr("Manager requested review", "总经理提请复核")));
     terminal
         .draw(|frame| panel.draw(frame, &pointer::Pointer::default()))
         .unwrap();
@@ -1495,6 +1505,13 @@ fn assignment_review_requires_the_displayed_recipient_and_revision() {
         sent(&panel)["presented_format"],
         agent_channel::secretary::ASSIGNMENT_REVIEW_FORMAT
     );
+    panel.request["review_sources"] = json!([{"view":"reports"}]);
+    assert!(sent(&panel)["presented_format"].is_null());
+    panel
+        .request
+        .as_object_mut()
+        .unwrap()
+        .remove("review_sources");
     panel.request["effect"]["assignee"] = json!("8393");
     assert!(sent(&panel)["presented_format"].is_null());
     panel.request["effect"]["assignment_revision"] = json!(3);

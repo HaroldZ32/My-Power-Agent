@@ -1,6 +1,7 @@
 //! Ordinary manager decisions on the third, assignment-backed provenance.
 //! Opaque data exercises only the durable protocol and transaction fences.
 use super::*;
+mod disclosed;
 
 fn begin_turn(s: &mut Store) -> Value {
     let key = mint_random_hex(16).unwrap();

@@ -123,6 +123,7 @@ pub(in crate::store::work) fn assignment_approved(
     let q = get(db, &id)?;
     let actual = effect(live, attempt, field(&q["effect"], "manager_state")?);
     if q["limits"] != *live
+        || q["review_sources"] != live["review_sources"]
         || q["effect"] != actual
         || q["review_id"] != sha256_hex(&json!([op, actual, live]).to_string())
     {
