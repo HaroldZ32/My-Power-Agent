@@ -211,6 +211,60 @@ fn approval(q: &Value) -> Value {
 }
 
 #[test]
+fn assignment_inventory_keeps_a_paused_revision_open_after_revocation() {
+    let (mut s, t) = lab(true, true);
+    let rec = create(&mut s, &t, 1, true);
+    assert!(advance(&mut s));
+    let original = review_card(&s);
+    let toggle = |s: &mut Store, turn: &Value, r: &Value, paused: bool| {
+        let mut req = dispatch_v2::tool(
+            turn,
+            &json!({"item":1,"assignment_ref":r["assignment_ref"],"expected_revision":r["revision"],
+                "changes":{"paused":paused}}),
+        );
+        req["tool"] = json!("assignment_revise");
+        s.secretary(&req).unwrap().value
+    };
+    let later = next(&mut s, &t);
+    let paused = toggle(&mut s, &later, &rec, true);
+    assert_eq!(paused["revision"], 2);
+    assert!(!advance(&mut s));
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM chat_requests WHERE state='revoked'"
+        ),
+        1
+    );
+    assert!(s.secretary(&approval(&original)).is_err());
+    let decision = disposition(&s, &rec);
+    assert_eq!(decision["status"], "continue_or_withdraw", "{decision}");
+    assert_eq!(decision["reason"], "paused");
+    assert_eq!(orders(&s), 0);
+
+    let last = next(&mut s, &later);
+    let resumed = toggle(&mut s, &last, &paused, false);
+    assert_eq!(resumed["revision"], 3);
+    assert_eq!(disposition(&s, &rec)["status"], "continue_or_withdraw");
+    assert!(advance(&mut s));
+    let replacement = review_card(&s);
+    assert_ne!(replacement["id"], original["id"]);
+    assert!(s.secretary(&approval(&original)).is_err());
+    assert_eq!(review_card(&s)["id"], replacement["id"]);
+    let decision = disposition(&s, &rec);
+    assert_eq!(decision["status"], "continue_or_withdraw");
+    assert_eq!(decision["reason"], "unfinished_reservation");
+    assert_eq!(orders(&s), 0);
+    s.secretary(&approval(&replacement)).unwrap();
+    let new = ticket(&mut s);
+    tool(&mut s, &new, "manager_submit", &submit(&new)).unwrap();
+    phase(&mut s, "finish", &new).unwrap();
+    assert_eq!(orders(&s), 1);
+    verify(&s);
+    assert_eq!(disposition(&s, &rec)["reason"], "issued_root");
+}
+
+#[test]
 fn assignment_inventory_binds_an_approved_handoff_to_its_archived_revision() {
     let (mut s, t) = lab(true, true);
     let rec = create(&mut s, &t, 1, true);

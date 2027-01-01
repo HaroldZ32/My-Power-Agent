@@ -526,3 +526,23 @@ fn unmapped_root_still_checks_office_project_and_assignment_approvals() {
     a["needs_appointment"] = json!(1);
     assert_eq!(check(&slot, Some(&a), None).reason, "appointment_mismatch");
 }
+
+#[test]
+fn assignment_inventory_applies_only_current_review_closures() {
+    let a = json!({"assignment":"a","revision":2});
+    for state in ["declined", "denied", "expired", "revoked", "cancelled"] {
+        let check = |id: &str, rev: i64| {
+            let review = json!({"assignment":id,"assignment_revision":rev,"state":state});
+            Evidence {
+                assignment: Some(&a),
+                reviews: vec![&review],
+                ..Default::default()
+            }
+            .decision("op")
+            .reason
+        };
+        assert_eq!(check("a", 2), "decision_closed");
+        assert_eq!(check("a", 1), "unissued");
+        assert_eq!(check("b", 2), "unissued");
+    }
+}

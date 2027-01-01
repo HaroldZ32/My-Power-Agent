@@ -312,10 +312,17 @@ impl Evidence<'_> {
             return history("missing_root_mapping");
         }
 
+        // Revising an assignment revokes open cards without closing the new
+        // revision. Keep historical receipts in the integrity checks above.
+        let current = |r: &Value| {
+            assignment.is_none_or(|a| {
+                r["assignment"] == a["assignment"] && r["assignment_revision"] == a["revision"]
+            })
+        };
         if self
             .reviews
             .iter()
-            .any(|r| r["state"] == "done" && r["decision"] == "approve")
+            .any(|r| current(r) && r["state"] == "done" && r["decision"] == "approve")
         {
             if !root && mapping.is_some() {
                 return recorded("review_receipt");
@@ -326,15 +333,19 @@ impl Evidence<'_> {
             return pending("dispatch", "approved_without_issuance");
         }
         if self.reviews.iter().any(|r| {
-            matches!(
-                r["state"].as_str(),
-                Some("declined" | "denied" | "expired" | "revoked" | "cancelled")
-            ) || matches!(r["decision"].as_str(), Some("reject" | "decline"))
+            current(r)
+                && (matches!(
+                    r["state"].as_str(),
+                    Some("declined" | "denied" | "expired" | "revoked" | "cancelled")
+                ) || matches!(r["decision"].as_str(), Some("reject" | "decline")))
         }) {
             return closed("decision_closed");
         }
         if self.root.is_some_and(|t| t["state"] == "cancelled") {
             return closed("dispatch_cancelled");
+        }
+        if assignment.is_some_and(|a| a["paused"] == 1) {
+            return pending("assignment", "paused");
         }
         if assignment.is_some() {
             return pending("assignment", "unissued");
