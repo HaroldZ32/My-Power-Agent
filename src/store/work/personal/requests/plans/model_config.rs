@@ -1988,6 +1988,24 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
             let clean_mode = field(e, "clean_mode")?;
             let mode = field(e, "mode")?;
             let mut input = e["input"].clone();
+            // The signed preview stores the seat token in input and the rest
+            // of the appointment in person and target. Preserve that receipt
+            // format, including for reviews already awaiting execution.
+            if mode == "on_demand" && clean_mode == "forget_preference" {
+                let target = &e["target"];
+                let person = &e["person"];
+                input["expected_appointment"] = workspace::on_demand_appointment(
+                    field(target, "project")?,
+                    field(target, "instance")?,
+                    target["version"]
+                        .as_u64()
+                        .ok_or_else(|| Error::Conflict("plan_conditions_changed".into()))?,
+                    field(person, "id")?,
+                    field(person, "identity")?,
+                    field(person, "role")?,
+                    person["appointment"].as_str(),
+                );
+            }
             input["request_id"] = json!(format!("chat-{id}-clean"));
             let step_out = if mode == "resident" {
                 roles::apply_service_or_forget_tx(tx, &input, &hosts)?

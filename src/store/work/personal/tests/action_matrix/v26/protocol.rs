@@ -2,6 +2,8 @@
 //! replies, text instructions, credentials, filesystem access or live hosts.
 use super::*;
 
+mod preference;
+
 fn opaque() -> String {
     mint_random_hex(12).unwrap()
 }
