@@ -546,3 +546,66 @@ fn assignment_inventory_applies_only_current_review_closures() {
         assert_eq!(check("b", 2), "unissued");
     }
 }
+
+#[test]
+fn assignment_inventory_keeps_legacy_slots_across_mapping_migration() {
+    for writer in [56, 57] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("mailbox.sqlite3");
+        Store::migrate_offline(&path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        previous_writer(&db, writer);
+        db.execute_batch(
+            r#"
+            BEGIN;
+            INSERT INTO dispatch_sources VALUES ('s','0','local','r','aud','session','private',1,1);
+            INSERT INTO dispatch_items VALUES ('s',0,'u','private','{}');
+            INSERT INTO dispatch_actions VALUES ('u','s',0,'root','op','a');
+            INSERT INTO dispatch_attempts VALUES ('root','op','a','completed','{"goal":"o"}',1,1);
+            INSERT INTO order_dispatch VALUES ('u','o','s',0,'hold','{}',NULL,1,1);
+            COMMIT;"#,
+        )
+        .unwrap();
+        let check = |db: &Connection| {
+            let audit = inventory(db).unwrap();
+            assert!(list(&audit, "operations").is_empty());
+            assert!(list(&audit, "without_operation").is_empty());
+            let [d] = list(&audit, "decisions") else {
+                panic!("expected one legacy operation")
+            };
+            assert_eq!(d["operation"], "op");
+            assert_eq!(d["order_id"], "o");
+            assert_eq!(d["disposition"]["status"], "unlinked");
+            assert_eq!(d["disposition"]["reason"], "missing_root_mapping");
+            assert!(!audit.to_string().contains("private"));
+            d.clone()
+        };
+        let before = check(&db);
+        drop(db);
+        Store::migrate_offline(&path).unwrap();
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(check(&db), before);
+
+        // A current protocol slot requires an exact map even if an action
+        // survives. Probe the projection on a deliberately incomplete copy.
+        for protocol in [2, 3] {
+            db.execute(
+                "UPDATE dispatch_items SET constraints_json=json_object('dispatch_protocol',?)",
+                [protocol],
+            )
+            .unwrap();
+            let audit = inventory(&db).unwrap();
+            assert!(audit["slots"][0]["operation"].is_null());
+            assert_eq!(
+                audit["without_operation"][0]["disposition"]["reason"],
+                "root_without_operation"
+            );
+            assert_eq!(audit["decisions"][0]["disposition"]["status"], "reconcile");
+        }
+    }
+}
+
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/previous_writer.rs"
+));

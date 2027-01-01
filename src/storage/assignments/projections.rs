@@ -147,14 +147,21 @@ fn verify_workbench(db: &Connection, audit: &mut Value) -> Result<()> {
 pub(super) fn facts(db: &Connection) -> Result<Value> {
     let mut audit = json!({});
     audit["operations"] = Value::Array(mappings(db)?);
-    // Only expose a slot's evidence when it is a verified mapping, or
-    // when an action identifies the same slot on older databases.
+    // Upgrading 56/57 creates the mapping table but does not fill in old
+    // slots. Keep the original action link for those sources only. It can
+    // identify the historical operation, never prove a missing mapping.
+    let legacy = "(SELECT a.operation FROM dispatch_actions a WHERE a.uid=i.uid
+          AND a.source=i.source AND a.slot=i.slot ORDER BY a.action='root' DESC LIMIT 1)";
     let operation = if has_table(db, "dispatch_call_items")? {
-        "(SELECT m.operation_id FROM dispatch_call_items m WHERE m.op_kind='root'
-          AND m.source_id=i.source AND m.item=i.slot+1 AND m.operation_id=i.evidence)"
+        format!(
+            "CASE WHEN coalesce(i.constraints_json->>'dispatch_protocol',1)=1
+          AND NOT EXISTS(SELECT 1 FROM dispatch_call_items x WHERE x.source_id=i.source)
+          THEN {legacy}
+          ELSE (SELECT m.operation_id FROM dispatch_call_items m WHERE m.op_kind='root'
+          AND m.source_id=i.source AND m.item=i.slot+1 AND m.operation_id=i.evidence) END"
+        )
     } else {
-        "(SELECT a.operation FROM dispatch_actions a WHERE a.uid=i.uid AND a.source=i.source
-          AND a.slot=i.slot ORDER BY a.action='root' DESC LIMIT 1)"
+        legacy.to_owned()
     };
     let slots = format!(
         "SELECT json_object('operation',{operation},
