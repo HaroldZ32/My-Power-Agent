@@ -52,6 +52,12 @@ fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
     properties["route"]["default"] = json!(Route::Appointed);
     properties["route"]["description"] = json!("Use appointed by default. Select leader only when the human explicitly requests direct dispatch.");
     properties["review"]["default"] = json!(Review::Policy);
+    properties["require_independent"]["default"] = json!(false);
+    properties["require_independent"]["description"] = json!(concat!(
+        "Set true when the deliverable needs independent verification. ",
+        "This binds the order to a verifier independent of the authors. ",
+        "Describe the checks and any required verifier in the outcome as well."
+    ));
     properties["delivery"]["default"] = json!(Delivery::Policy);
     properties["delivery"]["description"] = json!(concat!(
         "policy leaves future delivery subject to a separate authorization and grants none now. ",
