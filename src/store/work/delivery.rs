@@ -222,6 +222,10 @@ fn create(
         .ok_or_else(|| Error::Conflict("missing_leader".into()))?;
     let executor = if r.get("executor").is_some() {
         field(r, "executor")?
+    } else if let Some(previous) = prior {
+        // A change of destination or source does not reassign the executor.
+        // Recheck the seat below and never carry authorization to a new order.
+        field(previous, "executor")?
     } else {
         leader
     };

@@ -333,7 +333,7 @@ mpa_project issue --name A '{"action":"verify","id":"I-替换","round":1,"serial
 | `SUCCEEDED` | `receipt` 保留版本、快照、根摘要、目标、内容摘要、字节数和确认时间。核验发现后续改动时仍保留原回执 |
 
 - `delivery.get`、`delivery.history` 按 `id` 查单或操作历史。后者及 `delivery.list` 每页最多 32 项，下一页传 `after` 等于上页的 `cursor`。核对命令沿用示例中的 `base`。目录的 `digest` 是快照根摘要，`bytes` 累加普通文件长度。包的 `digest` 是整个 tar 文件的 SHA-256。
-- 每次更改工单前重读最新订单和看板，传 `expected_instance`、工单 `id`、订单 `serial`、看板 `version` 及新的 `request_id`。用 `delivery.reassign` 加 `executor` 改派，保留初始 Leader 和原始要求。更换 Leader 或人员离任会使未发出的授权失效。改目标或来源用 `delivery.revise` 加完整建单字段，生成关联的新单，重新授权。
+- 每次更改工单前重读最新订单和看板，传 `expected_instance`、工单 `id`、订单 `serial`、看板 `version` 及新的 `request_id`。用 `delivery.reassign` 加 `executor` 改派，保留初始 Leader 和原始要求。更换 Leader 或人员离任会使未发出的授权失效。改目标或来源时，用 `delivery.revise` 提交完整建单字段。省略 `executor` 会沿用原单执行人并重新检查席位。关联的新单必须重新授权。
 - `delivery.revoke` 撤权，`delivery.cancel` 取消。单独停用某个出口用 `delivery.adapter`，传项目实例、看板版本、请求 ID、`method` 和 `enabled:false`。重新启用不会恢复旧授权。撤权对已经发出的动作保留核对义务。不得自动删除、覆盖或撤回目标上的产物。
 - 服务重启后准备中断的单按已知失败处理，已发出但无回执的单转为待核对。失去响应时使用原操作的目标身份及内容核对。即使另一个文件字节完全相同，也不能据此替原操作签收。
 
