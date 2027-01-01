@@ -15,6 +15,8 @@ impl App {
         thread.other_pending.clear();
         thread.activity.clear();
         thread.assignment_alerts.clear();
+        thread.notices = Value::Null;
+        thread.tray = None;
         thread.has_activity = false;
         thread.live.clear();
         thread.reading = reading::Viewport::default();

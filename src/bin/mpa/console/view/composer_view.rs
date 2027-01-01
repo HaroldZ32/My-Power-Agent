@@ -12,7 +12,7 @@ pub(in crate::console) fn visible(value: &str) -> String {
         .collect()
 }
 
-fn wrapped(editor: &Editor, width: usize) -> (Vec<String>, usize, usize) {
+pub(super) fn wrapped(editor: &Editor, width: usize) -> (Vec<String>, usize, usize) {
     let mut lines = vec![String::new()];
     let (mut x, mut cursor) = (0, (0, 0));
     for (i, g) in editor.text.grapheme_indices(true) {
@@ -46,7 +46,7 @@ impl App {
     pub(super) fn draw_composer(&mut self, f: &mut Frame, body: Rect, hint: Rect, footer: Rect) {
         let (lines, x, y) = wrapped(&self.composer.draft.editor, body.width as usize - 2);
         let height = (lines.len().min(5) as u16 + 2).min(body.height.saturating_sub(3));
-        let handoff = self.ready_notice();
+        let handoff = self.home_actions();
         let [activity, alert, input] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(u16::from(handoff.is_some())),

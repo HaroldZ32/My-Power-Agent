@@ -281,6 +281,9 @@ impl App {
                 return Ok(());
             }
         };
+        if scope["order_version"].is_number() && scope["order_version"] != goal["version"] {
+            return Err(STALE.into());
+        }
         let Some(review) = promotion::Review::new(&board, goal) else {
             // Non-versioned goals and other decision types use the normal inbox.
             let req = json!({"view":"activity","kind":"order","id":goal["id"],"project":project,"instance":scope["instance"]});

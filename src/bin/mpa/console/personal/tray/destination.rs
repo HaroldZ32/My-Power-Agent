@@ -1,0 +1,289 @@
+//! Project evidence is read only after the user opens a verified project
+//! destination. The home lookup supplies no permission for a project action.
+use super::*;
+
+fn checks(board: &Value, target: &Value) -> Result<Vec<Value>> {
+    if !target["instance"].is_string()
+        || !target["order_id"].is_string()
+        || !target["order_version"].is_u64()
+        || board["project"] != target["project"]
+        || board["instance"] != target["instance"]
+        || !board["version"].is_u64()
+    {
+        return Err(STALE.into());
+    }
+    let root = &target["order_id"];
+    let orders = items(&board["orders"]);
+    if !orders.iter().any(|o| {
+        o["id"] == *root && o["parent"].is_null() && o["version"] == target["order_version"]
+    }) {
+        return Err(STALE.into());
+    }
+    let mut rows = Vec::new();
+    for o in orders
+        .iter()
+        .filter(|o| (o["id"] == *root || o["parent"] == *root) && o["reconciliation"].is_string())
+    {
+        if !o["id"].is_string()
+            || !o["run"].is_null()
+            || !matches!(o["state"].as_str(), Some("WAITING" | "CANCELLED"))
+        {
+            return Err(STALE.into());
+        }
+        rows.push(json!({"project":board["project"],"instance":board["instance"],"version":board["version"],
+            "id":o["id"],"owner":o["owner"],"run":o["reconciliation"],"outcome":o["outcome"],"note":o["note"],
+            "state":o["state"],"allowed":o["state"]=="WAITING" && board["status"]=="active" && board["enabled"]==true}));
+    }
+    Ok(rows)
+}
+
+impl Tray {
+    fn prepare_check(&mut self, live: &[Value]) -> Result<()> {
+        let pinned = self.checks.get(self.checking).ok_or(STALE)?;
+        if pinned["allowed"] != true || !live.contains(pinned) {
+            return Err(STALE.into());
+        }
+        let note = self.note.as_ref().ok_or(STALE)?.text.trim();
+        if note.is_empty() || note.len() > 2048 {
+            return Err(tr(
+                "Explain the check in 1–2048 bytes",
+                "请填写核查依据，最多 2048 字节",
+            )
+            .into());
+        }
+        self.confirm = Some(
+            json!({"action":"run.reconcile","request_id":mint_random_hex(16).map_err(|e|e.to_string())?,
+           "version":pinned["version"],"expected_instance":pinned["instance"],"id":pinned["id"],
+           "run":pinned["run"],"no_effect":true,"note":note}),
+        );
+        Ok(())
+    }
+}
+
+impl App {
+    async fn open_tray_request(&mut self, client: &AdminClient, tray: &Tray) -> Result<()> {
+        let selected = tray.pending();
+        let id = selected["id"].as_str().ok_or(STALE)?;
+        let r = self
+            .tray_read(client, json!({"action":"personal.request","id":id}))
+            .await?;
+        if r["id"] != id
+            || r["requester"]["identity"] != self.personal.identity()
+            || r["revision"] != selected["revision"]
+            || r["assignment_ref"] != tray.detail["assignment_ref"]
+            || r["assignment_revision"] != tray.detail["revision"]
+            || !matches!(r["state"].as_str(), Some("pending" | "deferred"))
+        {
+            return Err(STALE.into());
+        }
+        self.personal.tray = None;
+        self.personal.shown.insert(id.to_owned());
+        self.personal.panel = Some(requests::Panel::new(r));
+        Ok(())
+    }
+
+    pub(super) async fn tray_destination(
+        &mut self,
+        client: &AdminClient,
+        tray: &mut Tray,
+        command: &str,
+    ) -> Result<bool> {
+        if command == "pending" || command == "go" && tray.pending().is_object() {
+            self.open_tray_request(client, tray).await?;
+            return Ok(true);
+        }
+        let target = &tray.detail["target"];
+        if !target.is_object() {
+            self.personal.tray = None;
+            self.notice = tr("Returned to chat · no change", "已返回对话，交办未变更").into();
+            return Ok(true);
+        }
+        let project = target["project"].as_str().ok_or(STALE)?;
+        let board = client.work(project, json!({"action":"list"})).await?;
+        let live = checks(&board, target)?;
+        if command == "preview" {
+            tray.prepare_check(&live)?;
+            return Ok(false);
+        }
+        if command == "confirm" {
+            let picked = tray.checks.get(tray.checking).ok_or(STALE)?;
+            let req = tray.confirm.as_ref().ok_or(STALE)?;
+            if !live.contains(picked)
+                || picked["allowed"] != true
+                || req["id"] != picked["id"]
+                || req["run"] != picked["run"]
+                || req["version"] != picked["version"]
+                || req["expected_instance"] != picked["instance"]
+            {
+                return Err(STALE.into());
+            }
+            let reply = client.work(project, req.clone()).await?;
+            if reply["state"] != "READY" || reply["id"] != req["id"] || reply["run"] != req["run"] {
+                return Err(STALE.into());
+            }
+            self.personal.tray = None;
+            self.personal.outbox.invalidate();
+            self.notice = tr("Check saved · order ready", "核查已记录，工单已就绪").into();
+            return Ok(true);
+        }
+        if items(&tray.detail["actions"]).contains(&json!("inspect_run")) {
+            if live.is_empty() {
+                return Err(STALE.into());
+            }
+            tray.checks = live;
+            tray.checking = 0;
+            tray.scroll = 0;
+            return Ok(false);
+        }
+        if !live.is_empty() {
+            return Err(STALE.into());
+        }
+        self.personal.tray = None;
+        if tray.detail["state"] == "submitted" {
+            let mut scope = target.clone();
+            scope["kind"] = json!("review");
+            scope["id"] = target["order_id"].clone();
+            self.review_ready(client, &scope.to_string()).await?;
+        } else {
+            let req = json!({"view":"activity","project":project,"instance":target["instance"],
+                "kind":"order","id":target["order_id"]});
+            self.project_decisions(client, &req.to_string()).await?;
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn opaque() -> String {
+        mint_random_hex(12).unwrap()
+    }
+    fn target() -> Value {
+        json!({"project":"delta","instance":opaque(),"order_id":opaque(),"order_version":5})
+    }
+    fn detail(target: &Value) -> Value {
+        json!({"assignment_ref":opaque(),"revision":3,"operation_id":opaque(),"summary":opaque(),
+            "item":1,"project":"delta","execution":{"phase":"reconcile","order_version":5},"state":"reconcile",
+            "lane":"decision","handler":"human","actions":["history","inspect_run"],"target":target,"pending":[],
+            "notices":{"items":[{"notice_id":opaque(),"kind":"root_reconcile","created_ms":42}]},
+            "history":{"revisions":[{"revision":3,"kind":"revise","created_ms":33}]}})
+    }
+
+    #[test]
+    fn tray_never_uses_a_different_instance_root_or_run_for_a_check() {
+        let t = target();
+        let child = opaque();
+        let run = opaque();
+        let mut board = json!({"project":"delta","instance":t["instance"],"version":42,"enabled":true,
+            "status":"active","orders":[{"id":t["order_id"],"version":5,"state":"WAITING"},
+            {"id":child,"parent":t["order_id"],"state":"WAITING","reconciliation":run},
+            {"id":opaque(),"parent":opaque(),"state":"WAITING","reconciliation":opaque()}]});
+        let live = checks(&board, &t).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0]["id"], child);
+        let mut tray = Tray {
+            detail: detail(&t),
+            checks: live.clone(),
+            note: Some(Editor::default()),
+            ..Tray::default()
+        };
+        assert!(tray.prepare_check(&live).is_err());
+        tray.paste(&opaque());
+        let mut wrong = t.clone();
+        wrong["instance"] = json!(opaque());
+        assert!(checks(&board, &wrong).is_err());
+        wrong = t.clone();
+        wrong["order_version"] = json!(6);
+        assert!(checks(&board, &wrong).is_err());
+        let mut changed = board.clone();
+        changed["orders"][1]["reconciliation"] = json!(opaque());
+        assert!(tray.prepare_check(&checks(&changed, &t).unwrap()).is_err());
+        changed = board.clone();
+        changed["version"] = json!(43);
+        assert!(tray.prepare_check(&checks(&changed, &t).unwrap()).is_err());
+        assert!(tray.confirm.is_none());
+        tray.prepare_check(&live).unwrap();
+        let req = tray.confirm.unwrap();
+        assert_eq!(req["id"], child);
+        assert_eq!(req["run"], run);
+        assert_eq!(req["version"], 42);
+        assert_eq!(req["expected_instance"], t["instance"]);
+        assert_eq!(req["no_effect"], true);
+        board["orders"][1]["state"] = json!("CANCELLED");
+        assert_eq!(checks(&board, &t).unwrap()[0]["allowed"], false);
+    }
+
+    fn home() -> App {
+        let mut app = App {
+            tab: Tab::Conversation,
+            ..Default::default()
+        };
+        app.room.status = json!({"capabilities":["personal.chat.v1","personal.dispatch.v2"]});
+        app.personal.model = json!({"harness":"pi","model":"fixture"});
+        app.personal.cursor = crate::console::snapshot::Cursor::from_page(
+            &json!({"view_epoch":"e","snapshot_seq":8}),
+        )
+        .unwrap();
+        app
+    }
+
+    #[test]
+    fn tray_is_explicit_preserves_the_editor_and_never_acks_unpainted_content() {
+        let mut app = home();
+        let draft = opaque();
+        app.composer.draft.editor.insert(&draft);
+        assert!(matches!(
+            app.key(KeyCode::F(7).into()),
+            Some((Op::Personal(Operation::Tray), _))
+        ));
+        let row = detail(&target());
+        app.personal.tray = Some(Tray {
+            page: json!({"items":[row],"counts":{"decision":1,"active":0,"review":0,"closed":0}}),
+            ..Tray::default()
+        });
+        let tray = app.personal.tray.as_mut().unwrap();
+        assert!(tray.detail_query().is_ok());
+        tray.detail = row.clone();
+        let mut changed = row.clone();
+        changed["target"]["order_version"] = json!(6);
+        assert!(!tray.matches(&changed));
+        assert!(tray.matches(&row));
+        for (w, h, visible) in [
+            (22, 9, false),
+            (32, 12, true),
+            (116, 38, true),
+            (17, 8, false),
+        ] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let tray = app.personal.tray.as_ref().unwrap();
+            assert_eq!(tray.painted, visible);
+            assert!(tray.notice()["read_ms"].is_null());
+        }
+        app.paste(&opaque());
+        assert!(app.key(KeyCode::F(7).into()).is_none());
+        assert!(app.personal.tray.is_none());
+        assert_eq!(app.composer.draft.editor.text, draft);
+    }
+
+    #[test]
+    fn tray_related_reads_never_roll_back_the_conversation_or_survive_scope_loss() {
+        let mut app = home();
+        let doc = |e: &str, n: u64| json!({"view_epoch":e,"snapshot_seq":n});
+        assert!(!app.personal.cursor.allows_related(&doc("e", 7)));
+        assert!(app.personal.cursor.allows_related(&doc("e", 13)));
+        assert!(app.personal.cursor.allows_related(&doc("e", 9)));
+        assert!(!app.personal.cursor.allows_related(&doc("other", 88)));
+        app.personal.tray = Some(Tray {
+            detail: detail(&target()),
+            ..Tray::default()
+        });
+        app.personal.notices = json!({"items":[opaque()]});
+        app.personal_change(&doc("other", 1));
+        assert!(app.personal.tray.is_none() && app.personal.notices.is_null());
+        assert!(!app.personal.cursor.allows_related(&doc("other", 2)));
+    }
+}

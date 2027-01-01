@@ -169,6 +169,16 @@ impl Cursor {
         self.epoch.is_some()
     }
 
+    // A related read cannot establish an identity, roll back a page
+    // or advance the floor for the full conversation.
+    pub(super) fn allows_related(&self, value: &Value) -> bool {
+        !self.blocked
+            && !self.expired()
+            && stamp(value).is_some_and(|(epoch, seq)| {
+                self.epoch.as_deref() == Some(epoch) && seq >= self.floor
+            })
+    }
+
     pub(super) fn expired(&self) -> bool {
         self.deadline.is_some_and(|d| d <= now())
     }

@@ -1,0 +1,420 @@
+//! Explicit home controls. No draft, result, project body or keyboard
+//! shortcut is submitted to the conversation host by opening this view.
+use super::*;
+mod destination;
+
+pub(in crate::console) const LANES: [&str; 4] = ["decision", "active", "review", "closed"];
+const STALE: &str = "Assignment changed · 交办已变化，请刷新";
+
+#[derive(Default, Clone)]
+pub(in crate::console) struct Tray {
+    pub page: Value,
+    pub lane: usize,
+    pub index: usize,
+    after: Vec<String>,
+    pub detail: Value,
+    pub notice_index: usize,
+    pub request_index: usize,
+    pub scroll: u16,
+    pub painted: bool,
+    pub checks: Vec<Value>,
+    pub checking: usize,
+    pub note: Option<Editor>,
+    pub confirm: Option<Value>,
+}
+
+impl Tray {
+    pub fn focus(&self) -> (String, usize) {
+        let mode = if self.confirm.is_some() {
+            "confirm"
+        } else if self.note.is_some() {
+            "note"
+        } else if !self.checks.is_empty() {
+            "inspect"
+        } else if self.detail.is_object() {
+            "detail"
+        } else {
+            "list"
+        };
+        (
+            format!(
+                "{}:{}:{}:{}",
+                mode,
+                self.lane,
+                text(&self.chosen()["assignment_ref"]),
+                self.checking
+            ),
+            self.index,
+        )
+    }
+    pub fn chosen(&self) -> &Value {
+        if self.detail.is_object() {
+            &self.detail
+        } else {
+            &self.page["items"][self.index]
+        }
+    }
+    pub fn notice(&self) -> &Value {
+        &self.detail["notices"]["items"][self.notice_index]
+    }
+    pub fn pending(&self) -> &Value {
+        &self.detail["pending"][self.request_index]
+    }
+    pub fn paste(&mut self, value: &str) {
+        if let Some(note) = self.note.as_mut().filter(|_| self.confirm.is_none()) {
+            note.insert(value);
+        }
+    }
+    fn detail_query(&self) -> Result<Value> {
+        let row = self.chosen();
+        if !row["assignment_ref"].is_string() {
+            return Err(STALE.into());
+        }
+        Ok(
+            json!({"action":"personal.matter","assignment_ref":row["assignment_ref"],
+            "revision":row["revision"],"operation_id":row["operation_id"]}),
+        )
+    }
+    fn reset_detail(&mut self) {
+        self.detail = Value::Null;
+        self.notice_index = 0;
+        self.request_index = 0;
+        self.scroll = 0;
+        self.painted = false;
+        self.checks.clear();
+        self.checking = 0;
+        self.note = None;
+        self.confirm = None;
+    }
+    fn move_index(index: &mut usize, len: usize, forward: bool) {
+        if len > 0 {
+            *index = (*index + if forward { 1 } else { len - 1 }) % len;
+        }
+    }
+}
+
+fn action(command: &str) -> Option<(Op, String)> {
+    Some((Op::Personal(Operation::Tray), command.to_owned()))
+}
+
+impl App {
+    pub(in crate::console) fn home_actions(&self) -> Option<String> {
+        let ready = self.ready_notice();
+        if !self.personal_home() || !self.personal.secretary() {
+            return ready;
+        }
+        let unread = &self.personal.notices;
+        let count = items(&unread["items"]).len();
+        let mut label = format!(" F7  {}", tr("Assignments", "交办"));
+        if count > 0 {
+            label.push_str(&format!(
+                " · {}{} {}",
+                count,
+                if unread["cursor"].is_string() {
+                    "+"
+                } else {
+                    ""
+                },
+                tr("unread", "条未读")
+            ));
+        }
+        if !self.personal.assignment_alerts.is_empty() {
+            label.push_str(tr(" · Manager needs attention", " · 经理异常"));
+        }
+        if let Some(s) = ready {
+            label.push_str("    ");
+            label.push_str(&s)
+        }
+        Some(label)
+    }
+
+    pub(in crate::console) fn tray_key(&mut self, key: KeyEvent) -> Option<(Op, String)> {
+        use KeyCode::*;
+        let tray = self.personal.tray.as_mut()?;
+        if key.code == F(7) {
+            self.personal.tray = None;
+            return None;
+        }
+        if key.code == Esc {
+            if tray.confirm.take().is_some() || tray.note.take().is_some() {
+                return None;
+            }
+            if !tray.checks.is_empty() {
+                tray.checks.clear();
+                tray.scroll = 0;
+                return None;
+            }
+            if tray.detail.is_object() {
+                tray.reset_detail();
+                return action("reload");
+            }
+            self.personal.tray = None;
+            return None;
+        }
+        if tray.confirm.is_some() {
+            match key.code {
+                Up | PageUp => tray.scroll = tray.scroll.saturating_sub(1),
+                Down | PageDown => tray.scroll = tray.scroll.saturating_add(1),
+                _ => {}
+            }
+            if matches!(key.code, Char('Y' | 'y')) && key.kind == KeyEventKind::Press {
+                return action("confirm");
+            }
+            return None;
+        }
+        if let Some(note) = &mut tray.note {
+            if key.code == Enter {
+                return action("preview");
+            }
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                note.edit(key.code);
+            }
+            return None;
+        }
+        if !tray.checks.is_empty() {
+            match key.code {
+                Left | Right | Tab => {
+                    Tray::move_index(&mut tray.checking, tray.checks.len(), key.code != Left);
+                    tray.scroll = 0;
+                }
+                Char('n' | 'N') if tray.checks[tray.checking]["allowed"] == true => {
+                    tray.note = Some(Editor::default());
+                }
+                Up | PageUp => tray.scroll = tray.scroll.saturating_sub(1),
+                Down | PageDown => tray.scroll = tray.scroll.saturating_add(1),
+                Char('r' | 'R') => return action("detail"),
+                _ => {}
+            }
+        } else if tray.detail.is_object() {
+            match key.code {
+                Char('r' | 'R') => return action("detail"),
+                Char('m' | 'M')
+                    if tray.notice()["read_ms"].is_null() && tray.notice().is_object() =>
+                {
+                    return action("read")
+                }
+                Char('h' | 'H') if tray.detail["history"]["before"].is_number() => {
+                    return action("history")
+                }
+                Char('p' | 'P') if tray.pending().is_object() => return action("pending"),
+                Char('s' | 'S')
+                    if items(&tray.detail["options"])
+                        .iter()
+                        .any(|s| s == "appointment" || s == "configure") =>
+                {
+                    self.personal.tray = None;
+                    self.switch(self::Tab::Settings);
+                    return None;
+                }
+                Tab if tray.pending().is_object() => Tray::move_index(
+                    &mut tray.request_index,
+                    items(&tray.detail["pending"]).len(),
+                    true,
+                ),
+                Left | Right if tray.notice().is_object() => {
+                    if key.code == Right
+                        && tray.notice_index + 1 == items(&tray.detail["notices"]["items"]).len()
+                        && tray.detail["notices"]["cursor"].is_string()
+                    {
+                        return action("more_notices");
+                    }
+                    Tray::move_index(
+                        &mut tray.notice_index,
+                        items(&tray.detail["notices"]["items"]).len(),
+                        key.code == Right,
+                    );
+                    tray.painted = false;
+                }
+                Up => tray.scroll = tray.scroll.saturating_sub(1),
+                Down => tray.scroll = tray.scroll.saturating_add(1),
+                PageUp => tray.scroll = tray.scroll.saturating_sub(6),
+                PageDown => tray.scroll = tray.scroll.saturating_add(6),
+                Enter | F(6) => return action("go"),
+                _ => {}
+            }
+        } else {
+            match key.code {
+                Left | Right | Tab | BackTab => {
+                    return action(if matches!(key.code, Left | BackTab) {
+                        "previous_lane"
+                    } else {
+                        "next_lane"
+                    })
+                }
+                Up | Down => Tray::move_index(
+                    &mut tray.index,
+                    items(&tray.page["items"]).len(),
+                    key.code == Down,
+                ),
+                PageDown if tray.page["cursor"].is_string() => return action("next"),
+                PageUp if !tray.after.is_empty() => return action("previous"),
+                Char('r' | 'R') => return action("first"),
+                Enter if tray.chosen().is_object() => return action("detail"),
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+impl App {
+    // Only the selected occurrence, after terminal.draw has succeeded.
+    // This receipt never records a read or advances another inbox entry.
+    pub(in crate::console) async fn tray_drawn(&mut self) {
+        let Some(tray) = &mut self.personal.tray else {
+            return;
+        };
+        if !std::mem::take(&mut tray.painted) || tray.notice()["displayed_ms"].is_number() {
+            return;
+        }
+        let Some(id) = tray.notice()["notice_id"].as_str() else {
+            return;
+        };
+        let req = json!({"action":"personal.notice_ack","notice_id":id,"stage":"displayed"});
+        let result = tokio::time::timeout(Duration::from_millis(500), async {
+            options()?.connect_client().await?.secretary(req).await
+        })
+        .await;
+        if let Ok(Ok(reply)) = result {
+            if reply["notice_id"] == id && self.personal.cursor.allows_related(&reply) {
+                tray.detail["notices"]["items"][tray.notice_index] = reply;
+            }
+        }
+    }
+
+    async fn tray_read(&self, client: &AdminClient, req: Value) -> Result<Value> {
+        let page = client.secretary(req).await?;
+        if !self.personal.cursor.allows_related(&page) {
+            return Err(STALE.into());
+        }
+        Ok(page)
+    }
+
+    async fn tray_list(&self, client: &AdminClient, tray: &mut Tray, command: &str) -> Result<()> {
+        let mut anchor = tray.chosen()["assignment_ref"].clone();
+        match command {
+            "next" => {
+                tray.after
+                    .push(tray.page["cursor"].as_str().ok_or(STALE)?.to_owned());
+                anchor = Value::Null;
+            }
+            "previous" => {
+                tray.after.pop();
+                anchor = Value::Null;
+            }
+            "next_lane" | "previous_lane" => {
+                Tray::move_index(&mut tray.lane, LANES.len(), command == "next_lane");
+                tray.after.clear();
+                anchor = Value::Null;
+            }
+            "open" | "first" => {
+                tray.after.clear();
+            }
+            _ => {}
+        }
+        let mut req = json!({"action":"personal.matters","lane":LANES[tray.lane]});
+        if let Some(id) = tray.after.last() {
+            req["after"] = json!(id);
+        }
+        let mut page = self.tray_read(client, req).await?;
+        if command == "open" && items(&page["items"]).is_empty() {
+            if let Some(i) = [2, 1, 3]
+                .into_iter()
+                .find(|&i| page["counts"][LANES[i]].as_u64().unwrap_or(0) > 0)
+            {
+                tray.lane = i;
+                page = self
+                    .tray_read(client, json!({"action":"personal.matters","lane":LANES[i]}))
+                    .await?;
+            }
+        }
+        tray.index = items(&page["items"])
+            .iter()
+            .position(|r| r["assignment_ref"] == anchor)
+            .unwrap_or(0);
+        tray.page = page;
+        tray.reset_detail();
+        Ok(())
+    }
+
+    pub(super) async fn tray_action(&mut self, client: &AdminClient, command: &str) -> Result<()> {
+        if !self.personal.secretary() {
+            return Err(STALE.into());
+        }
+        let mut tray = if command == "open" {
+            Tray::default()
+        } else {
+            self.personal.tray.clone().ok_or(STALE)?
+        };
+        match command {
+            "open" | "reload" | "first" | "next" | "previous" | "next_lane" | "previous_lane" => {
+                self.tray_list(client, &mut tray, command).await?;
+            }
+            "read" => {
+                let id = tray.notice()["notice_id"].as_str().ok_or(STALE)?;
+                if !tray.notice()["displayed_ms"].is_number() {
+                    return Err(tr("Refresh this notice first", "请先刷新并查看此提醒").into());
+                }
+                let ack = self
+                    .tray_read(
+                        client,
+                        json!({"action":"personal.notice_ack","notice_id":id,"stage":"read"}),
+                    )
+                    .await?;
+                if ack["notice_id"] != id || !ack["read_ms"].is_number() {
+                    return Err(STALE.into());
+                }
+                tray.detail["notices"]["items"][tray.notice_index] = ack;
+                self.personal.outbox.invalidate();
+            }
+            "detail" | "history" | "more_notices" => {
+                let mut req = tray.detail_query()?;
+                if command == "history" {
+                    req["before"] = tray.detail["history"]["before"].clone()
+                }
+                if command == "more_notices" {
+                    req["notice_after"] = tray.detail["notices"]["cursor"].clone()
+                }
+                let detail = self.tray_read(client, req).await?;
+                tray.reset_detail();
+                tray.detail = detail;
+            }
+            "go" | "pending" | "preview" | "confirm" => {
+                let fresh = self.tray_read(client, tray.detail_query()?).await?;
+                if !tray.matches(&fresh) {
+                    tray.reset_detail();
+                    tray.detail = fresh;
+                    self.personal.tray = Some(tray);
+                    return Err(STALE.into());
+                }
+                if self.tray_destination(client, &mut tray, command).await? {
+                    return Ok(());
+                }
+            }
+            _ => return Err(STALE.into()),
+        }
+        self.personal.tray = Some(tray);
+        Ok(())
+    }
+}
+
+impl Tray {
+    fn matches(&self, fresh: &Value) -> bool {
+        [
+            "assignment_ref",
+            "revision",
+            "operation_id",
+            "target",
+            "state",
+            "actions",
+            "pending",
+            "alert",
+            "execution",
+        ]
+        .iter()
+        .all(|k| fresh[*k] == self.detail[*k])
+    }
+}

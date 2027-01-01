@@ -596,6 +596,9 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if self.personal.tray.is_some() {
+            return self.tray_key(key);
+        }
         if let Some(panel) = &mut self.personal.panel {
             let decision = panel.key(key)?;
             self.personal.panel = None;
@@ -1294,6 +1297,7 @@ async fn session(
         }
         listener.prepare(app);
         terminal.draw(|f| app.draw(f))?;
+        app.tray_drawn().await;
         listener.drawn(app).await;
         let next = match pending.pop_front() {
             Some((focus, event)) if focus == app.focus() || matches!(event, Event::Resize(..)) => {

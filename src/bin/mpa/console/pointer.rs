@@ -46,6 +46,7 @@ pub(super) struct Focus {
     tab: Tab,
     peer: String,
     decision: Option<(String, u64)>,
+    tray: Option<(String, usize)>,
     dialog: bool,
     menu: bool,
     editing: bool,
@@ -164,6 +165,7 @@ impl App {
         Focus {
             tab: self.tab,
             peer: text(&self.personal.peer["address"]["identity"]).to_owned(),
+            tray: self.personal.tray.as_ref().map(|t| t.focus()),
             decision: self.personal.panel.as_ref().map(|p| {
                 (
                     text(&p.request["id"]).to_owned(),
@@ -231,6 +233,13 @@ impl App {
         use MouseEventKind::*;
         if !self.pointer.enabled {
             return None;
+        }
+        if self.personal.tray.is_some() {
+            return match m.kind {
+                ScrollUp => self.key(KeyCode::Up.into()),
+                ScrollDown => self.key(KeyCode::Down.into()),
+                _ => None,
+            };
         }
         let focus = self.focus();
         let zone = self.pointer.hit(m.column, m.row);
