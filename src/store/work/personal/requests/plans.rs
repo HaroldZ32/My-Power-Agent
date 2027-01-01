@@ -940,6 +940,11 @@ fn present_proposal(call: &Call<'_>, proposal: Preview, prior: &Value) -> Result
                 },
             )?;
             let mut body = json!({"state":"unavailable","reason":reason});
+            if reason == "supply_local_output" {
+                body["next_steps"] = json!([
+                    "An explicit destination must be attached locally with Add local source (添加本机来源). A path in chat or a text answer cannot select it. Do not repeat it, request a path in chat or fall back to another destination. A separate review is still required."
+                ]);
+            }
             if let Some(m) = matter {
                 body["matter_id"] = m["matter_id"].clone();
                 body["matter_revision"] = m["revision"].clone();

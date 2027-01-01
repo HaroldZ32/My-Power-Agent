@@ -205,3 +205,73 @@ fn report_matches_the_verified_candidate_to_the_run_output() {
         0
     );
 }
+
+#[test]
+fn delivery_output_indexes_only_the_current_local_selection() {
+    let (p, mut daemon, version) = ready();
+    daemon.stop();
+    let mut store = Store::open(
+        &p.ws.state_dir().join("mailbox.sqlite3"),
+        256,
+        Default::default(),
+    )
+    .unwrap();
+    let profile = secretary(
+        &mut store,
+        json!({"action":"profile","role":"secretary","version":0,
+            "profile":{"harness":"pi","model":"fixture/bench"}}),
+    );
+    secretary(
+        &mut store,
+        json!({"action":"access","version":profile["version"],"project":"snap",
+            "instance":version["uid"],"enabled":true}),
+    );
+    let page = secretary(&mut store, json!({"action":"personal.list"}));
+    let key = mint_random_hex(16).unwrap();
+    let path = p.ws.root.join(mint_random_hex(12).unwrap());
+    secretary(
+        &mut store,
+        json!({"action":"personal.send","request_id":key,"to":page["peer"]["address"],
+            "fingerprint":page["model"]["fingerprint"],"dispatch_protocol":2,
+            "text":mint_random_hex(12).unwrap(),"local_sources":[path]}),
+    );
+    let turn = secretary(
+        &mut store,
+        json!({"action":"personal.acquire","request_id":key}),
+    );
+    let propose = |store: &mut Store, output: u8| {
+        secretary(
+            store,
+            json!({"action":"personal.tool","tool":"chat_delivery",
+                "request_id":key,"attempt":turn["starts"],"actor":turn["to"]["id"],
+                "args":{"action":"prepare","project":"snap","goal":version["order_id"],
+                    "method":"directory","output":output}}),
+        )
+    };
+    let absent = propose(&mut store, 2);
+    assert_eq!(absent["state"], "unavailable", "{absent}");
+    assert_eq!(absent["reason"], "supply_local_output");
+    assert!(absent["next_steps"][0]
+        .as_str()
+        .unwrap()
+        .contains("Add local source"));
+    assert!(absent["request"].is_null());
+    assert!(!absent.to_string().contains(path.to_str().unwrap()));
+
+    // The store hands the selected path to the local inspector. Only the
+    // control plane can check this destination before a review is offered.
+    let found = propose(&mut store, 1);
+    let local = &found["local_inspection"];
+    assert_eq!(local["operation"], "delivery_local");
+    assert_eq!(local["order"]["destination"], json!(path));
+    assert_eq!(local["order"]["source"]["revision"], 2);
+    assert!(found["request"].is_null());
+    assert!(!path.exists());
+    assert_eq!(
+        p.db()
+            .query_row("SELECT count(*) FROM delivery_orders", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

@@ -2029,6 +2029,17 @@ mod tests {
                 configure_personal_v2(&mut list, role, "2", true);
                 let offered = names(&list);
                 let intake = role == "personal_secretary" && enabled;
+                if intake {
+                    let delivery = list.iter().find(|t| t["name"] == "chat_delivery").unwrap();
+                    let output = &delivery["inputSchema"]["properties"]["output"];
+                    assert_eq!(output["type"], "integer");
+                    assert_eq!(output["minimum"], 1);
+                    assert_eq!(output["maximum"], 32);
+                    let help = output["description"].as_str().unwrap();
+                    assert!(
+                        help.contains("local_source_count") && help.contains("Add local source")
+                    );
+                }
                 assert!(offered.iter().all(|name| before.iter().any(|n| n == name)
                     || intake && agent_channel::store::is_assignment_tool(name)));
                 for name in [
