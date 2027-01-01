@@ -98,7 +98,7 @@
 > [!IMPORTANT]
 > **升级到 0.7.1 前请先停写并核验备份。** 最低写入版本与 0.7.0 一致，状态库为 54，个人和工作记忆为 3，共享知识库为 2。从 0.6.0 升级时，状态库最低写入版本从 53 升至 54。请保留兼容副本，在独立目录[预检和试恢复](docs/storage-preflight.zh-CN.md)。
 
-> **开发分支**使用状态库最低写入版本 **59**。核验备份后从正式 57 或更早版本迁移。实验版 58 仅限只读预检。不要改写版本号，也不要用旧程序打开升级后的库。详见[存储预检](docs/storage-preflight.zh-CN.md)。
+> **开发分支**的状态库最低写入版本为 **63**。先停写，用原程序备份并核验，在隔离副本演练升级。实验版 58 仅限只读预检。保留原程序和原备份供回退，禁止调低版本号或用旧程序写新库。详见[存储预检](docs/storage-preflight.zh-CN.md)与[恢复步骤](docs/recovery.zh-CN.md)。
 
 - **Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证，内置本地 Git 和 Node，普通用户即可安装，无需 Rust、Python 或预装 AI 客户端。
 - **macOS 包**需自行准备 Git 和相应运行环境。安装和试用本地示例无需 AI 客户端或账号。
@@ -497,6 +497,7 @@ target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"revie
 | **M64–M70（拟议）** | [首页秘书修复计划](docs/plan-m64-m70.zh-CN.md) · [46 组用户操作对照](docs/secretary-actions-m64-m70.zh-CN.md) · [验收矩阵](docs/plan-m64-m70.zh-CN.md#verification) |
 | **M71** | [实施计划](docs/plan-m71.zh-CN.md) · [验收记录](docs/acceptance-m71.zh-CN.md) |
 | **M72–M78（开发中）** | [修订计划](docs/plan-m72-m78-agent-tools.zh-CN.md) · [逐项验收进度与缺口](docs/acceptance-m72-m78.zh-CN.md) |
+| **M79–M85（开发中）** | [交办验收、升级演练与待补项目](docs/verification-m85.zh-CN.md) |
 | **M57–M63** | [联合验收记录与待验项](docs/acceptance-m57-m63.zh-CN.md) · [秘书对话接续、人事查询与招聘实施计划](docs/plan-m57-m63.zh-CN.md) · [权限边界](docs/plan-m57-m63.zh-CN.md#access) · [验收矩阵](docs/plan-m57-m63.zh-CN.md#verification) |
 | **M50–M56** | [验收记录与待验项](docs/acceptance-m50-m56.zh-CN.md) · [与 Agent 直接对话、按需授权和代办](docs/roadmap-m50-m56.zh-CN.md) · [实施计划](docs/plan-m50-m56.zh-CN.md) · [自主性验收](docs/plan-m50-m56.zh-CN.md#blind) |
 | **M43–M49** | [单机 Agent 团队协作路线图](docs/roadmap-m43-m49.zh-CN.md) · [实施计划与验收矩阵](docs/plan-m43-m49.zh-CN.md) · [联合验收记录](docs/acceptance-m43-m49.zh-CN.md) |
