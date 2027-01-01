@@ -119,6 +119,8 @@ def pi_usage(paths):
                 if not all(isinstance(k, str) and k for k in key):
                     raise ValueError("missing Pi session or message identity")
                 identity = (msg.get("provider"), msg.get("model"))
+                if any(v is not None and (not isinstance(v, str) or not v) for v in identity):
+                    raise ValueError("invalid Pi provider or model")
                 counts = msg.get("usage")
                 if counts is None:
                     counts = {}
@@ -142,9 +144,20 @@ def pi_usage(paths):
             for (provider, model), (count, coverage, totals) in groups.items()]
 
 
+def pi_sessions(hosts):
+    """Follow the isolated runtime layout in orchestrator/pi.rs only."""
+    for path in sorted(hosts.rglob("*.jsonl")):
+        parts = path.relative_to(hosts).parts
+        if not any(parts[i:i+2] == ("runtime", "pi") and parts[i+5] == "sessions"
+                   for i in range(len(parts) - 6)):
+            continue
+        if path.is_file() and not path.is_symlink() and path.resolve() == path:
+            yield path
+
+
 def sample(root):
     root = root.resolve(strict=True)
-    if root == Path.home().resolve():
+    if root.is_relative_to(Path.home().resolve()):
         raise ValueError("expected a disposable lab, not the user home")
     mailbox = (root / "state/mailbox.sqlite3").resolve(strict=True)
     hosts = (root / "data/work-hosts").resolve()
@@ -155,8 +168,7 @@ def sample(root):
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         result = observe(db)
-    result["pi"] = pi_usage(path for path in sorted(hosts.rglob("*.jsonl"))
-                            if not path.is_symlink() and path.resolve().is_relative_to(hosts))
+    result["pi"] = pi_usage(pi_sessions(hosts))
     return result
 
 
