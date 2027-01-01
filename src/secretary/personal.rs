@@ -57,6 +57,8 @@ impl ControlPlaneHandle {
                 | "personal.request"
                 | "personal.receipt"
                 | "personal.contacts"
+                | "personal.notices"
+                | "personal.notice_ack"
                 | "personal.seen"
                 | "personal.profiles"
                 | "personal.evidence",

@@ -264,6 +264,8 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
     }
     if contact.address.role == "secretary" && before == i64::MAX {
         view["assignment_alerts"] = assignment::alerts(db, &contact.address.identity)?;
+        view["assignment_notices"] =
+            assignment::inbox::page(db, &contact.address.identity, "", true)?;
     }
     match profile::selected(db, &contact.address) {
         Ok((m, _)) => view["model"] = m,
@@ -1315,6 +1317,10 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "personal.profiles" => profile::options(tx, req),
         "personal.bind" => profile::bind(tx, req),
         "personal.budget" => legacy::receipt(tx, req),
+        "personal.notices" | "personal.notice_ack" => {
+            let who = peer(tx, &Value::Null)?;
+            assignment::inbox::request(tx, &who.address.identity, req)
+        }
         "personal.seen" => seen(tx, req),
         "personal.list" => list(tx, req),
         "personal.send" if req.get("dispatch_protocol").is_none() => {
