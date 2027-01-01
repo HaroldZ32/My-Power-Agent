@@ -41,6 +41,12 @@ class Usage(unittest.TestCase):
         second = self.session("b", "1", ("a", {"output": 7}))
         with self.assertRaises(ValueError):
             pi_usage([first, second])
+        for malformed in [False, 0.0]:
+            zero = self.session("zero", "2", ("a", {"cacheRead": 0}))
+            other = self.session("other", "2", ("a", {"cacheRead": malformed}))
+            for copies in [[zero, other], [other, zero]]:
+                with self.assertRaises(ValueError):
+                    pi_usage(copies)
         with self.assertRaises(ValueError):
             pi_usage([self.session("c", None, ("a", {"output": 6}))])
         malformed = self.lab / "invalid"
@@ -78,21 +84,42 @@ class Usage(unittest.TestCase):
                 INSERT INTO mpa_format VALUES(1,63);
                 CREATE TABLE personal_turns(seq,status,created_ms,updated_ms,body,request_id,identity);
                 INSERT INTO personal_turns VALUES
-                  (1,'done',1,2,'{"source":"local_human_composer","text":"private"}','a','u'),
-                  (2,'interrupted',3,4,'{"source":"local_human_composer"}','b','u');
-                CREATE TABLE chat_calls(turn,seq,tool,created_ms);
+                  (1,'done',1,2,'{"source":"local_human_composer","text":"private","session":"s"}','a','u'),
+                  (2,'interrupted',3,4,'{"source":"local_human_composer"}','b','u'),
+                  (3,'done',5,6,'{"parent_turn":"a","session":"s"}','c','u'),
+                  (4,'done',7,8,'{"parent_turn":"c","session":"s"}','d','u'),
+                  (5,'done',9,10,'{"parent_turn":"a","session":"s"}','e','v'),
+                  (6,'done',11,12,'{"parent_turn":"a","session":"t"}','f','u');
+                CREATE TABLE chat_calls(turn,seq,tool,created_ms,session);
+                INSERT INTO chat_calls VALUES ('a',1,'x',1,'s'), ('c',2,'y',5,'s'),
+                  ('d',3,'z',7,'s'), ('e',4,'private',9,'s'), ('f',5,'private',11,'t'),
+                  ('c',6,'private',6,'t');
                 CREATE TABLE assignments(seq,item,revision,created_ms,withdrawn_ms,origin_turn,
                     audience,source_id,bound_uid,id,issuer,device,operation_id);
                 INSERT INTO assignments VALUES
                   (1,1,1,2,NULL,'a','u','s','p','x','0','local','op1'),
-                  (2,2,1,2,NULL,'a','u','s','p','y','0','local','op2');
+                  (2,2,1,2,NULL,'a','u','s','p','y','0','local','op2'),
+                  (3,3,2,2,NULL,'c','u','s','p','z','0','local','op3'),
+                  (4,1,1,2,NULL,'a','u','d','p','v','0','remote','op4'),
+                  (5,1,1,2,NULL,'e','v','e','p','w','0','local','op5');
                 CREATE TABLE order_dispatch(source,slot,uid,order_id,created_ms,constraints_json);
                 INSERT INTO order_dispatch VALUES
                   ('s',0,'p','o1',2,'{"assignment_ref":"x","assignment_revision":1,"manager":"m"}'),
                   ('s',1,'p','o2',2,'{"assignment_ref":"y","assignment_revision":1,
                     "reviewed":true,"direct_approval":{"id":"approved"}}'),
-                  ('s',0,'old','other',1,'{"assignment_ref":"x","assignment_revision":1}');
+                  ('s',0,'old','other',1,'{"assignment_ref":"x","assignment_revision":1}'),
+                  ('s',1,'p','other',1,'{"assignment_ref":"z","assignment_revision":2}'),
+                  ('s',2,'p','other',1,'{"assignment_ref":"z","assignment_revision":1}');
                 CREATE TABLE dispatch_attempts(operation,action,state,created_ms,updated_ms);
+                INSERT INTO dispatch_attempts VALUES ('op3','a','b',4,6),
+                  ('op4','private','a',4,6),('op5','private','a',4,6);
+                CREATE TABLE assignment_attempts(assignment_id,purpose,revision,generation,
+                    lease_epoch,created_ms,sent_ms,revoked_ms,receipt);
+                INSERT INTO assignment_attempts VALUES
+                  ('x','manager_plan',1,1,1,4,NULL,5,NULL),
+                  ('x','manager_plan',1,2,2,6,7,NULL,
+                    '{"accepted":true,"accepted_ms":8,"gap":"unanswered","questions":["private"]}'),
+                  ('y','private',1,1,1,8,NULL,NULL,NULL);
                 CREATE TABLE work_boards(body);
                 CREATE TABLE work_runs(id,order_id,started_ms,ended_ms,owner);
                 CREATE TABLE order_attempts(run,order_id,owner,round,state,progress_ms,retry_ms,waiting_for);
@@ -106,9 +133,15 @@ class Usage(unittest.TestCase):
         result = sample(self.lab)
         self.assertEqual(mailbox.read_bytes(), before)
         self.assertEqual(len(result["turns"]), 2)
+        self.assertEqual([(r["turn"], r["call_turn"]) for r in result["calls"]],
+                         [(1, 1), (1, 3), (1, 4)])
+        self.assertEqual([(r["assignment"], r["revoked_ms"], r["sent_ms"], r["accepted_ms"],
+                           r["gap"]) for r in result["manager_plans"]],
+                         [(1, 5, None, None, None), (1, None, 7, 8, "unanswered")])
         self.assertNotIn("private", json.dumps(result))
-        self.assertEqual([(r["order_id"], r["route"]) for r in result["assignments"]],
-                         [("o1", "manager"), ("o2", "secretary_direct")])
+        self.assertEqual([r["assignment"] for r in result["attempts"]], [3])
+        self.assertEqual([(r["turn"], r["order_id"], r["route"]) for r in result["assignments"]],
+                         [(1, "o1", "manager"), (1, "o2", "secretary_direct"), (1, None, None)])
 
 
 if __name__ == "__main__":

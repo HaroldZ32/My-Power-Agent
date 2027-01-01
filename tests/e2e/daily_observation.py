@@ -16,18 +16,34 @@ def observe(db):
     def rows(query):
         return [dict(row) for row in db.execute(query)]
 
+    lineage = """
+        WITH RECURSIVE path(root,seq,id,identity,session) AS (
+            SELECT seq,seq,request_id,identity,body->>'session'
+            FROM personal_turns WHERE body->>'source'='local_human_composer'
+            UNION ALL
+            SELECT p.root,t.seq,t.request_id,t.identity,p.session
+            FROM path p JOIN personal_turns t ON t.body->>'parent_turn'=p.id
+              AND t.identity=p.identity AND t.body->>'session'=p.session AND t.seq>p.seq
+              AND t.body->>'source' IS NOT 'local_human_composer')
+    """
+    local = lineage + """, origins AS (
+        SELECT t.root,a.* FROM assignments a JOIN path t
+          ON a.origin_turn=t.id AND a.audience=t.identity
+        WHERE a.issuer='0' AND a.device='local')
+    """
+
     # Preserve the denominator even when the agent never registered a goal.
     return dict(
         writer=db.execute("SELECT min_writer FROM mpa_format WHERE slot=1").fetchone()[0],
         turns=rows("""
             SELECT seq,status,created_ms,updated_ms FROM personal_turns
             WHERE body->>'source'='local_human_composer' ORDER BY seq"""),
-        calls=rows("""
-            SELECT t.seq AS turn,c.seq,c.tool,c.created_ms
-            FROM personal_turns t JOIN chat_calls c ON c.turn=t.request_id
-            WHERE t.body->>'source'='local_human_composer' ORDER BY c.seq"""),
-        assignments=rows("""
-            SELECT t.seq AS turn,a.seq,a.item,a.revision,a.created_ms,
+        calls=rows(lineage + """
+            SELECT t.root AS turn,t.seq AS call_turn,c.seq,c.tool,c.created_ms
+            FROM path t JOIN chat_calls c ON c.turn=t.id AND c.session=t.session
+            ORDER BY c.seq"""),
+        assignments=rows(local + """
+            SELECT a.root AS turn,a.seq,a.item,a.revision,a.created_ms,
                    a.withdrawn_ms,d.order_id,d.created_ms AS issued_ms,
                    CASE WHEN json_type(d.constraints_json,'$.manager')='text'
                           AND d.constraints_json->>'direct_approval' IS NULL THEN 'manager'
@@ -35,15 +51,21 @@ def observe(db):
                           AND d.constraints_json->>'reviewed'=1
                           AND json_type(d.constraints_json,'$.direct_approval.id')='text'
                         THEN 'secretary_direct' END AS route
-            FROM assignments a JOIN personal_turns t ON t.request_id=a.origin_turn
-              AND t.identity=a.audience
+            FROM origins a
             LEFT JOIN order_dispatch d ON d.source=a.source_id AND d.slot=a.item-1
               AND d.uid=a.bound_uid AND d.constraints_json->>'assignment_ref'=a.id
               AND d.constraints_json->>'assignment_revision'=a.revision
-            WHERE a.issuer='0' AND a.device='local' ORDER BY a.seq"""),
-        attempts=rows("""
+            ORDER BY a.seq"""),
+        attempts=rows(local + """
             SELECT a.seq AS assignment,t.action,t.state,t.created_ms,t.updated_ms
-            FROM assignments a JOIN dispatch_attempts t ON t.operation=a.operation_id
+            FROM origins a JOIN dispatch_attempts t ON t.operation=a.operation_id
+            ORDER BY t.created_ms,t.rowid"""),
+        manager_plans=rows(local + """
+            SELECT a.seq AS assignment,t.revision,t.generation,t.lease_epoch,t.created_ms,
+                   t.sent_ms,t.revoked_ms,t.receipt->>'accepted' AS accepted,
+                   t.receipt->>'accepted_ms' AS accepted_ms,t.receipt->>'gap' AS gap
+            FROM origins a JOIN assignment_attempts t ON t.assignment_id=a.id
+            WHERE t.purpose='manager_plan'
             ORDER BY t.created_ms,t.rowid"""),
         orders=rows("""
             SELECT o.value->>'id' AS order_id,o.value->>'parent' AS parent,
@@ -97,8 +119,12 @@ def pi_usage(paths):
                 if not all(isinstance(k, str) and k for k in key):
                     raise ValueError("missing Pi session or message identity")
                 identity = (msg.get("provider"), msg.get("model"))
-                counts = msg.get("usage") or {}
-                sample = tuple(counts.get(field) for field in fields)
+                counts = msg.get("usage")
+                if counts is None:
+                    counts = {}
+                if not isinstance(counts, dict):
+                    raise ValueError("invalid Pi usage")
+                sample = tuple((type(counts.get(field)), counts.get(field)) for field in fields)
                 if key in seen:
                     if seen[key] != (identity, sample):
                         raise ValueError("inconsistent Pi usage for one message")
@@ -106,7 +132,7 @@ def pi_usage(paths):
                 seen[key] = identity, sample
                 count, coverage, totals = groups.setdefault(identity, (Counter(), Counter(), Counter()))
                 count["messages"] += 1
-                for name, n in zip(fields, sample):
+                for name, (_, n) in zip(fields, sample):
                     if type(n) is int and n >= 0:
                         coverage[name] += 1
                         totals[name] += n
