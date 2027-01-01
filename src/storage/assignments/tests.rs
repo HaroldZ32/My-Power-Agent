@@ -1,5 +1,29 @@
 use super::*;
 
+impl StorageGuard {
+    /// Exercise the real offline path on a private copy of a protocol test.
+    pub(crate) fn test_inventory_copy(db: &Connection) -> Value {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join("state");
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&state)
+            .unwrap();
+        db.execute(
+            "VACUUM INTO ?",
+            [state.join("mailbox.sqlite3").to_str().unwrap()],
+        )
+        .unwrap();
+        Self::assignment_inventory(
+            &state,
+            Some(&root.path().join("data")),
+            Some(&root.path().join("memory")),
+        )
+        .unwrap()
+    }
+}
+
 #[test]
 fn assignment_inventory_only_reads_an_offline_mailbox() {
     let tmp = tempfile::tempdir().unwrap();
@@ -146,7 +170,7 @@ fn assignment_inventory_requires_the_same_manager_ticket_but_allows_direct_issua
     s["direct_revision"] = json!(2);
     s["direct_review"] = json!("rev");
     let q = json!({"request":"q","revision":2,"review":"rev","direct":1,
-         "state":"done","receipt":1,"receipt_id":"q","receipt_revision":2,
+         "state":"done","receipt":1,"receipt_state":"done","receipt_id":"q","receipt_revision":2,
          "assignment":"a","assignment_revision":3,"uid":"u","decision":"approve",
          "decision_review":"rev","decision_id":"q","decision_revision":2});
     let mut e = Evidence {
@@ -189,7 +213,7 @@ fn appointment_links_use_the_recorded_selection_and_immutable_proof() {
         "appointment_review":"r","appointment_digest":crate::store::sha256_hex(&team.to_string())}],
         "reviews":[{"request":"q","review":"r","operation":"hire","draft":"d","draft_revision":1,
         "uid":"u","assignment":"a","assignment_revision":3,"revision":1,"state":"done","decision":"approve",
-        "decision_id":"q","decision_revision":1,"receipt":1,"receipt_review":"r","receipt_id":"q","receipt_revision":1}]});
+        "decision_id":"q","decision_revision":1,"receipt":1,"receipt_state":"done","receipt_review":"r","receipt_id":"q","receipt_revision":1}]});
     approvals::bind(&db, &mut audit).unwrap();
     assert_eq!(audit["slots"][0]["appointment_bound"], true);
     assert!(!audit.to_string().contains("private"));
@@ -291,6 +315,14 @@ fn partial_steps_and_unconfirmed_receipts_never_close_the_operation() {
     };
     assert_eq!(inspect(), "receipt_only");
     for change in [
+        "receipt=json_set(receipt,'$.id','other')",
+        "receipt=json_set(receipt,'$.revision',2)",
+        "receipt=json_set(receipt,'$.state','cancelled')",
+        "receipt=json_set(receipt,'$.review_id','other')",
+        "receipt=json_remove(receipt,'$.review_id')",
+        "decision=json_set(decision,'$.id','other')",
+        "decision=json_set(decision,'$.revision',2)",
+        "decision=json_set(decision,'$.review_id','other')",
         "receipt=json_set(receipt,'$.confirmed',json('false'))",
         "receipt=json_set(receipt,'$.reconcile_required',json('true'))",
         "receipt=json_set(receipt,'$.unified_state','partially_completed')",

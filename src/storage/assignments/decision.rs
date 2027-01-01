@@ -143,14 +143,10 @@ impl Evidence<'_> {
         if self.reviews.iter().any(|r| {
             r["state"] == "done"
                 && r["decision"] == "approve"
-                && (r["tool"] == "chat_goal"
-                    && r["order_id"].is_string()
-                    && (!approvals::approved(r)
-                        || r["receipt_order"] != r["order_id"]
-                        || r["receipt_operation"] != op)
-                    || r["tool"] == "chat_staffing"
-                        && r["assignment"].is_string()
-                        && !approvals::approved(r))
+                && (!approvals::approved(r)
+                    || r["tool"] == "chat_goal"
+                        && r["order_id"].is_string()
+                        && (r["receipt_order"] != r["order_id"] || r["receipt_operation"] != op))
         }) {
             return reconcile("review", "receipt_mismatch");
         }

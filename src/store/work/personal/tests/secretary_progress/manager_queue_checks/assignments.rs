@@ -143,24 +143,7 @@ fn assignment_two_existing_items_share_a_source_but_each_manager_reply_issues_on
 }
 
 fn disposition(s: &Store, rec: &Value) -> Value {
-    let root = tempfile::tempdir().unwrap();
-    let state = root.path().join("state");
-    use std::os::unix::fs::DirBuilderExt;
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&state)
-        .unwrap();
-    s.db.execute(
-        "VACUUM INTO ?",
-        [state.join("mailbox.sqlite3").to_str().unwrap()],
-    )
-    .unwrap();
-    let audit = crate::storage::StorageGuard::assignment_inventory(
-        &state,
-        Some(&root.path().join("data")),
-        Some(&root.path().join("memory")),
-    )
-    .unwrap();
+    let audit = crate::storage::StorageGuard::test_inventory_copy(&s.db);
     let decisions = audit["decisions"].as_array().unwrap();
     assert_eq!(decisions.len(), 1);
     assert_eq!(decisions[0]["operation"], rec["operation_id"]);

@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 pub(super) fn unsettled(r: &Value) -> bool {
     r["unconfirmed"] == 1
         || r["steps_match"] == false
-        || r["has_steps"] == true && r["state"] != "done"
+        || r["has_steps"] == true && r["state"] != "done" && r["accounted_by"].is_null()
 }
 
 // Keep raw step bodies inside the comparison. Returning only the verdict
@@ -27,34 +27,91 @@ fn verify_steps(db: &Connection, audit: &mut Value) -> Result<()> {
         return Ok(());
     }
     let supported = has_table(db, "chat_plan_steps")?;
-    let mut bodies = db.prepare("SELECT receipt->'completed' FROM chat_requests WHERE id=?")?;
-    for r in reviews {
+    let mut bodies =
+        db.prepare("SELECT receipt->'completed',body->>'format' FROM chat_requests WHERE id=?")?;
+    let mut replacements = BTreeMap::new();
+    for r in &mut *reviews {
         let id = key(r, "request")?;
         if !steps.contains(id) && r["completed_count"].is_null() {
             continue;
         }
-        let completed = bodies.query_row([id], |row| row.get::<_, Option<String>>(0))?;
+        let (completed, format) = bodies.query_row([id], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        })?;
         let completed: Value = serde_json::from_str(completed.as_deref().unwrap_or("null"))?;
         let has_steps = steps.contains(id) || completed.as_array().is_some_and(|a| !a.is_empty());
         let matches = supported && crate::store::Store::plan_steps_match(db, id, &completed)?;
         r["has_steps"] = json!(has_steps);
         r["steps_match"] = json!(matches);
+        // For this format only, plan_steps_match uses staffing_history::facts.
+        // It rebuilds the ordered steps and verifies each source, the common
+        // operation, identity, turn, draft and the saved re-preview controls.
+        if matches
+            && format.as_deref() == Some(crate::secretary::staffing_protocol::FORMAT)
+            && r["tool"] == "chat_staffing"
+            && approved(r)
+        {
+            let current = key(r, "request")?;
+            let revision = r["draft_revision"].as_i64().unwrap_or_default();
+            let sources = completed
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|step| step["request"].as_str())
+                .filter(|old| *old != current)
+                .collect::<BTreeSet<_>>();
+            for prior in sources {
+                // More than one completed replacement requires reconciliation.
+                replacements
+                    .entry(prior.to_owned())
+                    .and_modify(|v| *v = None)
+                    .or_insert_with(|| Some((current.to_owned(), revision)));
+            }
+        }
+    }
+    for r in reviews {
+        if r["state"] == "obsolete"
+            && r["steps_match"] == true
+            && r["has_steps"] == true
+            && r["unconfirmed"] != 1
+            && bound_approval(r)
+        {
+            if let Some(Some((replacement, revision))) = replacements.get(key(r, "request")?) {
+                if r["draft_revision"]
+                    .as_i64()
+                    .is_some_and(|old| old < *revision)
+                {
+                    r["accounted_by"] = json!(replacement);
+                }
+            }
+        }
     }
     Ok(())
 }
 
 pub(super) fn approved(r: &Value) -> bool {
-    !unsettled(r)
-        && r["state"] == "done"
-        && r["decision"] == "approve"
+    !unsettled(r) && r["state"] == "done" && bound_approval(r)
+}
+
+fn bound_approval(r: &Value) -> bool {
+    r["decision"] == "approve"
         && r["receipt"] == 1
-        && r["request"].is_string()
+        && r["request"].as_str().is_some_and(|id| !id.is_empty())
+        && r["revision"].as_i64().is_some_and(|n| n > 0)
+        && r["receipt_state"] == r["state"]
         && r["decision_id"] == r["request"]
         && r["decision_revision"] == r["revision"]
         && r["receipt_id"] == r["request"]
         && r["receipt_revision"] == r["revision"]
-        && r["review"].is_string()
-        && (r["decision_review"] == r["review"] || r["receipt_review"] == r["review"])
+        && r["review"].as_str().is_some_and(|id| !id.is_empty())
+        // Depending on the tool, the approval is bound on the decision,
+        // the receipt, or both. A conflicting second reference is never OK.
+        && (!r["decision_review"].is_null() || !r["receipt_review"].is_null())
+        && (r["decision_review"].is_null() || r["decision_review"] == r["review"])
+        && (r["receipt_review"].is_null() || r["receipt_review"] == r["review"])
 }
 
 fn appointments(db: &Connection) -> Result<Vec<Value>> {
