@@ -78,6 +78,7 @@ mod tests {
             ("member", true, false),
             ("member", false, false),
             ("member", false, true),
+            ("member", true, true),
         ] {
             let tools = super::super::tools_for_env(
                 Some(role),

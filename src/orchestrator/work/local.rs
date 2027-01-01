@@ -318,6 +318,7 @@ impl ControlPlaneHandle {
         } = local;
         let paths = &self.orchestrator().paths;
         let snapshot = job["snapshot"].is_object();
+        let snapshot_verification = snapshot && job["order"]["integration_check"].is_object();
         let (workspace, workspace_commit) = if snapshot {
             (
                 self.prepare_snapshot_run(job)
@@ -468,7 +469,12 @@ impl ControlPlaneHandle {
                 ),
                 (
                     "MPA_VERIFICATION_RUN".into(),
-                    if verification.is_some() { "1" } else { "0" }.into(),
+                    if verification.is_some() || snapshot_verification {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                    .into(),
                 ),
                 (
                     "MPA_SNAPSHOT_RUN".into(),
@@ -531,7 +537,7 @@ impl ControlPlaneHandle {
             LEAD
         } else if verification.is_some() {
             r#"Verify order.git_check.commit in this clean read-only copy without Git. Use project_candidate without order_id to compare it to the bound author's starting commit (action diff, or tree/file with side baseline). Run the requested tests. Put temporary outputs under target/. Return {"action":"submit","passed":true,"evidence":"commands and results"} or passed=false. Never edit source or submit a commit."#
-        } else if snapshot && job["order"]["integration_check"].is_object() {
+        } else if snapshot_verification {
             r#"You are verifying order.integration_check.snapshot_id in a fresh read-only source tree. This integration is the candidate for local approval, not the later read-only run output. Check snapshot.input, run the requested acceptance tests here and report {"action":"submit","passed":true,"evidence":"commands and results"} or passed=false with failures. If unable to run, use wait and explain the blocker. Never edit the source or report an untested success."#
         } else if snapshot && job["order"]["resolution"].is_object() {
             r#"Resolve the conflict in order.resolution. The workspace holds the draft with independent changes and the left side of conflicting edits. Use project_snapshot with {"action":"conflict","path":"..."} to compare each specified path and resolve only those paths. Inspect differences, test the result, explain each choice in evidence and submit for review. Ask via wait if uncertain."#
