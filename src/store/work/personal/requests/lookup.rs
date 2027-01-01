@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) mod governance;
 pub(in crate::store::work::personal) mod models_view;
+mod scheduling;
 
 /// Only the typed business views. Private memory stays with its authenticated owner.
 impl Call<'_> {
@@ -2963,6 +2964,13 @@ impl Call<'_> {
                 "cancellable": cancel_blocker.is_none(),
                 "cancel_blocker": cancel_blocker,
             });
+            if self.secretary()
+                && owner_verified
+                && o.run.is_none()
+                && !live_run_orders.contains(&o.id)
+            {
+                scheduling::decisions(self.db, uid, board, o, &mut detail)?;
+            }
             let mut brief_line = json!({
                 "kind": "order",
                 "order_id": o.id,

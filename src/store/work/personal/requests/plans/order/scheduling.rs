@@ -364,9 +364,9 @@ pub(super) fn preview(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
 
-            let int_id = if let Some(iid) = raw_int_id {
-                iid.to_owned()
-            } else if let Some(sel) = raw_order {
+            // Resolve the order once, even when a composition was also supplied.
+            // A selector can request clarification but only an exact ID binds.
+            let selected = if let Some(sel) = raw_order {
                 let open_indices: Vec<usize> = b
                     .orders
                     .iter()
@@ -379,11 +379,15 @@ pub(super) fn preview(
                     Ok(i) => i,
                     Err(pr) => return Ok(pr),
                 };
-                match b.orders[oidx]
-                    .integration
-                    .as_ref()
-                    .and_then(|g| g["id"].as_str())
-                {
+                Some(&b.orders[oidx])
+            } else {
+                None
+            };
+
+            let int_id = if let Some(iid) = raw_int_id {
+                iid.to_owned()
+            } else if let Some(order) = selected {
+                match order.integration.as_ref().and_then(|g| g["id"].as_str()) {
                     Some(id_str) => id_str.to_owned(),
                     None => return Ok(Preview::Unavailable("order_has_no_integration")),
                 }
@@ -425,6 +429,9 @@ pub(super) fn preview(
                 return Ok(Preview::Unavailable("integration_not_failed"));
             }
             let target_oid = field(&comp_row["plan"], "target")?.to_owned();
+            if selected.is_some_and(|o| o.id != target_oid) {
+                return Ok(Preview::Unavailable("stale_integration"));
+            }
             let Ok(t_idx) = b.index(&target_oid) else {
                 return Ok(Preview::Unavailable("stale_integration"));
             };
