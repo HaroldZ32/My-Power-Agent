@@ -1,16 +1,19 @@
 """Counter semantics only. No model or daemon is started."""
 import json
+import os
 from pathlib import Path
+from types import SimpleNamespace
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from daily_observation import pi_usage, sample
+from daily_observation import pi_sessions, pi_usage, sample
 
 
 class Usage(unittest.TestCase):
     def setUp(self):
-        lab = tempfile.TemporaryDirectory()
+        lab = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(lab.cleanup)
         self.lab = Path(lab.name)
 
@@ -72,6 +75,39 @@ class Usage(unittest.TestCase):
             sample(root)
         with self.assertRaisesRegex(ValueError, "user home"):
             sample(Path.home())
+        with patch.object(Path, "home", return_value=self.lab):
+            with self.assertRaisesRegex(ValueError, "user home"):
+                sample(root)
+        with patch("pwd.getpwuid", return_value=SimpleNamespace(pw_dir=str(self.lab))):
+            with self.assertRaisesRegex(ValueError, "user home"):
+                sample(root)
+        (root / "data").unlink()
+        (root / "real").mkdir()
+        (root / "data").symlink_to(root / "real", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "aliases"):
+            sample(root)
+
+    def test_only_pi_session_files_in_the_work_runtime_count(self):
+        hosts = self.lab / "data/work-hosts"
+        directory = hosts / "project/000f/runtime/pi/project/agent/member/sessions/nested"
+        directory.mkdir(parents=True)
+        path = directory / "run.jsonl"
+        self.session("one", "1", ("a", {"input": 9})).rename(path)
+        (hosts / "other.jsonl").write_text("invalid")
+        (directory / "dir.jsonl").mkdir()
+        (directory / "other.jsonl").symlink_to(hosts / "other.jsonl")
+        noise = hosts / "project/000f/workspace/runtime/pi/project/agent/member/sessions/noise.jsonl"
+        noise.parent.mkdir(parents=True)
+        noise.write_text("invalid")
+        self.assertEqual(list(pi_sessions(Path(os.path.relpath(hosts)))), [path.resolve()])
+        self.assertEqual(pi_usage(pi_sessions(hosts))[0]["observed"]["input"], 9)
+        alternate = hosts / "p/112/model-sources/source/2/runtime/pi/p/agent/captain/sessions/run.jsonl"
+        alternate.parent.mkdir(parents=True)
+        self.session("two", "2", ("b", {"input": 7})).rename(alternate)
+        self.assertEqual(pi_usage(pi_sessions(hosts))[0]["observed"]["input"], 16)
+        path.write_text(path.read_text().replace('"provider": "b"', '"provider": []'))
+        with self.assertRaisesRegex(ValueError, "provider"):
+            pi_usage(pi_sessions(hosts))
 
     def test_unissued_turns_and_item_bound_routes_are_preserved(self):
         state = self.lab / "state"
@@ -85,15 +121,16 @@ class Usage(unittest.TestCase):
                 CREATE TABLE personal_turns(seq,status,created_ms,updated_ms,body,request_id,identity);
                 INSERT INTO personal_turns VALUES
                   (1,'done',1,2,'{"source":"local_human_composer","text":"private","session":"s"}','a','u'),
-                  (2,'interrupted',3,4,'{"source":"local_human_composer"}','b','u'),
+                  (2,'interrupted',3,4,'{"source":"local_human_composer","session":"s"}','b','u'),
                   (3,'done',5,6,'{"parent_turn":"a","session":"s"}','c','u'),
                   (4,'done',7,8,'{"parent_turn":"c","session":"s"}','d','u'),
                   (5,'done',9,10,'{"parent_turn":"a","session":"s"}','e','v'),
-                  (6,'done',11,12,'{"parent_turn":"a","session":"t"}','f','u');
+                  (6,'done',11,12,'{"parent_turn":"a","session":"t"}','f','u'),
+                  (7,'done',13,14,'{"parent_turn":"a"}','g','u');
                 CREATE TABLE chat_calls(turn,seq,tool,created_ms,session);
                 INSERT INTO chat_calls VALUES ('a',1,'x',1,'s'), ('c',2,'y',5,'s'),
                   ('d',3,'z',7,'s'), ('e',4,'private',9,'s'), ('f',5,'private',11,'t'),
-                  ('c',6,'private',6,'t');
+                  ('c',6,'private',6,'t'),('b',7,'next',3,'s'),('g',8,'private',14,'s');
                 CREATE TABLE assignments(seq,item,revision,created_ms,withdrawn_ms,origin_turn,
                     audience,source_id,bound_uid,id,issuer,device,operation_id);
                 INSERT INTO assignments VALUES
@@ -126,6 +163,21 @@ class Usage(unittest.TestCase):
                 CREATE TABLE run_environments(run,claim,host);
                 CREATE TABLE work_log(seq,actor,request,created_ms);
                 CREATE TABLE order_events(seq,order_id,kind,state,created_ms,ack_ms,audience);
+                INSERT INTO work_boards VALUES
+                  ('{"orders":[{"id":"o1","parent":null,"version":3,"state":"ACCEPTED","result":"private"},
+                     {"id":"o2","parent":"o1","version":1,"state":"WAITING","result":"private"}]}');
+                INSERT INTO work_runs VALUES('r','o1',9,15,'w');
+                INSERT INTO order_attempts VALUES
+                  ('r','o1','w',1,'completed',11,NULL,NULL),
+                  ('r','o1','private',2,'private',12,NULL,NULL);
+                INSERT INTO run_environments VALUES
+                  ('r','{"harness":"pi","requested_model":"a","secret":"private"}','{"version":"1","path":"private"}');
+                INSERT INTO work_log VALUES
+                  (1,'0','{"id":"o1","action":"accept","note":"private"}',16),
+                  (2,'w','{"id":"private","action":"accept"}',14);
+                INSERT INTO order_events VALUES
+                  (1,'o1','root_submitted','withheld',15,NULL,'human:0'),
+                  (2,'o1','root_submitted','private',16,NULL,'agent:w');
             """)
         finally:
             db.close()
@@ -134,7 +186,12 @@ class Usage(unittest.TestCase):
         self.assertEqual(mailbox.read_bytes(), before)
         self.assertEqual(len(result["turns"]), 2)
         self.assertEqual([(r["turn"], r["call_turn"]) for r in result["calls"]],
-                         [(1, 1), (1, 3), (1, 4)])
+                         [(1, 1), (1, 3), (1, 4), (2, 2)])
+        self.assertEqual([(o["state"], o["parent"]) for o in result["orders"]],
+                         [("ACCEPTED", None), ("WAITING", "o1")])
+        self.assertEqual([(r["harness"], r["progress_ms"]) for r in result["runs"]], [("pi", 11)])
+        self.assertEqual([r["action"] for r in result["reviews"]], ["accept"])
+        self.assertEqual([n["state"] for n in result["notices"]], ["withheld"])
         self.assertEqual([(r["assignment"], r["revoked_ms"], r["sent_ms"], r["accepted_ms"],
                            r["gap"]) for r in result["manager_plans"]],
                          [(1, 5, None, None, None), (1, None, 7, 8, "unanswered")])
