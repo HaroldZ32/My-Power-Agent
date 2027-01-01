@@ -234,8 +234,8 @@ pub(super) fn review_intake(db: &Connection, r: &Record) -> Result<Value> {
     pending_review(db, r)?.ok_or_else(stale)
 }
 
-// Never reserve, disclose or issue from this read path. A decision already
-// committed with registration has a different receipt from a manager handoff.
+// Never reserve, disclose or issue from this read path. Proposals under
+// review keep the host turn open for its answer and the pending decision.
 pub(in crate::store::work) fn handoff_receipt(
     db: &Connection,
     result: &Value,
@@ -245,25 +245,16 @@ pub(in crate::store::work) fn handoff_receipt(
         .map(Vec::as_slice)
         .unwrap_or_else(|| std::slice::from_ref(result));
     let mut lines = Vec::new();
-    let review = items
-        .first()
-        .is_some_and(|item| item["review"]["state"] == "needs_review");
     for item in items {
-        if item["state"] != "registered" || review != (item["review"]["state"] == "needs_review") {
+        if item["state"] != "registered" || !item["review"].is_null() {
             return Ok(None);
         }
         let r = facts::load(db, field(item, "assignment_ref")?)?;
-        if item["revision"] != r.revision || item["operation_id"] != r.operation {
-            return Ok(None);
-        }
-        if review {
-            if pending_review(db, &r)?.as_ref() != Some(&item["review"]) {
-                return Ok(None);
-            }
-            lines.push(format!("{} · {}", item["item"], r.id));
-            continue;
-        }
-        if r.dispatch.is_some() || !r.reviews.is_empty() {
+        if item["revision"] != r.revision
+            || item["operation_id"] != r.operation
+            || r.dispatch.is_some()
+            || !r.reviews.is_empty()
+        {
             return Ok(None);
         }
         let Some((_, limits)) = eligible(db, &r, &r.facts(db)?)? else {
@@ -274,11 +265,7 @@ pub(in crate::store::work) fn handoff_receipt(
         }
         lines.push(format!("{} · {}", item["item"], r.id));
     }
-    let status = if review {
-        "已登记，待你核对后转交总经理决定 · Registered, awaiting your review before manager handoff"
-    } else {
-        "已登记，待总经理决定 · Registered, awaiting manager decision"
-    };
+    let status = "已登记，待总经理决定 · Registered, awaiting manager decision";
     Ok((!lines.is_empty()).then(|| format!("{status}\n{}", lines.join("\n"))))
 }
 

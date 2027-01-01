@@ -42,7 +42,7 @@ pub fn assignment_tools() -> Vec<Value> {
     let mut batch = item.clone();
     batch.as_object_mut().unwrap().remove("required");
     batch["properties"]["items"] = json!({"type":"array","description":"One item per independent outcome. Keep dependent steps of one goal together with their constraints.","minItems":1,"maxItems":16,"items":item});
-    batch["properties"]["finish_handoff"] = json!({"type":"boolean","description":"Set on a final execution request for an existing team when no other response or action is due. A local registration receipt can end this turn. Results arrive separately."});
+    batch["properties"]["finish_handoff"] = json!({"type":"boolean","description":"Set only for a sole execution call to an existing team, with no other answer due. After other calls, provide a full reply including any requested facts and the receipt. Work results arrive separately."});
     batch["oneOf"] = json!([
         {"required":["item","goal","intent"],"not":{"required":["items"]}},
         {"required":["items"],"additionalProperties":false,"properties":{"items":{},"finish_handoff":{}}}
