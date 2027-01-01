@@ -2,6 +2,7 @@
 //! Opaque data exercises only the durable protocol and transaction fences.
 use super::*;
 mod disclosed;
+mod execution;
 
 fn begin_turn(s: &mut Store) -> Value {
     let key = mint_random_hex(16).unwrap();
@@ -128,8 +129,14 @@ fn assignment_claim_receipt_on_the_original_turn_does_not_grant_project_reads() 
     assert_eq!(work["order_id"], order, "{work}");
     let claimed = read(&s);
     assert_eq!(claimed[0]["claimed"], true);
+    assert_eq!(issued[0]["local_status"]["phase"], "queued", "{issued}");
+    assert!(issued[0]["local_status"]["issued_ms"].is_number());
+    assert_eq!(claimed[0]["local_status"]["phase"], "claimed", "{claimed}");
+    assert!(view(&mut s, &rec).get("local_status").is_none());
     let mut expected = issued;
     expected[0]["claimed"] = json!(true);
+    expected[0]["local_status"]["phase"] = json!("claimed");
+    expected[0]["local_status"]["order_version"] = json!(2);
     assert_eq!(claimed, expected);
     assert_eq!(orders(&s), 1);
     s.db.execute(

@@ -5,6 +5,50 @@ use crate::language::msg;
 use agent_channel::secretary::{PROBE_AFTER, STALL_AFTER};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Home-only projection from the original receipt. Never render arbitrary
+/// strings from a newer server as instructions or infer success from a claim.
+pub(super) fn execution(status: &Value) -> &'static str {
+    if status["needs_reconciliation"] == true {
+        return match text(&status["phase"]) {
+            "cancelled" => tr(
+                "Cancelled · check prior outcome",
+                "已取消，原执行结果仍需核查",
+            ),
+            "failed" => tr(
+                "Failed · check prior outcome",
+                "执行失败，原执行结果仍需核查",
+            ),
+            "accepted" => tr(
+                "Accepted · check prior outcome",
+                "已验收，原执行结果仍需核查",
+            ),
+            "decision" => tr(
+                "Decision and outcome check needed",
+                "待你决定，另有执行结果需核查",
+            ),
+            _ => tr("Execution unverified", "执行情况无法核对"),
+        };
+    }
+    match text(&status["phase"]) {
+        "queued" => tr("Queued", "排队中"),
+        "claimed" => tr("Claimed · starting", "已领取，正在启动"),
+        "running" => tr("Team working", "团队执行中"),
+        "waiting" => tr("Team waiting", "团队等待中"),
+        "decision" => tr("Decision needed · check the order", "待你决定，请查看工单"),
+        "blocked" => tr("Blocked · check the order", "执行受阻，请查看工单"),
+        "reconcile" => tr(
+            "Unknown outcome · check before retrying",
+            "结果未知，需核查原执行",
+        ),
+        "submitted" => tr("Submitted · F6 to review", "已提交，F6 核对验收"),
+        "rework" => tr("Returned for changes", "已退回修改"),
+        "failed" => tr("Failed · check the order", "执行失败，请查看工单"),
+        "accepted" => tr("Order accepted", "工单已验收"),
+        "cancelled" => tr("Order cancelled", "工单已取消"),
+        _ => tr("Execution unverified", "执行情况无法核对"),
+    }
+}
+
 pub(super) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

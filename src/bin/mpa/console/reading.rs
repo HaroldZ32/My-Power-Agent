@@ -340,7 +340,44 @@ mod tests {
         assert!(receipt.contains(tr("Claim recorded", "已有领取记录")));
         assert!(receipt.contains(tr("Secretary · original reply", "秘书 · 当时的答复")));
         assert!(!receipt.contains(tr("Running", "执行中")));
+        for (phase, label) in [
+            ("running", tr("Team working", "团队执行中")),
+            (
+                "submitted",
+                tr("Submitted · F6 to review", "已提交，F6 核对验收"),
+            ),
+            ("accepted", tr("Order accepted", "工单已验收")),
+            (
+                "reconcile",
+                tr(
+                    "Unknown outcome · check before retrying",
+                    "结果未知，需核查原执行",
+                ),
+            ),
+            (
+                "new_unknown",
+                tr("Execution unverified", "执行情况无法核对"),
+            ),
+        ] {
+            app.personal.turns[0]["assignment_handoffs"][0]["local_status"] =
+                json!({"phase":phase});
+            let current = screen(&mut app, 154, 32);
+            assert!(
+                current.contains(label) && current.contains(&answer),
+                "{current}"
+            );
+            assert!(!current.contains(tr("Claim recorded", "已有领取记录")));
+            assert_eq!(app.composer.draft.editor.text, "draft-保留");
+            assert!(current.replace(' ', "").contains("draft-保留"), "{current}");
+        }
         let handoff = &mut app.personal.turns[0]["assignment_handoffs"][0];
+        handoff["local_status"] = json!({"phase":"cancelled","needs_reconciliation":true});
+        assert!(screen(&mut app, 154, 32).contains(tr(
+            "Cancelled · check prior outcome",
+            "已取消，原执行结果仍需核查"
+        )));
+        let handoff = &mut app.personal.turns[0]["assignment_handoffs"][0];
+        handoff["local_status"] = Value::Null;
         handoff["route"] = json!("secretary_direct");
         handoff["claimed"] = json!(false);
         let direct = screen(&mut app, 120, 32);
