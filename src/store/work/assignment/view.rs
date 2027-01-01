@@ -329,6 +329,7 @@ pub(in crate::store::work) fn handoffs(
         WHERE a.issuer='0' AND a.device='local' AND a.audience=? AND a.origin_turn=? AND a.withdrawn_ms IS NULL
           AND (a.creation_operation IS NOT NULL OR t.attempt_id IS NOT NULL OR o.order_id IS NOT NULL)
         ORDER BY a.item LIMIT 16")?;
+    let mut execution = execution::Page::default();
     for turn in turns {
         let mut rows = q.query(params![audience, field(turn, "request_id")?])?;
         let mut receipts = Vec::new();
@@ -344,19 +345,18 @@ pub(in crate::store::work) fn handoffs(
                         "verified":proof.verified,"changed":proof.changed,"gap":summary["blocked"]}));
                     }
                 }
-                // A one-off goal already carries the verified claim bit on
-                // its own receipt. It grants no access to board progress.
-                if current.order.is_some()
-                    && summary["claimed"].is_boolean()
-                    && (summary["progress"].is_object()
-                        || current.directory_only()
-                        || current.needs_appointment
-                            && current.ceiling["appointment_consent_format"].is_string())
-                {
+                // The local status is not part of a model-visible assignment page.
+                if let Some(order) = current.order.as_deref().filter(|_| {
+                    summary["claimed"].is_boolean()
+                        && (summary["progress"].is_object()
+                            || current.directory_only()
+                            || current.needs_appointment
+                                && current.ceiling["appointment_consent_format"].is_string())
+                }) {
                     receipts.push(json!({"item":row.get::<_,i64>(1)?,"assignment_ref":current.id,"project":current.project,
                         "operation_id":current.operation,"route":row.get::<_,Option<String>>(2)?,
                         "revision":current.revision,"order_id":current.order,"claimed":summary["claimed"],
-                        "progress":summary["progress"]}));
+                        "progress":summary["progress"],"local_status":execution.local(db,&current,order)?}));
                 } else if summary["handoff"]["accepted"] == true {
                     receipts.push(json!({"item":row.get::<_,i64>(1)?,"assignment_ref":current.id,"project":current.project,
                         "revision":current.revision,"manager":summary["assigned_to"],"execution_choice":summary["execution_choice"],

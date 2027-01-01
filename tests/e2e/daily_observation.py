@@ -1,0 +1,166 @@
+"""One read-only observation of a disposable M86+ daily lab.
+
+No product operations, polling, timers or conversational fixtures. The tester
+supplies the lab root, not a user's home. See docs/daily-baseline.zh-CN.md.
+"""
+from argparse import ArgumentParser
+from collections import Counter
+from contextlib import closing
+import json
+from pathlib import Path
+import sqlite3
+
+
+def observe(db):
+    """Read one consistent snapshot. All times are recorded UTC Unix ms."""
+    def rows(query):
+        return [dict(row) for row in db.execute(query)]
+
+    lineage = """
+        WITH RECURSIVE path(root,seq,id,identity,session) AS (
+            SELECT seq,seq,request_id,identity,body->>'session'
+            FROM personal_turns WHERE body->>'source'='local_human_composer'
+            UNION ALL
+            SELECT p.root,t.seq,t.request_id,t.identity,p.session
+            FROM path p JOIN personal_turns t ON t.body->>'parent_turn'=p.id
+              AND t.identity=p.identity AND t.body->>'session'=p.session AND t.seq>p.seq
+              AND t.body->>'source' IS NOT 'local_human_composer')
+    """
+    local = lineage + """, origins AS (
+        SELECT t.root,a.* FROM assignments a JOIN path t
+          ON a.origin_turn=t.id AND a.audience=t.identity
+        WHERE a.issuer='0' AND a.device='local')
+    """
+
+    # Preserve the denominator even when the agent never registered a goal.
+    return dict(
+        writer=db.execute("SELECT min_writer FROM mpa_format WHERE slot=1").fetchone()[0],
+        turns=rows("""
+            SELECT seq,status,created_ms,updated_ms FROM personal_turns
+            WHERE body->>'source'='local_human_composer' ORDER BY seq"""),
+        calls=rows(lineage + """
+            SELECT t.root AS turn,t.seq AS call_turn,c.seq,c.tool,c.created_ms
+            FROM path t JOIN chat_calls c ON c.turn=t.id AND c.session=t.session
+            ORDER BY c.seq"""),
+        assignments=rows(local + """
+            SELECT a.root AS turn,a.seq,a.item,a.revision,a.created_ms,
+                   a.withdrawn_ms,d.order_id,d.created_ms AS issued_ms,
+                   CASE WHEN json_type(d.constraints_json,'$.manager')='text'
+                          AND d.constraints_json->>'direct_approval' IS NULL THEN 'manager'
+                        WHEN d.constraints_json->>'manager' IS NULL
+                          AND d.constraints_json->>'reviewed'=1
+                          AND json_type(d.constraints_json,'$.direct_approval.id')='text'
+                        THEN 'secretary_direct' END AS route
+            FROM origins a
+            LEFT JOIN order_dispatch d ON d.source=a.source_id AND d.slot=a.item-1
+              AND d.uid=a.bound_uid AND d.constraints_json->>'assignment_ref'=a.id
+              AND d.constraints_json->>'assignment_revision'=a.revision
+            ORDER BY a.seq"""),
+        attempts=rows(local + """
+            SELECT a.seq AS assignment,t.action,t.state,t.created_ms,t.updated_ms
+            FROM origins a JOIN dispatch_attempts t ON t.operation=a.operation_id
+            ORDER BY t.created_ms,t.rowid"""),
+        manager_plans=rows(local + """
+            SELECT a.seq AS assignment,t.revision,t.generation,t.lease_epoch,t.created_ms,
+                   t.sent_ms,t.revoked_ms,t.receipt->>'accepted' AS accepted,
+                   t.receipt->>'accepted_ms' AS accepted_ms,t.receipt->>'gap' AS gap
+            FROM origins a JOIN assignment_attempts t ON t.assignment_id=a.id
+            WHERE t.purpose='manager_plan'
+            ORDER BY t.created_ms,t.rowid"""),
+        orders=rows("""
+            SELECT o.value->>'id' AS order_id,o.value->>'parent' AS parent,
+                   o.value->>'version' AS revision,o.value->>'state' AS state
+            FROM work_boards b,json_each(b.body,'$.orders') o ORDER BY order_id"""),
+        runs=rows("""
+            SELECT r.order_id,a.round,r.started_ms,r.ended_ms,a.state,a.progress_ms,
+                   a.retry_ms,a.waiting_for,e.claim->>'harness' AS harness,
+                   e.host->>'version' AS host_version,e.claim->>'requested_model' AS requested_model,
+                   e.claim->>'requested_effort' AS requested_effort
+            FROM work_runs r LEFT JOIN order_attempts a ON a.run=r.id AND a.order_id=r.order_id
+              AND a.owner=r.owner
+            LEFT JOIN run_environments e ON e.run=r.id ORDER BY r.started_ms,r.rowid"""),
+        reviews=rows("""
+            SELECT seq,request->>'id' AS order_id,request->>'action' AS action,created_ms
+            FROM work_log WHERE actor='0' AND request->>'action' IN ('accept','rework')
+            ORDER BY seq"""),
+        notices=rows("""
+            SELECT seq,order_id,kind,state,created_ms,ack_ms FROM order_events
+            WHERE audience='human:0' ORDER BY seq"""))
+
+
+def pi_usage(paths):
+    """Pi session snapshots are independent of the committed board cut.
+
+    Count each persisted assistant message once within a session. No pricing
+    estimates, content, file names, message IDs or reasoning in the output.
+    """
+    fields = ("input", "output", "cacheRead", "cacheWrite", "totalTokens")
+    seen, groups = {}, {}
+    for path in paths:
+        session = None
+        with path.open(encoding="utf-8") as stream:
+            for line in stream:
+                entry = json.loads(line)
+                if not isinstance(entry, dict):
+                    raise ValueError("invalid Pi session entry")
+                if entry.get("type") == "session":
+                    session = entry.get("id")
+                    if not isinstance(session, str) or not session:
+                        raise ValueError("missing Pi session identity")
+                    continue
+                if entry.get("type") != "message":
+                    continue
+                msg = entry.get("message")
+                if not isinstance(msg, dict):
+                    raise ValueError("invalid Pi message")
+                if msg.get("role") != "assistant":
+                    continue
+                key = (session, entry.get("id"))
+                if not all(isinstance(k, str) and k for k in key):
+                    raise ValueError("missing Pi session or message identity")
+                identity = (msg.get("provider"), msg.get("model"))
+                counts = msg.get("usage")
+                if counts is None:
+                    counts = {}
+                if not isinstance(counts, dict):
+                    raise ValueError("invalid Pi usage")
+                sample = tuple((type(counts.get(field)), counts.get(field)) for field in fields)
+                if key in seen:
+                    if seen[key] != (identity, sample):
+                        raise ValueError("inconsistent Pi usage for one message")
+                    continue
+                seen[key] = identity, sample
+                count, coverage, totals = groups.setdefault(identity, (Counter(), Counter(), Counter()))
+                count["messages"] += 1
+                for name, (_, n) in zip(fields, sample):
+                    if type(n) is int and n >= 0:
+                        coverage[name] += 1
+                        totals[name] += n
+    return [dict(provider=provider, model=model, messages=count["messages"],
+                 observed={k: totals.get(k) for k in fields},
+                 coverage={k: coverage[k] for k in fields})
+            for (provider, model), (count, coverage, totals) in groups.items()]
+
+
+def sample(root):
+    root = root.resolve(strict=True)
+    if root == Path.home().resolve():
+        raise ValueError("expected a disposable lab, not the user home")
+    mailbox = (root / "state/mailbox.sqlite3").resolve(strict=True)
+    hosts = (root / "data/work-hosts").resolve()
+    if not all(path.is_relative_to(root) for path in (mailbox, hosts)):
+        raise ValueError("lab path escapes disposable root")
+    with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        result = observe(db)
+    result["pi"] = pi_usage(path for path in sorted(hosts.rglob("*.jsonl"))
+                            if not path.is_symlink() and path.resolve().is_relative_to(hosts))
+    return result
+
+
+if __name__ == "__main__":
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("disposable_lab", type=Path)
+    print(json.dumps(sample(parser.parse_args().disposable_lab), ensure_ascii=False, indent=2))
