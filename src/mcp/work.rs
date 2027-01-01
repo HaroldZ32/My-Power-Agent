@@ -1,0 +1,130 @@
+//! Shape the common preview result at discovery. Execution authority and
+//! validation remain with the authenticated run and the current board.
+use super::{json, tool, Value};
+
+pub(super) fn definition(leader: bool, snapshot: bool, verification: bool) -> Value {
+    let id = json!({"type":"string","minLength":1,"maxLength":128});
+    let text = json!({"type":"string","minLength":1});
+    let paths = json!({"type":"array","items":text,
+        "description":"Authorized relative files or subtrees. Empty means read-only."});
+    let mut fields = json!({
+        "action":{"type":"string"},
+        "note":{"type":"string","description":"For wait, explain the dependency or remaining work."},
+        "evidence":{"type":"string","description":"For submit, include the actual result, artifacts and checks."},
+        "handoff":{"type":"string","description":"Decisions, verified versions, evidence locations and remaining work."}
+    });
+    if leader {
+        fields["action"]["description"]=json!("submit with evidence, or wait with note. meeting.open and staffing.request are separate decisions.");
+        fields["review_refs"] = json!({"type":"object","additionalProperties":id,
+            "description":"Map each inspected child order ID to its current project_candidate review_ref when citing that review on submit or integration."});
+        fields["plan"] = json!({
+            "type":"object","additionalProperties":false,
+            "description":"Only when order.planning is true. On first delegation or submission include the plan here, alongside actions.",
+            "required":["scope","acceptance","verification","write_paths"],
+            "properties":{"scope":text,"acceptance":text,"verification":text,"write_paths":paths}
+        });
+        fields["actions"] = json!({"type":"array","description":"Optional ordered batch. create requires owner, outcome, scope and acceptance. accept and rework refer to an inspected child by id, with note and its review_ref.",
+            "items":{"type":"object","additionalProperties":true,"required":["action"],
+                "properties":{
+                    "action":{"type":"string","description":"Child or project action inside this result."},
+                    "id":id,"owner":{"type":"string","description":"Eligible member seat ID from this project."},
+                    "outcome":text,"scope":text,"acceptance":text,"note":text,
+                    "review_ref":id,
+                    "ref":{"type":"string","description":"Optional new child reference in this batch."},
+                    "depends_on":{"type":"array","items":text,"description":"Only required predecessors, by order ID or earlier batch ref."},
+                    "write_paths":paths
+                }
+            }
+        });
+        fields["continue"] = json!({"type":"boolean","description":"Only for another planning batch after wait creates work or supplies a plan."});
+        if snapshot {
+            fields["integrate"] = json!({
+                "type":"object","additionalProperties":false,"required":["orders"],
+                "description":"With wait, assemble accepted children into a goal candidate. Include verifier and checks together for promotion.",
+                "properties":{
+                    "orders":{"type":"array","items":id},
+                    "resolver":id,"verifier":id,"checks":text,"independent":{"type":"boolean"}
+                }
+            });
+            fields["integration_id"] = json!({"type":"string","description":"On submit cite the ready goal integration ID after verifying the candidate."});
+        }
+    } else {
+        fields["action"]["description"] =
+            json!("submit with evidence, wait with note, scope.request or meeting.propose for this assignment.");
+    }
+    if !snapshot && !verification {
+        fields["commit"] = json!({"type":"string","description":"For a code delivery, exact pushed commit. Omit for non-code work."});
+    }
+    if verification {
+        fields["passed"] = json!({"type":"boolean","description":"Verification outcome for the assigned candidate."});
+    }
+    tool("project_work","Read the live board (after=next_after for another page, restart on stale_order_cursor). For public progress give request_id and text. Preview with result as an object. Confirm with that identical result, review_id from preview and a fresh request_id. Stop after acceptance. Query receipt with ticket later. Never submit again in the final message.",&["action"],json!({
+        "action":{"type":"string","enum":["read","progress","preview","confirm","receipt"]},
+        "after":id,"ticket":id,"request_id":id,"review_id":id,
+        "text":{"type":"string","minLength":1,"maxLength":2048},
+        "result":{"type":"object","additionalProperties":true,"required":["action"],"properties":fields,
+            "description":"Required for preview and confirm. The work result and any child actions belong here."}
+    }),false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn project_work_discovery_separates_the_call_from_the_business_result() {
+        for (role, snapshot, verification) in [
+            ("leader", true, false),
+            ("leader", false, false),
+            ("member", true, false),
+            ("member", false, false),
+            ("member", false, true),
+            ("member", true, true),
+        ] {
+            let tools = super::super::tools_for_env(
+                Some(role),
+                true,
+                true,
+                false,
+                true,
+                snapshot,
+                verification,
+            );
+            let schema =
+                &tools.iter().find(|t| t["name"] == "project_work").unwrap()["inputSchema"];
+            assert_eq!(schema["required"], json!(["action"]));
+            let args = &schema["properties"];
+            assert_eq!(
+                args["action"]["enum"],
+                json!(["read", "progress", "preview", "confirm", "receipt"])
+            );
+            assert_eq!(args["result"]["required"], json!(["action"]));
+            assert_eq!(args["result"]["additionalProperties"], true);
+            let result = &args["result"]["properties"];
+            assert_eq!(result["evidence"]["type"], "string");
+            assert_eq!(result["note"]["type"], "string");
+            assert_eq!(result["commit"].is_object(), !snapshot && !verification);
+            assert_eq!(result["passed"].is_object(), verification);
+            if role == "leader" {
+                let child = &result["actions"]["items"]["properties"];
+                for field in ["owner", "outcome", "scope", "acceptance"] {
+                    assert_eq!(child[field]["type"], "string");
+                }
+                assert_eq!(child["depends_on"]["type"], "array");
+                assert_eq!(child["review_ref"]["type"], "string");
+                assert_eq!(
+                    result["review_refs"]["additionalProperties"]["type"],
+                    "string"
+                );
+                assert_eq!(result["integrate"].is_object(), snapshot);
+                assert_eq!(result["integration_id"].is_object(), snapshot);
+                assert_eq!(
+                    result["plan"]["required"],
+                    json!(["scope", "acceptance", "verification", "write_paths"])
+                );
+            } else {
+                assert!(result.get("plan").is_none() && result.get("actions").is_none());
+                assert!(result.get("review_refs").is_none() && result.get("integrate").is_none());
+            }
+        }
+    }
+}
