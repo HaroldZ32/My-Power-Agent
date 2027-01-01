@@ -84,6 +84,24 @@ impl Evidence<'_> {
         None
     }
 
+    // prepare_assignment archives the replaced manager's constraints on
+    // the cancelled attempt. Its advice could never issue a root by itself.
+    // Only a strictly older revision of this assignment can be ignored.
+    fn retired_manager(&self, t: &Value) -> bool {
+        let (Some(a), Some(slot)) = (self.assignment, self.slot) else {
+            return false;
+        };
+        t["current"] == 0
+            && t["action"] == "manager"
+            && t["state"] == "cancelled"
+            && t["receipt"] == 1
+            && t["prior_protocol"] == 3
+            && t["prior_assignment"] == a["assignment"]
+            && t["prior_uid"] == slot["uid"]
+            && matches!((t["prior_revision"].as_i64(),slot["revision"].as_i64(),a["revision"].as_i64()),
+                (Some(prior),Some(current),Some(latest)) if prior > 0 && prior < current && current <= latest)
+    }
+
     pub(super) fn decision(&self, op: &str) -> Disposition {
         let mapping = self.mapping;
         if let Some(conflict) = self.conflict(op) {
@@ -102,7 +120,7 @@ impl Evidence<'_> {
                 return reconcile("dispatch", "unconfirmed_send");
             }
             if t["state"] == "completed" && t["receipt"] != 1
-                || t["current"] != 1 && t["state"] != "unsent"
+                || t["current"] != 1 && t["state"] != "unsent" && !self.retired_manager(t)
             {
                 return reconcile("dispatch", "contradictory_attempt");
             }

@@ -142,6 +142,31 @@ fn assignment_two_existing_items_share_a_source_but_each_manager_reply_issues_on
     }
 }
 
+fn disposition(s: &Store, rec: &Value) -> Value {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("state");
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .unwrap();
+    s.db.execute(
+        "VACUUM INTO ?",
+        [state.join("mailbox.sqlite3").to_str().unwrap()],
+    )
+    .unwrap();
+    let audit = crate::storage::StorageGuard::assignment_inventory(
+        &state,
+        Some(&root.path().join("data")),
+        Some(&root.path().join("memory")),
+    )
+    .unwrap();
+    let decisions = audit["decisions"].as_array().unwrap();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0]["operation"], rec["operation_id"]);
+    decisions[0]["disposition"].clone()
+}
+
 #[test]
 fn assignment_revisions_retire_known_attempts_and_freeze_unknown_results() {
     for mode in ["withdraw", "revise", "unknown", "recorded", "reserved"] {
@@ -162,6 +187,7 @@ fn assignment_revisions_retire_known_attempts_and_freeze_unknown_results() {
             );
             assert!(!advance(&mut s));
             assert_eq!(orders(&s), 0);
+            assert_eq!(disposition(&s, &rec)["status"], "reconcile");
             verify(&s);
             continue;
         }
@@ -176,6 +202,7 @@ fn assignment_revisions_retire_known_attempts_and_freeze_unknown_results() {
         assert_eq!(advance(&mut s), mode != "withdraw");
         assert_eq!(orders(&s), 0);
         if mode != "withdraw" {
+            assert_eq!(disposition(&s, &rec)["status"], "continue_or_withdraw");
             let new = ticket(&mut s);
             assert_ne!(old["attempt"], new["attempt"]);
             assert_eq!(new["assignment_revision"], 2);
@@ -187,6 +214,9 @@ fn assignment_revisions_retire_known_attempts_and_freeze_unknown_results() {
             tool(&mut s, &new, "manager_submit", &submit(&new)).unwrap();
             phase(&mut s, "finish", &new).unwrap();
             assert_eq!(orders(&s), 1);
+            assert_eq!(disposition(&s, &rec)["reason"], "issued_root");
+        } else {
+            assert_eq!(disposition(&s, &rec)["reason"], "withdrawn");
         }
         verify(&s);
     }

@@ -337,3 +337,41 @@ fn assignment_inventory_lists_pre_dispatch_roots_and_orphan_steps_once() {
     assert_eq!(rows[2]["request"], "missing");
     assert_eq!(rows[2]["disposition"]["status"], "reconcile");
 }
+
+#[test]
+fn assignment_inventory_requires_evidence_of_a_retired_manager_revision() {
+    let m =
+        json!({"operation":"op","kind":"root","protocol":3,"assignment":"a","source":"s","item":1});
+    let a = json!({"assignment":"a","source":"s","item":1,"revision":4,"uid":"u"});
+    let s = json!({"assignment":"a","source":"s","item":1,"revision":3,"uid":"u"});
+    let old = json!({"operation":"op","source":"s","item":1,"uid":"u","current":0,
+        "state":"cancelled","action":"manager","receipt":1,"prior_protocol":3,
+        "prior_assignment":"a","prior_uid":"u","prior_revision":2});
+    let check = |t: &Value| {
+        Evidence {
+            mapping: Some(&m),
+            assignment: Some(&a),
+            slot: Some(&s),
+            attempts: vec![t],
+            ..Default::default()
+        }
+        .decision("op")
+        .status
+    };
+    assert_eq!(check(&old), "continue_or_withdraw");
+    for (field, value) in [
+        ("state", json!("unknown")),
+        ("state", json!("sent")),
+        ("action", json!("root")),
+        ("receipt", json!(0)),
+        ("prior_protocol", json!(2)),
+        ("prior_assignment", json!("b")),
+        ("prior_uid", json!("v")),
+        ("prior_revision", json!(3)),
+        ("prior_revision", Value::Null),
+    ] {
+        let mut conflict = old.clone();
+        conflict[field] = value;
+        assert_eq!(check(&conflict), "reconcile", "{field}");
+    }
+}
