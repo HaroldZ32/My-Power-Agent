@@ -67,7 +67,7 @@ pub(in crate::store::work::assignment) fn alerts_for(
     assignment: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Value>> {
-    let mut stmt=db.prepare("SELECT o.assignment_id,o.target,o.dedup,s.item FROM assignment_outbox o
+    let mut stmt=db.prepare("SELECT o.assignment_id,o.target,o.dedup,s.item,o.receipt FROM assignment_outbox o
         JOIN assignments s ON s.id=o.assignment_id AND s.withdrawn_ms IS NULL
         WHERE o.kind='notify' AND o.state='done' AND s.audience=?1 AND o.target->>'$.notify.audience'=?1
           AND (?3 IS NULL OR s.id=?3) AND o.receipt->>'inbox'=1 AND o.receipt->>'resolved_ms' IS NULL
@@ -81,22 +81,72 @@ pub(in crate::store::work::assignment) fn alerts_for(
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let target = stored_json(row.get(1)?)?;
-        if target["notify"]["event"] == "manager_attention" {
-            if let Some(mut alert) = attention::visible(db, &id, &target["notify"], now_ms())? {
-                alert["notice_id"] = json!(row.get::<_, String>(2)?);
-                alerts.push(alert);
-            }
+        let mut alert = if target["notify"]["event"] == "manager_attention" {
+            let Some(alert) = attention::visible(db, &id, &target["notify"], now_ms())? else {
+                continue;
+            };
+            alert
         } else if let Some((r, f)) = offline_record(db, &id, &target["notify"])? {
-            alerts.push(json!({"notice_id":row.get::<_,String>(2)?,"assignment_ref":id,"revision":r.revision,
+            json!({"assignment_ref":id,"revision":r.revision,
                 "item":row.get::<_,i64>(3)?,
                 "project":r.project,"manager":r.ceiling["office"]["agent"],"reason":"manager_offline",
-                "operation_id":r.operation,"options":attention::options(&r,&f,"manager_offline")}));
+                "operation_id":r.operation,"options":attention::options(&r,&f,"manager_offline")})
+        } else {
+            continue;
+        };
+        let receipt = stored_json(row.get(4)?)?;
+        let ack = &receipt["manager_ack"];
+        alert["notice_id"] = json!(row.get::<_, String>(2)?);
+        alert["created_ms"] = receipt["delivered_ms"].clone();
+        alert["kind"] = target["notify"]["event"].clone();
+        // An outage may span several revisions of a brief. A previously
+        // displayed version never supplies read authority for a new one.
+        if ack["operation_id"] == alert["operation_id"] && ack["revision"] == alert["revision"] {
+            alert["displayed_ms"] = ack["displayed_ms"].clone();
+            alert["read_ms"] = ack["read_ms"].clone();
         }
+        alerts.push(alert);
         if alerts.len() == limit {
             break;
         }
     }
     Ok(alerts)
+}
+
+// Executed in the same local human transaction as the authorization read.
+// Keep the occurrence open until its actual cause has cleared.
+pub(in crate::store::work::assignment) fn acknowledge(
+    db: &Connection,
+    audience: &str,
+    req: &Value,
+    stage: &str,
+) -> Result<Value> {
+    let id = field(req, "notice_id")?;
+    let assignment = field(req, "assignment_ref")?;
+    let mut alert = alerts_for(db, audience, Some(assignment), usize::MAX)?
+        .into_iter()
+        .find(|a| {
+            a["notice_id"] == id
+                && a["revision"] == req["revision"]
+                && a["operation_id"] == req["operation_id"]
+        })
+        .ok_or_else(|| Error::Conflict("stale_notice".into()))?;
+    if stage == "read_ms" && !alert["displayed_ms"].is_i64() {
+        return conflict("notice_not_displayed");
+    }
+    if alert[stage].is_null() {
+        alert[stage] = json!(now_ms());
+        let ack = json!({"revision":alert["revision"],"operation_id":alert["operation_id"],
+            "displayed_ms":alert["displayed_ms"],"read_ms":alert["read_ms"]});
+        if db.execute("UPDATE assignment_outbox SET receipt=json_set(receipt,'$.manager_ack',json(?1))
+            WHERE kind='notify' AND state='done' AND dedup=?2 AND assignment_id=?3
+              AND target->>'$.notify.audience'=?4 AND target->>'$.notify.event' IN ('manager_attention','manager_offline')
+              AND receipt->>'inbox'=1 AND receipt->>'resolved_ms' IS NULL",
+              params![ack.to_string(), id, assignment,audience])?!=1 {
+            return conflict("stale_notice");
+        }
+    }
+    Ok(alert)
 }
 
 pub(in crate::store::work::assignment) fn project(

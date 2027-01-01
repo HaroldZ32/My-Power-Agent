@@ -6,6 +6,35 @@ fn alerts(s: &Store) -> Value {
 }
 
 #[test]
+fn assignment_attention_acknowledging_an_unbound_brief_never_releases_or_dispatches() {
+    let (mut s, t) = lab(false, false);
+    let mut req = dispatch_v2::tool(
+        &t,
+        &json!({"item":1,"goal":mint_random_hex(12).unwrap(),
+        "intent":"execute","constraints":{"work_kind":"read_only"}}),
+    );
+    req["tool"] = json!("assignment_create");
+    s.secretary(&req).unwrap();
+    advance(&mut s);
+    let alert = alerts(&s)[0].clone();
+    assert_eq!(alert["kind"], "manager_attention");
+    let ack = |stage: &str| {
+        json!({"action":"personal.notice_ack","stage":stage,"notice_id":alert["notice_id"],
+        "assignment_ref":alert["assignment_ref"], "revision":alert["revision"], "operation_id":alert["operation_id"]})
+    };
+    s.secretary(&ack("displayed")).unwrap();
+    s.secretary(&ack("read")).unwrap();
+    advance(&mut s);
+    let read = alerts(&s)[0].clone();
+    assert!(read["displayed_ms"].is_i64() && read["read_ms"].is_i64());
+    assert_eq!(read["notice_id"], alert["notice_id"]);
+    assert_eq!(orders(&s), 0);
+    assert_eq!(count(&s, "SELECT count(*) FROM dispatch_attempts"), 0);
+    s.db.execute("DELETE FROM chat_sessions", []).unwrap();
+    assert!(s.secretary(&ack("displayed")).is_err());
+}
+
+#[test]
 fn assignment_attention_unbound_and_unavailable_manager_needs_no_project_or_root() {
     let (mut s, t) = lab(false, false);
     let goal = mint_random_hex(12).unwrap();
