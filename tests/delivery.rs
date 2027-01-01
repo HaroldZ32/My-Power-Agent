@@ -145,6 +145,44 @@ fn destination_identity_and_permission_changes_fence_old_approvals() {
 }
 
 #[test]
+fn revising_a_delivery_keeps_the_reassigned_executor_but_not_the_grant() {
+    let (p, _daemon, v) = ready();
+    let source = p.ws.root.join("first");
+    let tar = p.ws.root.join("second.tar");
+    let order = create(&p, &v, "directory", &source);
+    let mut change = request(&order, "reassign");
+    change["executor"] = json!("63");
+    let changed = p.write(change);
+    let authorized = p.write(authorization(&p, &changed));
+    let revoked = p.write(request(&authorized, "revoke"));
+    let revise = |previous: &Value, path: &Path| {
+        let mut r = request(previous, "revise");
+        r["revision"] = v["revision"].clone();
+        r["snapshot_id"] = v["snapshot_id"].clone();
+        r["acceptance"] = previous["acceptance"].clone();
+        r["method"] = json!("archive");
+        r["destination"] = json!(path);
+        r
+    };
+    let updated = p.write(revise(&revoked, &tar));
+    assert_eq!(updated["previous"], revoked["id"]);
+    assert_ne!(updated["operation_id"], revoked["operation_id"]);
+    assert_eq!(updated["leader"], "61");
+    assert_eq!(updated["executor"], "63");
+    assert_eq!(updated["state"], "WAITING_APPROVAL");
+    assert_eq!(updated["attempt"], 0);
+    assert!(updated["authorization"].is_null());
+    assert_eq!(p.work(request(&revoked, "get"))["state"], "CANCELLED");
+
+    let mut explicit = revise(&updated, &p.ws.root.join("third.tar"));
+    explicit["executor"] = json!("62");
+    let third = p.write(explicit);
+    assert_eq!(third["executor"], "62");
+    assert_eq!(third["state"], "WAITING_APPROVAL");
+    assert!(!source.exists() && !tar.exists() && !p.ws.root.join("third.tar").exists());
+}
+
+#[test]
 fn lost_receipt_reconciles_only_matching_publications() {
     let (p, mut daemon, v) = ready();
     let dest = p.ws.root.join("release.tar");
