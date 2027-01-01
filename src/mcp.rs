@@ -757,7 +757,7 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
         } else {
             "Use the authenticated project_ref for each item."
         };
-        goal["description"]=json!(format!("Register work with action=create. {project} Use outcome and work_kind (change or read_only) on a single request or on each entry in items. Keep read-only inspection limits in outcome. Only for explicit write limits on changes use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only forbids external publication. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order. For action=create set finish_handoff=true on the last independent dispatch. The local receipt ends the turn and the system reports results later."));
+        goal["description"]=json!(format!("Register work with action=create. {project} Use outcome and work_kind (change or read_only) on a single request or on each entry in items. Keep read-only inspection limits in outcome. Only for explicit write limits on changes use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only permanently blocks export, including local archives and directories. delivery=policy preserves separate delivery authorization. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order. For action=create set finish_handoff=true on the last independent dispatch. The local receipt ends the turn and the system reports results later."));
         let schema = if role == "personal_secretary" {
             if intake {
                 goal["description"]=json!("Propose a local decision for an existing order or replay a prior dispatch. For accept or rework bind project_ref, order_id, the submitted order version as revision, and the human decision in note. For rework describe the required changes and preserve the user's limits exactly. The order ID already keeps the original goal. Do not infer restrictions on its internal subtasks or add permissions. This opens a review. Acceptance of an integrated snapshot also advances the local project baseline. It never publishes externally. Publish releases a draft internally. Other order controls use chat_order. New work uses assignment_create and corrections before issuance use assignment_revise. Preserve write_scope mode=restricted with allow or exclude lists and delivery=local_only on replay.");
@@ -2049,6 +2049,27 @@ mod tests {
                         fields["finish_handoff"]["type"] == "boolean",
                         tool["name"] == "assignment_create"
                     );
+                    if tool["name"] == "assignment_create" {
+                        let delivery = &fields["constraints"]["properties"]["delivery"];
+                        assert_eq!(delivery["default"], "policy");
+                        assert!(delivery["description"]
+                            .as_str()
+                            .is_some_and(|d| d.contains("local_only") && d.contains("archives")));
+                        assert_eq!(
+                            delivery,
+                            &fields["items"]["items"]["properties"]["constraints"]["properties"]
+                                ["delivery"]
+                        );
+                        let edit = list
+                            .iter()
+                            .find(|t| t["name"] == "assignment_revise")
+                            .unwrap();
+                        assert_eq!(
+                            delivery,
+                            &edit["inputSchema"]["properties"]["changes"]["properties"]
+                                ["constraints"]["properties"]["delivery"]
+                        );
+                    }
                     assert!(fields["items"]["items"]["properties"]
                         .get("finish_handoff")
                         .is_none());

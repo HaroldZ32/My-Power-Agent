@@ -631,7 +631,7 @@ impl ControlPlaneHandle {
             }
         }
         if let Some(Value::String(guidance)) = input.get_mut("planning_guidance") {
-            guidance.push_str(prompts::GIT_DELIVERY);
+            guidance.push_str(prompts::DELIVERY);
         }
         self.service_turn(role, &status, input, None).await
     }

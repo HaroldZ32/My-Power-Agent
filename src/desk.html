@@ -1244,7 +1244,7 @@ function actionFields(){
     add('outcome','目标','text')
     add('work_kind','工作性质',[['read_only','只读调查'],['change','允许在项目授权内修改']])
     add('dispatch','安排',[['register','登记草稿'],['hold','暂缓'],['execute','交办执行']])
-    add('delivery','交付',[['local_only','仅在本机交付'],['policy','按项目策略']])
+    add('delivery','交付',[['local_only','仅限工程内验收，禁止导出'],['policy','按项目策略另行授权']])
   }
   if(['answer','move','rework'].includes(kind)){
     add('order_id',kind==='rework'?'根单号':'工单号')
