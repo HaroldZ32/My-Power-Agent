@@ -315,6 +315,45 @@ mod tests {
     }
 
     #[test]
+    fn assignment_claim_receipt_follows_the_reply_and_supersedes_only_its_own_queue_event() {
+        let mut app = chat();
+        let answer = mint_random_hex(8).unwrap();
+        let order = mint_random_hex(8).unwrap();
+        let op = mint_random_hex(8).unwrap();
+        let other = mint_random_hex(8).unwrap();
+        app.personal.turns = vec![
+            json!({"seq":1,"request_id":"a","status":"done","answer":answer,
+            "dispatch_updates":[{"operation_id":op,"state":"dispatched_to_manager"},
+                {"operation_id":op,"goal":order,"state":"READY"},
+                {"operation_id":other,"state":"blocked","reason":"missing_leader"}],
+            "assignment_handoffs":[{"project":"delta","item":1,"assignment_ref":"a1",
+                "operation_id":op,"order_id":order,"claimed":true,"route":"manager"}]}),
+        ];
+        let receipt = screen(&mut app, 120, 32);
+        assert!(
+            receipt.contains(&other) && !receipt.contains(&op),
+            "{receipt}"
+        );
+        assert_eq!(receipt.matches(&order).count(), 1);
+        assert!(receipt.find(&answer).unwrap() < receipt.find(&order).unwrap());
+        assert!(receipt.contains(tr("Dispatched by manager", "总经理已派工")));
+        assert!(receipt.contains(tr("Claim recorded", "已有领取记录")));
+        assert!(receipt.contains(tr("Secretary · original reply", "秘书 · 当时的答复")));
+        assert!(!receipt.contains(tr("Running", "执行中")));
+        let handoff = &mut app.personal.turns[0]["assignment_handoffs"][0];
+        handoff["route"] = json!("secretary_direct");
+        handoff["claimed"] = json!(false);
+        let direct = screen(&mut app, 120, 32);
+        assert!(direct.contains(tr("Approved direct dispatch", "秘书直派已获批")));
+        assert!(!direct.contains(tr("Dispatched by manager", "总经理已派工")));
+        assert!(direct.contains(tr("No claim recorded", "尚无领取记录")));
+        let reason = mint_random_hex(6).unwrap();
+        app.personal.turns[0]["dispatch_updates"][1]["blocked"] = json!(reason);
+        let blocked = screen(&mut app, 120, 32);
+        assert!(blocked.contains(&reason) && blocked.contains(&op));
+    }
+
+    #[test]
     fn f3_fold_menu_keeps_logs_receipts_and_replies_independent() {
         let mut app = chat();
         app.personal.turns = vec![json!({"seq":1,"request_id":"a","text":"query",

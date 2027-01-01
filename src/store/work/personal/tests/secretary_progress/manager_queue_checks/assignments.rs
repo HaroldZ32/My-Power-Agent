@@ -103,6 +103,44 @@ fn view(s: &mut Store, rec: &Value) -> Value {
 }
 
 #[test]
+fn assignment_claim_receipt_on_the_original_turn_does_not_grant_project_reads() {
+    let (mut s, t) = lab(true, false);
+    let rec = create(&mut s, &t, 1, false);
+    assert!(advance(&mut s));
+    let job = ticket(&mut s);
+    let read = |s: &Store| {
+        let page = list(&s.db, &json!({})).unwrap();
+        assert_eq!(page["items"][0]["request_id"], t["request_id"]);
+        page["items"][0]["assignment_handoffs"].clone()
+    };
+    assert!(read(&s).is_null());
+    tool(&mut s, &job, "manager_submit", &submit(&job)).unwrap();
+    let order = phase(&mut s, "finish", &job).unwrap()["update"]["goal"].clone();
+    assert!(order.is_string());
+    assert_eq!(view(&mut s, &rec)["claimed"], false);
+    let issued = read(&s);
+    assert_eq!(issued[0]["order_id"], order);
+    assert_eq!(issued[0]["claimed"], false);
+    assert_eq!(issued[0]["operation_id"], rec["operation_id"]);
+    assert_eq!(issued[0]["route"], "manager");
+    assert!(issued[0]["progress"].is_null());
+    let work = s.next_work(None).unwrap().value;
+    assert_eq!(work["order_id"], order, "{work}");
+    let claimed = read(&s);
+    assert_eq!(claimed[0]["claimed"], true);
+    let mut expected = issued;
+    expected[0]["claimed"] = json!(true);
+    assert_eq!(claimed, expected);
+    assert_eq!(orders(&s), 1);
+    s.db.execute(
+        "UPDATE chat_sessions SET session=?",
+        [mint_random_hex(16).unwrap()],
+    )
+    .unwrap();
+    assert!(read(&s).is_null());
+}
+
+#[test]
 fn assignment_two_existing_items_share_a_source_but_each_manager_reply_issues_once() {
     for access in [true, false] {
         let (mut s, t) = lab(true, access);
@@ -804,6 +842,10 @@ fn assignment_direct_office_vacant_and_explicit_bypass_issue_only_after_exact_re
         assert_eq!(count(&s, "SELECT count(*) FROM order_dispatch"), 1);
         assert_eq!(count(&s, "SELECT count(*) FROM chat_requests"), 1);
         assert_eq!(view(&mut s, &rec)["state"], "issued");
+        let page = list(&s.db, &json!({})).unwrap();
+        let handoff = &page["items"].as_array().unwrap().last().unwrap()["assignment_handoffs"][0];
+        assert_eq!(handoff["order_id"], out["goal"]);
+        assert_eq!(handoff["route"], "secretary_direct");
         verify(&s);
         assert_eq!(disposition(&s, &rec)["reason"], "issued_root");
         s.db.execute(

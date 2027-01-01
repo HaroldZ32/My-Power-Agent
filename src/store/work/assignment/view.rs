@@ -313,12 +313,21 @@ pub(in crate::store::work) fn handoffs(
     audience: &str,
     turns: &mut [Value],
 ) -> Result<()> {
-    let mut q=db.prepare("SELECT a.id,a.item FROM assignments a
+    // Use the committed order's route, never today's office holder or
+    // a manager attempt retired before an approved direct dispatch.
+    let mut q=db.prepare("SELECT a.id,a.item,
+        CASE WHEN json_type(o.constraints_json,'$.manager')='text'
+                    AND o.constraints_json->>'direct_approval' IS NULL THEN 'manager'
+             WHEN o.constraints_json->>'manager' IS NULL
+                    AND o.constraints_json->>'reviewed'=1
+                    AND json_type(o.constraints_json,'$.direct_approval.id')='text' THEN 'secretary_direct' END
+        FROM assignments a
         LEFT JOIN assignment_plans p ON p.assignment_id=a.id AND p.revision=a.revision AND p.purpose='manager_plan'
         LEFT JOIN assignment_attempts t ON t.attempt_id=p.attempt_id AND t.receipt->>'accepted'=1
+        LEFT JOIN order_dispatch o ON o.source=a.source_id AND o.slot=a.item-1 AND o.uid=a.bound_uid
+          AND o.constraints_json->>'assignment_ref'=a.id AND o.constraints_json->>'assignment_revision'=a.revision
         WHERE a.issuer='0' AND a.device='local' AND a.audience=? AND a.origin_turn=? AND a.withdrawn_ms IS NULL
-          AND (a.creation_operation IS NOT NULL OR t.attempt_id IS NOT NULL OR EXISTS(
-            SELECT 1 FROM order_dispatch o WHERE o.source=a.source_id AND o.slot=a.item-1 AND o.uid=a.bound_uid))
+          AND (a.creation_operation IS NOT NULL OR t.attempt_id IS NOT NULL OR o.order_id IS NOT NULL)
         ORDER BY a.item LIMIT 16")?;
     for turn in turns {
         let mut rows = q.query(params![audience, field(turn, "request_id")?])?;
@@ -335,13 +344,17 @@ pub(in crate::store::work) fn handoffs(
                         "verified":proof.verified,"changed":proof.changed,"gap":summary["blocked"]}));
                     }
                 }
+                // A one-off goal already carries the verified claim bit on
+                // its own receipt. It grants no access to board progress.
                 if current.order.is_some()
                     && summary["claimed"].is_boolean()
                     && (summary["progress"].is_object()
+                        || current.directory_only()
                         || current.needs_appointment
                             && current.ceiling["appointment_consent_format"].is_string())
                 {
                     receipts.push(json!({"item":row.get::<_,i64>(1)?,"assignment_ref":current.id,"project":current.project,
+                        "operation_id":current.operation,"route":row.get::<_,Option<String>>(2)?,
                         "revision":current.revision,"order_id":current.order,"claimed":summary["claimed"],
                         "progress":summary["progress"]}));
                 } else if summary["handoff"]["accepted"] == true {

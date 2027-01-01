@@ -52,6 +52,16 @@ pub(super) fn label(turn: &Value, active: bool, secretary: bool) -> &'static str
         "generating" => tr("Responding", "正在回复"),
         "interrupted" if turn["reason"] == "message_withdrawn" => tr("Withdrawn", "已撤回"),
         "interrupted" => tr("Interrupted", "已中断"),
+        "done"
+            if secretary
+                && turn["answer"].is_string()
+                && (!items(&turn["dispatch_updates"]).is_empty()
+                    || items(&turn["assignment_handoffs"])
+                        .iter()
+                        .any(|h| h["order_id"].is_string())) =>
+        {
+            tr("Secretary · original reply", "秘书 · 当时的答复")
+        }
         _ if secretary => tr("Secretary", "秘书"),
         _ => tr("Reply", "回复"),
     }

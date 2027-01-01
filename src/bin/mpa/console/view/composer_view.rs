@@ -514,13 +514,29 @@ impl App {
                         .foldable(format!("#{seq} {}", tr("Receipt", "回执"))),
                     );
                 }
+                let handoffs = items(&turn["assignment_handoffs"]);
                 for (i, update) in items(&turn["dispatch_updates"]).iter().enumerate() {
                     let reason = update["reason"]
                         .as_str()
                         .or_else(|| update["blocked"].as_str());
+                    // The current receipt below the reply supersedes only
+                    // this operation's earlier handoff and queue notices.
+                    if matches!(
+                        text(&update["state"]),
+                        "dispatched_to_manager" | "READY" | "issued"
+                    ) && reason.is_none()
+                        && update["operation_id"].is_string()
+                        && handoffs.iter().any(|h| {
+                            h["operation_id"] == update["operation_id"]
+                                && h["order_id"].is_string()
+                                && (update["goal"].is_null() || update["goal"] == h["order_id"])
+                        })
+                    {
+                        continue;
+                    }
                     let status = match text(&update["state"]) {
                         "dispatched_to_manager" => {
-                            tr("Registered · awaiting manager", "已登记，待经理处理")
+                            tr("Referred to the manager for a decision", "已转交总经理决定")
                         }
                         "blocked" => tr("Waiting", "等待处理"),
                         "denied" => tr("Declined", "未获授权"),
@@ -529,7 +545,7 @@ impl App {
                         "registered" => tr("Registered", "已登记"),
                         "DRAFT" => tr("Registered draft", "已登记草稿"),
                         "READY" if reason.is_none() => {
-                            tr("Queued · awaiting claim", "已排队，待领取")
+                            tr("Order queued at dispatch", "签发时已入队")
                         }
                         "READY" | "issued" => tr("Order issued", "已建单"),
                         value => value,
@@ -689,12 +705,18 @@ impl App {
                         accent,
                     ));
                 }
-                for handoff in items(&turn["assignment_handoffs"]) {
+                for handoff in handoffs {
                     if let Some(order) = handoff["order_id"].as_str() {
+                        let route = match text(&handoff["route"]) {
+                            "manager" => tr("Dispatched by manager", "总经理已派工"),
+                            "secretary_direct" => tr("Approved direct dispatch", "秘书直派已获批"),
+                            _ => tr("Order issued", "已签发工单"),
+                        };
                         sections.push(Section::new(
                             format!("{id}/handoff/{}", text(&handoff["assignment_ref"])),
                             format!(
-                                "{} · {} {} · {} · {}",
+                                "{} · {} · {} {} · {route} · {} · {}",
+                                tr("Latest receipt", "最新回执"),
                                 visible(text(&handoff["project"])),
                                 tr("Item", "分项"),
                                 handoff["item"],
@@ -702,9 +724,11 @@ impl App {
                                 if handoff["progress"].is_object() {
                                     conversation::cards::order_phase(&handoff["progress"])
                                 } else if handoff["claimed"] == true {
-                                    tr("Claim recorded", "曾领取").into()
+                                    tr("Claim recorded", "已有领取记录").into()
+                                } else if handoff["claimed"] == false {
+                                    tr("No claim recorded", "尚无领取记录").into()
                                 } else {
-                                    tr("Issued, awaiting claim", "已派发，待领取").into()
+                                    tr("Claim unverified", "领取情况待核实").into()
                                 }
                             ),
                             accent,
