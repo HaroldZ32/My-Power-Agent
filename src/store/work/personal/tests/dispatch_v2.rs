@@ -369,6 +369,27 @@ fn dispatch_v2_frozen_review_survives_later_disclosure_but_not_replacement() {
 }
 
 #[test]
+fn dispatch_v2_integrated_verification_stays_on_the_named_contributors_order() {
+    let (mut s, t, mut spec) = setup();
+    spec["work_kind"] = json!("change");
+    spec["assignee_ref"] = t["project_refs"][0]["candidates"][0]["assignee_ref"].clone();
+    spec["require_independent"] = json!(true);
+    let call = tool(&t, &spec);
+    let issued = reviewed_goal(&mut s, &call);
+    let project = Store::query_project(&s.db, "delta").unwrap().unwrap();
+    let board = Board::load(&s.db, &project).unwrap();
+    let order = &board.orders[board.index(field(&issued, "goal").unwrap()).unwrap()];
+    assert!(order.require_independent);
+    assert_eq!(order.owner, "8381");
+    assert_eq!(
+        order.dispatch_scope.as_ref().unwrap().assignee.as_deref(),
+        Some("8382")
+    );
+    assert_eq!(s.secretary(&call).unwrap().value["goal"], issued["goal"]);
+    assert_eq!(count(&s.db, "order_dispatch"), 1);
+}
+
+#[test]
 fn dispatch_v2_named_assignee_binds_the_member_not_the_leader() {
     let (mut s, t, mut spec) = setup();
     let seat = &t["project_refs"][0]["candidates"][0];
