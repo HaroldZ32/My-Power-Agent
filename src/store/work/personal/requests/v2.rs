@@ -972,7 +972,7 @@ pub(super) fn tool_inner(
             return conflict("assignment_secretary_required");
         }
         let result = if call.tool == "assignment_read" {
-            assignment::page(tx, field(&t["to"], "identity")?, args)?
+            assignment::host_page(tx, field(&t["to"], "identity")?, args)?
         } else {
             let source = (call.tool == "assignment_create")
                 .then(|| source(tx, &origin))
@@ -1000,7 +1000,9 @@ pub(super) fn tool_inner(
             && !tx
                 .prepare(
                     "SELECT 1 FROM chat_calls WHERE turn=? AND id<>?
-                AND tool NOT IN ('chat_lookup','assignment_read')",
+                AND tool NOT IN ('chat_lookup','assignment_read')
+                AND NOT (tool='chat_follow' AND coalesce(args->>'action','') IN ('status','matters')
+                         AND coalesce(result->>'state','')='verified')",
                 )?
                 .exists(params![call.key(), call.id])?
         {

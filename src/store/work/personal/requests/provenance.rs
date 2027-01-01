@@ -98,6 +98,9 @@ impl Call<'_> {
         let view = match self.tool {
             "chat_lookup" => resource["view"].as_str().unwrap_or("unknown"),
             "chat_follow" => resource["kind"].as_str().unwrap_or("open_matters"),
+            "assignment_read" if result["assignment"]["review_required"] == true => {
+                "private_assignments"
+            }
             _ => return Ok(()),
         };
         if !contains_body(view, result) {

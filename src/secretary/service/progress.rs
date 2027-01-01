@@ -108,6 +108,7 @@ pub(super) fn intake_hint(tool: &str, code: &str) -> Option<&'static str> {
         return None;
     }
     Some(match code {
+        "review_required" => "This operation could not open a safe review. Report the blocker. Do not substitute a message, change the requested authority or retry unchanged.",
         "invalid_assignment_intent" if tool != "assignment_withdraw" => "Use intent=staff for a mandate ending at team planning or formation, create for project creation alone, record for a private reminder, execute only for delegated project work including its staffing prerequisites. Preserve the scope the human delegated.",
         "invalid_assignment_constraints" if tool != "assignment_withdraw" => "constraints is an object. Preserve staffing limits and other hard requirements in constraints.restrictions as a single string. Use only declared constraint fields. Omit optional fields with no value.",
         "invalid_assignment_item" | "duplicate_assignment_item" => "Use a distinct positive integer item per independent goal. Keep the same item for the same goal across retries.",

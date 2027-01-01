@@ -806,11 +806,16 @@ fn describe(r: &Value, actionable: bool) -> String {
         } else {
             &e["leader"]
         };
+        let route = match text(&e["manager_state"]) {
+            "reserved" => tr("Send to manager for decision", "转交总经理决定"),
+            "completed" => tr("Manager requested review", "总经理提请复核"),
+            _ => tr("Dispatch assignment", "交办派发"),
+        };
         lines.insert(
             0,
             format!(
                 "{} v{} · {} · {} #{} / {} · {} #{}",
-                tr("Dispatch assignment", "交办派发"),
+                route,
                 r["assignment_revision"],
                 label(&e["target"]["project"]),
                 tr("Manager", "总经理"),
@@ -820,6 +825,12 @@ fn describe(r: &Value, actionable: bool) -> String {
                 label(owner)
             ),
         );
+        if actionable && e["manager_state"] == "reserved" {
+            lines.insert(1, tr(
+                "Approval sends this proposal to the manager. An order still requires the manager's decision.",
+                "批准后将此交办转给总经理。总经理作出决定后，系统才能签发工单。",
+            ).into());
+        }
     }
     if r["assignment_ref"].is_string() {
         for source in items(&r["review_sources"]) {
