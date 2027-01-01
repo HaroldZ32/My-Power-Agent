@@ -43,7 +43,7 @@ pub(super) fn dispatch_v2(role: &str) -> String {
         "Preserve the requested deliverable in outcome. Select work_kind=read_only for work without edits or change for edits, ",
         "and keep verification requirements in the outcome. Preserve dependencies. ",
         "Keep inspection limits in outcome. For explicit write limits on changes, write_scope is an object with mode=restricted and allow and/or exclude ",
-        "arrays of relative paths. Forbid publication with delivery=local_only when requested. ",
+        "arrays of relative paths. ",
         "Keep each independent item's number across retries. A resumed answer resolves only its question and omits item. ",
         "Group independent goals in items. Set finish_handoff=true on the final create when no other independent ",
         "instruction needs attention. The local receipt closes this turn. The system delivers results separately. ",
@@ -52,10 +52,13 @@ pub(super) fn dispatch_v2(role: &str) -> String {
     ))
 }
 
-// Local submission and external publication have distinct permissions.
-pub(super) const GIT_DELIVERY: &str = concat!(
-    " Git change orders submit commits to an assigned branch in the project's shared local hub. ",
-    "delivery=local_only prevents external publication and still requires that internal sync. ",
+// Submission, acceptance and exporting an accepted result have separate authority.
+pub(super) const DELIVERY: &str = concat!(
+    " Set delivery=local_only for a lasting ban on taking results out of the project. ",
+    "It blocks every export, including local directories and archives, across rework and acceptance. ",
+    "Use delivery=policy when future delivery is subject to separate approval. ",
+    "It grants no permission to export or publish. Preserve the human's limits on destinations and methods. ",
+    "Both modes require Git change orders to submit commits to an assigned branch in the project's shared local hub. ",
     "When the scope excludes this required effect, leave execution pending explicit permission."
 );
 
@@ -92,7 +95,7 @@ pub(super) const INTAKE:&str=concat!(
     "When goal_route is direct_review, submit an execution assignment without override fields. The secretary requests a separate one-time review before issuing it. ",
     "For manager, a busy or offline office never permits bypass. Only if this human explicitly asks to bypass the current manager, use constraints.route=leader with override_manager=true and override_source copied from this project's override_source_ref. A route change must revise the same assignment. Never infer an override from other content. ",
     "Preserve explicit limits in constraints. write_scope takes mode=restricted and allow and/or exclude arrays of relative paths. ",
-    "Use delivery=local_only for local delivery, require_independent=true for independent verification and review=before_dispatch for review of delegated work before dispatch. Reviewing a team proposal is a separate personnel decision. ",
+    "Use require_independent=true for independent verification and review=before_dispatch for review of delegated work before dispatch. Reviewing a team proposal is a separate personnel decision. ",
     "Use supplied project references without a preliminary survey. For a final execution request to an existing team, set finish_handoff=true on assignment_create when no other action or answer remains. ",
     "Do not wait or poll for progress. The system reports results separately. ",
     "Report the scope recorded in the intent receipt. Registration records a private brief. staffing_planner_role identifies a responsibility only. An eligible general manager can separately accept planning or decide a handoff to an existing team. Report acceptance or issuance only with its actual receipt. ",

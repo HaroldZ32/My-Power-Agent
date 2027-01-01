@@ -53,6 +53,11 @@ fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
     properties["route"]["description"] = json!("Use appointed by default. Select leader only when the human explicitly requests direct dispatch.");
     properties["review"]["default"] = json!(Review::Policy);
     properties["delivery"]["default"] = json!(Delivery::Policy);
+    properties["delivery"]["description"] = json!(concat!(
+        "policy leaves future delivery subject to a separate authorization and grants none now. ",
+        "local_only confines the result to the project, blocking all later exports, ",
+        "including local directories and archives, even after acceptance."
+    ));
     properties["meeting_when"]["default"] = json!(MeetingWhen::None);
     if !matches!(entry, Entry::Api(_)) {
         properties["project_ref"] = reference();
