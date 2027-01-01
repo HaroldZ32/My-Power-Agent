@@ -1,4 +1,6 @@
 use super::*;
+#[path = "conversation/retries.rs"]
+mod retries;
 
 #[tokio::test]
 async fn restricted_device_cannot_inherit_conversation_access() {
