@@ -340,6 +340,12 @@ impl App {
         self.watch_views(client).await;
         let first = self.read_room(client, name.clone(), more).await;
         if let Err(error) = first {
+            if error == "local_view_disconnected"
+                || self.composer.disconnected && self.view_signals.is_none()
+            {
+                self.disconnect_views();
+                return Err(error);
+            }
             self.invalidate_views(None);
             if error == "local_view_expired" {
                 // One new authorized read after an invalidation. Never retry

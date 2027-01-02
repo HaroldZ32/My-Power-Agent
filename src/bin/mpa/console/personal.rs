@@ -9,6 +9,7 @@ pub(super) mod handoff;
 pub(super) mod outbox;
 mod pending;
 mod snapshot;
+pub(super) mod tray;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -19,6 +20,7 @@ pub(super) enum Operation {
     Decisions,
     AnswerOrder,
     Ready,
+    Tray,
     AcceptReady,
     PrepareLocal,
     DeliverLocal,
@@ -56,6 +58,8 @@ pub(super) struct Thread {
     pub turns: Vec<Value>,
     receipt_lookup: Option<String>,
     pub assignment_alerts: Vec<Value>,
+    pub notices: Value,
+    pub tray: Option<tray::Tray>,
     activity: Vec<Value>,
     has_activity: bool,
     retry_controls: BTreeMap<String, String>,
@@ -249,6 +253,7 @@ impl Thread {
     }
 
     fn change_contact(&mut self, page: &Value, draft: &mut Draft) {
+        self.tray = None;
         let next = &page["peer"]["address"];
         if *next != self.peer["address"] {
             self.drafts
@@ -384,6 +389,7 @@ impl Thread {
         self.has_activity = page["activity"].is_array();
         self.activity = items(&page["activity"]).to_vec();
         self.assignment_alerts = items(&page["assignment_alerts"]).to_vec();
+        self.notices = page["assignment_notices"].clone();
         self.other_pending = items(&page["other_pending"]).to_vec();
         self.session = page["session"].clone();
     }
@@ -553,6 +559,7 @@ impl App {
             && self.dialog.is_none()
             && self.composer.menu.is_none()
             && self.personal.panel.is_none()
+            && self.personal.tray.is_none()
             && !keep_focus
         {
             if let Some(r) =
@@ -745,6 +752,7 @@ impl App {
             Operation::Decisions => return self.project_decisions(&client, value).await,
             Operation::AnswerOrder => return self.open_order_answer(&client, value).await,
             Operation::Ready => return self.review_ready(&client, value).await,
+            Operation::Tray => return self.tray_action(&client, value).await,
             Operation::AcceptReady | Operation::PrepareLocal | Operation::DeliverLocal => {
                 return self.confirm_handoff(&client, op, value).await;
             }
