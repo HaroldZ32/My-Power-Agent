@@ -109,6 +109,15 @@ fn view(s: &mut Store, rec: &Value) -> Value {
 
 #[test]
 fn assignment_deliverable_reaches_manager_and_leader_with_only_its_registered_limits() {
+    check_deliverable("read_only", true);
+}
+
+#[test]
+fn assignment_work_kind_change_survives_manager_dispatch_without_explicit_paths() {
+    check_deliverable("change", false);
+}
+
+fn check_deliverable(work_kind: &str, read_only: bool) {
     let (mut s, t) = lab(true, false);
     let goal = mint_random_hex(12).unwrap();
     let limits = mint_random_hex(16).unwrap();
@@ -117,7 +126,7 @@ fn assignment_deliverable_reaches_manager_and_leader_with_only_its_registered_li
     let mut request = dispatch_v2::tool(
         &t,
         &json!({"item":1,"goal":goal,"project_ref":uid,"intent":"execute",
-        "constraints":{"work_kind":"read_only","restrictions":limits,"review":"policy"}}),
+        "constraints":{"work_kind":work_kind,"restrictions":limits,"review":"policy"}}),
     );
     request["tool"] = json!("assignment_create");
     let receipt = s.secretary(&request).unwrap().value;
@@ -125,6 +134,7 @@ fn assignment_deliverable_reaches_manager_and_leader_with_only_its_registered_li
     let pending = phase(&mut s, "pending", &Value::Null).unwrap();
     let inspected = phase(&mut s, "inspect", &pending[0]).unwrap();
     assert_eq!(inspected["context"]["item"]["outcome"], expected);
+    assert_eq!(inspected["context"]["item"]["work_kind"], work_kind);
     let job = &inspected["ticket"];
     assert_eq!(job["operation_id"], receipt["operation_id"]);
     phase(&mut s, "send", job).unwrap();
@@ -133,7 +143,9 @@ fn assignment_deliverable_reaches_manager_and_leader_with_only_its_registered_li
     let work = s.next_work(None).unwrap().value;
     assert_eq!(work["order_id"], issued["update"]["goal"]);
     assert_eq!(work["order"]["outcome"], expected);
-    assert_eq!(work["order"]["read_only"], true);
+    let root: Order = serde_json::from_value(work["order"].clone()).unwrap();
+    assert_eq!(root.read_only, read_only);
+    assert_eq!(root.write_paths.is_empty(), read_only);
 }
 
 #[test]

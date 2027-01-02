@@ -912,7 +912,8 @@ fn present_proposal(call: &Call<'_>, proposal: Preview, prior: &Value) -> Result
         Preview::Unavailable(reason @ ("goal_write_paths_required" | "specify_goal_work_kind" | "read_only_goal_has_writes")) => call.record(
             &json!({"kind":"plan_guard"}),
             json!({"state":"unavailable","reason":reason,"next_steps":[
-                "For changes use work_kind=change and preserve explicit path constraints. The Leader can plan the details. Use work_kind=read_only for investigation, without write paths.",
+                crate::store::action::WorkKind::GUIDANCE,
+                "Check work_kind against the authorized outcome. Preserve explicit path constraints. Omit write paths for read_only. The leader can plan the details.",
                 "Use dispatch=execute for an explicit assignment, hold for a deferred assignment, register for a draft. A project pause still applies."
             ]}),
         ),
