@@ -1739,7 +1739,21 @@ impl HttpDaemonProcess {
         data_dir: &Path,
         path_override: Option<&std::ffi::OsStr>,
     ) -> Self {
+        Self::spawn_with_preview(state_dir, memory_dir, data_dir, path_override, false)
+    }
+
+    fn spawn_with_preview(
+        state_dir: &Path,
+        memory_dir: &Path,
+        data_dir: &Path,
+        path_override: Option<&std::ffi::OsStr>,
+        preview: bool,
+    ) -> Self {
         let mut cmd = Command::new(BIN);
+        cmd.env_remove("MPA_PUBLICATION_PREVIEW");
+        if preview {
+            cmd.env("MPA_PUBLICATION_PREVIEW", "on");
+        }
         cmd.arg("--state-dir")
             .arg(state_dir)
             .arg("serve")
@@ -2114,14 +2128,29 @@ async fn standalone_admin_serve_returns_503_for_control_plane_routes() {
 }
 
 #[tokio::test]
+async fn publication_preview_is_closed_by_default_even_on_the_local_socket() {
+    let ws = TempWorkspace::new("preview-off");
+    let _daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let unix = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    for action in ["relation.sources", "relation.adoption.preview"] {
+        let error = unix
+            .work("unavailable", json!({"action":action}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("publication_preview_disabled"), "{error}");
+    }
+}
+
+#[tokio::test]
 async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
     let ws = TempWorkspace::new("rest-full");
     let stub_path = create_stub_harness_bin_dir(&ws.root, &["dsh", "codex", "agy", "pi"]);
-    let daemon = HttpDaemonProcess::spawn_serve_with_path(
+    let daemon = HttpDaemonProcess::spawn_with_preview(
         &ws.state_dir(),
         &ws.memory_dir(),
         &ws.data_dir(),
         Some(stub_path.as_os_str()),
+        true,
     );
 
     // 1. Missing / wrong Bearer token rejected with 401
@@ -2182,6 +2211,18 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
     assert_eq!(queue.project_name, "proj-rest");
     assert_eq!(queue.revision, 0);
     assert!(queue.orders.is_empty());
+    for action in ["relation.sources", "relation.adoption.preview"] {
+        assert!(http
+            .work("proj-rest", json!({"action":action}))
+            .await
+            .unwrap_err()
+            .contains("publication_preview_local_only"));
+        assert!(unix
+            .work("proj-rest", json!({"action":action}))
+            .await
+            .unwrap_err()
+            .contains("requires_work_project"));
+    }
 
     let desk = reqwest::get(format!("{}/desk", daemon.http_url.trim_end_matches('/')))
         .await

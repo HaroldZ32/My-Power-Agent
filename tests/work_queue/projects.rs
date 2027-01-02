@@ -1,4 +1,6 @@
 use super::*;
+#[path = "projects/adoption.rs"]
+mod adoption;
 
 fn seat(s: &mut Store, p: &str, id: &str) {
     if s.execute_control(ControlCommand::GetAgent { id: id.into() })

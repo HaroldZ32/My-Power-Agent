@@ -1,6 +1,7 @@
 //! A caller may only read explicit projections of a provider's live revisions.
 use super::*;
 use knowledge::uid;
+pub(super) mod adoption;
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("
