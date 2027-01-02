@@ -399,6 +399,7 @@ pub(super) fn finish(db: &Connection, run: &str, res: &mut Value) -> Result<()> 
         )?;
         res["snapshot_id"] = json!(output);
         res["artifact_id"] = json!(artifact);
+        checkpoint::retire(db, run, None)?;
     }
     Ok(())
 }

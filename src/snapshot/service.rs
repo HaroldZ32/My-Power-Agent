@@ -251,6 +251,12 @@ impl<'a> SnapshotStore<'a> {
 
     async fn reconcile(&self, snap: &Snapshot) -> Result<Value> {
         self.authorize(&snap.uid)?;
+        // A draft is committed with its exact interaction receipt. A
+        // crash between staging bytes and that transaction grants nothing.
+        if snap.purpose == "checkpoint" {
+            self.op(Op::Quarantine(snap.id.clone())).await?;
+            return Ok(Value::Null);
+        }
         let stored = self.repo(false).await;
         let check = match stored {
             Ok(repo) => {

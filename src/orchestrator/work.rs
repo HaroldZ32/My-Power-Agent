@@ -474,7 +474,7 @@ impl ControlPlaneHandle {
         }
         let _publishing = if r["op"] == "mpa_git_sync"
             || (matches!(r["op"].as_str(), Some("project_work" | "project_question"))
-                && r["action"] == "confirm")
+                && matches!(r["action"].as_str(), Some("confirm" | "checkpoint")))
         {
             Some(self.submission_lock.lock().await)
         } else {
@@ -553,7 +553,7 @@ impl ControlPlaneHandle {
                 }
                 if !matches!(
                     request["action"].as_str(),
-                    Some("read" | "receipt" | "preview" | "confirm" | "progress")
+                    Some("read" | "receipt" | "preview" | "confirm" | "progress" | "checkpoint")
                 ) {
                     return Some(json!({"ok":false,"error":"invalid_work_tool_action"}));
                 }

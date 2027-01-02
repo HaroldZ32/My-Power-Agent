@@ -58,13 +58,25 @@ pub(super) fn definition(leader: bool, snapshot: bool, verification: bool) -> Va
     if verification {
         fields["passed"] = json!({"type":"boolean","description":"Verification outcome for the assigned candidate."});
     }
-    tool("project_work","Read the live board (after=next_after for another page, restart on stale_order_cursor). For public progress give request_id and text. Preview with result as an object. Confirm with that identical result, review_id from preview and a fresh request_id. Stop after acceptance. Query receipt with ticket later. Never submit again in the final message.",&["action"],json!({
-        "action":{"type":"string","enum":["read","progress","preview","confirm","receipt"]},
-        "after":id,"ticket":id,"request_id":id,"review_id":id,
-        "text":{"type":"string","minLength":1,"maxLength":2048},
-        "result":{"type":"object","additionalProperties":true,"required":["action"],"properties":fields,
-            "description":"Required for preview and confirm. The work result and any child actions belong here."}
-    }),false)
+    let mut actions = vec!["read", "progress", "preview", "confirm", "receipt"];
+    let mut description = "Read the live board (after=next_after for another page, restart on stale_order_cursor). For public progress give request_id and text. Preview with result as an object. Confirm with that identical result, review_id from preview and a fresh request_id. Stop after acceptance. Query receipt with ticket later. Never submit again in the final message.".to_owned();
+    if snapshot && !leader && !verification {
+        actions.push("checkpoint");
+        description.push_str(" With granted write paths, checkpoint plus a fresh request_id saves changed workspace files as a private draft. Finish writers first. Artifacts are excluded. Continue with preview and confirm for submission.");
+    }
+    tool(
+        "project_work",
+        &description,
+        &["action"],
+        json!({
+            "action":{"type":"string","enum":actions},
+            "after":id,"ticket":id,"request_id":id,"review_id":id,
+            "text":{"type":"string","minLength":1,"maxLength":2048},
+            "result":{"type":"object","additionalProperties":true,"required":["action"],"properties":fields,
+                "description":"Required for preview and confirm. The work result and any child actions belong here."}
+        }),
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -95,7 +107,18 @@ mod tests {
             let args = &schema["properties"];
             assert_eq!(
                 args["action"]["enum"],
-                json!(["read", "progress", "preview", "confirm", "receipt"])
+                if snapshot && role == "member" && !verification {
+                    json!([
+                        "read",
+                        "progress",
+                        "preview",
+                        "confirm",
+                        "receipt",
+                        "checkpoint"
+                    ])
+                } else {
+                    json!(["read", "progress", "preview", "confirm", "receipt"])
+                }
             );
             assert_eq!(args["result"]["required"], json!(["action"]));
             assert_eq!(args["result"]["additionalProperties"], true);

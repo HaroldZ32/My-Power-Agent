@@ -6,6 +6,7 @@ pub(super) mod address;
 mod admission;
 pub(super) mod assignment;
 pub(super) mod availability;
+mod checkpoint;
 mod composition;
 pub(super) mod continuation;
 mod delivery;

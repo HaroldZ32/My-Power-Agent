@@ -595,8 +595,18 @@ impl ControlPlaneHandle {
                 } else {
                     ""
                 };
+                let checkpoint = if !leader
+                    && job["order"]["integration_check"].is_null()
+                    && job["order"]["write_paths"]
+                        .as_array()
+                        .is_some_and(|v| !v.is_empty())
+                {
+                    " For long tasks, finish a useful draft early. When writers have stopped, project_work action checkpoint with a fresh request_id saves authorized workspace changes only. Artifacts are separate. A saved draft does not submit or approve the work."
+                } else {
+                    ""
+                };
                 format!(
-                    "{SNAPSHOT_INSTRUCTIONS}\n{role}\n{delegation}{delivery}\n{}",
+                    "{SNAPSHOT_INSTRUCTIONS}\n{role}\n{delegation}{delivery}{checkpoint}\n{}",
                     interaction::INSTRUCTIONS
                 )
             } else {
