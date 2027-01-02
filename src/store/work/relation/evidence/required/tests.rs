@@ -3,6 +3,7 @@ use super::*;
 use crate::store::test_clock;
 use std::time::Duration;
 mod authority;
+mod chain;
 mod meeting_inputs;
 mod snapshot_migration;
 
@@ -46,18 +47,22 @@ fn publish(s: &mut Store, relation: &Value, doc: &Value) {
 }
 
 fn adopt(s: &mut Store, relation: &Value, doc: &Value, index: usize) -> Value {
-    let o = &board(s)["orders"][index];
+    adopt_for(s, A, relation, doc, index)
+}
+
+fn adopt_for(s: &mut Store, project: &str, relation: &Value, doc: &Value, index: usize) -> Value {
+    let o = &user(s, project, json!({"action":"list"}))["orders"][index];
     let binding = write(
         s,
-        A,
+        project,
         json!({"action":"relation.adoption.bind","owner":o["owner"],
         "order_id":o["id"],"order_version":o["version"],"source":{"kind":"knowledge",
         "relation":relation,"purpose":"contract","id":doc["id"],"revision":doc["revision"],"fields":["content"]}}),
     );
-    let scope = knowledge::uid(&s.db, A).unwrap();
+    let scope = knowledge::uid(&s.db, project).unwrap();
     let review = user(
         s,
-        A,
+        project,
         json!({"action":"relation.input.review","id":binding["id"],
         "expected_instance":scope,"order_id":o["id"]}),
     );
@@ -70,6 +75,12 @@ fn adopt(s: &mut Store, relation: &Value, doc: &Value, index: usize) -> Value {
     json!({"action":"relation.input.set","id":binding["id"],"review_id":review["review_id"],
         "expected_instance":review["expected_instance"],"version":review["version"],
         "order_id":o["id"],"request_id":mint_random_hex(12).unwrap()})
+}
+
+fn contract() -> Value {
+    json!({"title":mint_random_hex(8).unwrap(),"content":mint_random_hex(16).unwrap(),"kind":"contract",
+        "basis":mint_random_hex(8).unwrap(),"source":mint_random_hex(8).unwrap(),
+        "modules":["module"],"applies_to":"v1"})
 }
 
 fn setup() -> (Store, Value, Value, Value) {
@@ -108,10 +119,7 @@ fn setup() -> (Store, Value, Value, Value) {
     let doc = write(
         &mut s,
         B,
-        json!({"action":"knowledge.seed","entry":{
-        "title":mint_random_hex(8).unwrap(),"content":mint_random_hex(16).unwrap(),"kind":"contract",
-        "basis":mint_random_hex(8).unwrap(),"source":mint_random_hex(8).unwrap(),
-        "modules":["module"],"applies_to":"v1"}}),
+        json!({"action":"knowledge.seed","entry":contract()}),
     );
     publish(&mut s, &link, &doc);
     write(&mut s, A, op());

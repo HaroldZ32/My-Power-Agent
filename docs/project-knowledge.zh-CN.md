@@ -131,6 +131,21 @@ mpa_project relation --name A '{"action":"adoption.cancel","expected_instance":"
 
 可复查[到期、撤权和换版回归](../src/store/work/relation/evidence/required/tests.rs)与[升级和部分恢复回归](../tests/storage/required_input_writer.rs)。
 
+### 三个项目依次使用同一来源
+
+假设 B 将 A 发布的修订列为工单必要输入。B 的运行实例提交一份新知识，交付验收后，B 审批这份知识并向 C 发布其中的标题。C 再把 B 发布的修订列为本方工单的必要输入。C 只能按与 B 的关系读取标题，不能据此查看 A 的条目、授权或工单。
+
+若 B 撤销与 A 的关系，或第一段授权先到期，C 立即无法读取这份发布，关联工单也不能再领取或签收。限制在 B 复核和通知送达之前就已生效，重启后仍按原运行和修订核对。此时在 C 查询会看到两种不同的状态。
+
+| 在 C 查询 | 此时的结果 | 下一步 |
+| --- | --- | --- |
+| `relation.adoption.status` | B 的发布尚未被标记失效，本方采用仍可显示 `recorded`。截止时间只对应 C 的直接授权 | 需要读取时用 `relation.adoption.check` 核对，失效时返回 `publication_unavailable` |
+| `relation.input.get` | `state` 已是 `requires_review`，已提交的工单仍保留 `order_state=SUBMITTED` | 暂停签收，等待 B 核对，或按本方权限退回返工、改用有效的新修订 |
+
+B 已验收的工单保留历史。若 B 经本地复核用 `knowledge.flag` 将所发布修订标为待复核，C 对应的直接采用会变成 `needs_review`，原因是 `revision_inactive`。通知只唤醒直接使用方。没有依赖 A 的其他修订仍可使用，撤销或取消单项采用不会触发其他工单重跑。
+
+系统只沿生成该修订的运行实例已登记的必要输入核对有效性，不从正文或来源说明推断依赖。手工录入的独立知识、单纯的采用引用、正式版本和候选摘要不参与这条检查。遇到重复的采用编号、超过 64 层上游必要输入，或无法核实原绑定时，停止沿用相关发布。参见[三项目撤权、恢复与隔离回归](../tests/work_queue/projects/adoption/chain.rs)和[较早授权到期回归](../src/store/work/relation/evidence/required/tests/chain.rs)。
+
 ### 查看原采用是否需要复核
 
 在原使用方项目中，用采用回执的 `id` 查询。沿用上述两个隔离开关及本机 Unix 套接字限制。省略 `wait_ms` 时立即返回，指定 0 到 30000 毫秒时最多等待该时长。重连或重启后用相同的实例和采用编号重新查询。

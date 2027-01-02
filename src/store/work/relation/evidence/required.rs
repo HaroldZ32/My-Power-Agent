@@ -2,6 +2,8 @@
 //! already-published knowledge can qualify. No provider task is awaited and
 //! no publication is copied to a Run, board view, or operation receipt.
 use super::*;
+mod chain;
+pub(in crate::store::work::relation) use chain::origin_current;
 #[cfg(test)]
 mod tests;
 
@@ -17,7 +19,7 @@ pub(in crate::store::work) struct Input {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retired: bool,
     #[serde(skip)]
-    verified: bool,
+    verified_until: i64,
 }
 
 // The original binding pins the version at review. A claim, a sibling's
@@ -67,13 +69,18 @@ impl Input {
         !self.retired && self.expires_ms > now_ms() && self.same_step(b, o)
     }
 
-    fn current(&self, db: &Connection, scope: &str, order: &str) -> Result<bool> {
+    fn deadline(&self, db: &Connection, scope: &str, order: &str) -> Result<i64> {
+        chain::deadline(db, &self.source(db, scope, order)?)
+    }
+
+    fn source(&self, db: &Connection, scope: &str, order: &str) -> Result<Value> {
         let saved = binding::saved(db, scope, &self.id)?;
-        if saved["kind"] != "knowledge"
+        if self.retired
+            || saved["kind"] != "knowledge"
             || saved["order_id"] != order
             || saved["expires_ms"] != self.expires_ms
         {
-            return Ok(false);
+            return Err(unavailable());
         }
         let purpose = field(&saved, "purpose")?;
         let link = adoption::authorized(db, scope, field(&saved, "relation")?, purpose)?;
@@ -81,11 +88,11 @@ impl Input {
             || link["expires_ms"] != self.expires_ms
             || proof(scope, &self.id, &saved, &link) != self.proof
         {
-            return Ok(false);
+            return Err(unavailable());
         }
         // The reviewed publication is immutable. Writer 67 retires a binding
         // on update/deletion. Neither a board load nor a claim reads x.body.
-        Ok(db
+        if !db
             .prepare_cached(
                 "SELECT 1 FROM project_exports x JOIN project_knowledge k
              ON k.uid=? AND k.id=x.entry AND k.revision=x.revision AND k.state='ACTIVE'
@@ -97,7 +104,10 @@ impl Input {
                 saved["entry"].as_str(),
                 saved["revision"].as_i64()
             ])?
-            && self.expires_ms > now_ms())
+        {
+            return Err(unavailable());
+        }
+        Ok(saved)
     }
 }
 
@@ -154,13 +164,13 @@ impl Board {
             .exists([&scope])?
         {
             for input in self.required_inputs.values_mut() {
-                input.verified = false;
+                input.verified_until = 0;
             }
             return Ok(());
         }
         // Verify the recipient and step before consulting even an authorized
         // export. Hold no published field on the deserialized board.
-        let mut verified = BTreeSet::new();
+        let mut verified = BTreeMap::new();
         for o in &self.orders {
             let Some(input) = self
                 .required_inputs
@@ -169,17 +179,17 @@ impl Board {
             else {
                 continue;
             };
-            match input.current(db, &scope, &o.id) {
-                Ok(true) => {
-                    verified.insert(o.id.as_str());
+            match input.deadline(db, &scope, &o.id) {
+                Ok(until) => {
+                    verified.insert(o.id.as_str(), until);
                 }
                 Err(e @ Error::Storage(_)) => return Err(e),
                 // A missing or expired source blocks only its explicit user.
-                Ok(false) | Err(_) => (),
+                Err(_) => (),
             }
         }
         for (id, input) in &mut self.required_inputs {
-            input.verified = verified.contains(id.as_str());
+            input.verified_until = verified.get(id.as_str()).copied().unwrap_or_default();
         }
         Ok(())
     }
@@ -187,7 +197,7 @@ impl Board {
     pub(in crate::store::work) fn input_blocked(&self, o: &Order) -> bool {
         self.required_inputs
             .get(&o.id)
-            .is_some_and(|input| !input.verified || !input.matches(self, o))
+            .is_some_and(|input| input.verified_until <= now_ms() || !input.matches(self, o))
     }
 
     pub(in crate::store::work) fn require_input(&self, o: &Order) -> Result<()> {
@@ -310,7 +320,7 @@ fn review(
         proof: proof(scope, id, &saved, &link),
         expires_ms: positive(&saved, "expires_ms")?,
         retired: false,
-        verified: true,
+        verified_until: chain::deadline(db, &saved)?,
     };
     let previous = b.required_inputs.get(&o.id);
     let mut view = json!({"effect":"relation.input.set","expected_instance":scope,
@@ -399,7 +409,7 @@ pub(in crate::store::work) fn request(
     let bind = action == "relation.input.set";
     if bind {
         let (view, mut input) = review(db, p, scope, b, r)?;
-        if r["review_id"] != view["review_id"] || input.expires_ms <= now_ms() {
+        if r["review_id"] != view["review_id"] || input.verified_until <= now_ms() {
             return conflict("input_review_changed");
         }
         input.receipt = key.into();
