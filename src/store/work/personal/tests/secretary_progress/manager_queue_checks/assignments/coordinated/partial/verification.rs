@@ -77,7 +77,8 @@ fn recommend(batch: &Value) -> Value {
 fn selected(s: &mut Store, receipt: &Value) -> Option<String> {
     let check = json!({"inputs":[item(receipt,31)["assignment_ref"],item(receipt,7)["assignment_ref"]],
         "verifier_ref":item(receipt,5)["assignment_ref"]});
-    let tx = s.db.transaction().unwrap();
+    // Some callers hold a savepoint while checking a transient invalidation.
+    let tx = s.db.savepoint().unwrap();
     let anchor = field(item(receipt, 7), "assignment_ref").unwrap();
     assert!(proof::selected(&tx, anchor, 2, 0, &check)
         .unwrap()
