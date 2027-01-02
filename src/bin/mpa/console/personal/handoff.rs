@@ -4,6 +4,7 @@ use super::*;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::{sync::watch, time::timeout};
+mod trial;
 
 const STALE: &str = "Review changed · 请重新核对当前版本";
 pub(in crate::console) type Notices = Arc<Vec<Value>>;
@@ -98,6 +99,7 @@ pub(super) struct Review {
     body: String,
     request: Value,
     local: Option<Value>,
+    trial_root: Option<String>,
 }
 
 fn label(kind: &str) -> &'static str {
@@ -141,7 +143,14 @@ fn tray_handoff_rejects_malformed_or_outdated_versions() {
     }
 }
 
+fn project_only(board: &Value, goal: &Value) -> bool {
+    board["project_version"]["local_only"] == true || goal["dispatch_scope"]["local_only"] == true
+}
+
 fn local_order(board: &Value, goal: &Value) -> Option<Value> {
+    if project_only(board, goal) {
+        return None;
+    }
     let project = board["project"].as_str()?;
     if project.is_empty() || project.contains(['/', '\\']) || project.contains(char::is_control) {
         return None;
@@ -162,6 +171,114 @@ fn local_order(board: &Value, goal: &Value) -> Option<Value> {
 fn delivery_ref(o: &Value, action: &str) -> Value {
     json!({"action":action,"id":o["id"],"expected_instance":o["uid"],
         "serial":o["serial"],"operation_id":o["operation_id"]})
+}
+
+fn local_receipt_matches(ready: &Value, current: &Value) -> bool {
+    let same = ["id", "uid", "operation_id", "method", "destination"]
+        .iter()
+        .all(|k| ready[*k].is_string() && current[*k] == ready[*k])
+        && ready["method"] == "directory"
+        && ready["source"]["snapshot_id"].is_string()
+        && ready["source"]["root"].is_string()
+        && ready["source"]["revision"].is_u64()
+        && ready["source"] == current["source"]
+        && ready["authorization"]["id"].is_string()
+        && ready["authorization"]["id"] == current["authorization"]["id"];
+    same && (current["state"] != "SUCCEEDED"
+        || current["attempt"].as_u64().is_some_and(|n| n > 0)
+            && [
+                "id",
+                "uid",
+                "operation_id",
+                "method",
+                "destination",
+                "attempt",
+            ]
+            .iter()
+            .all(|k| current["receipt"][*k] == current[*k])
+            && current["receipt"]["revision"] == ready["source"]["revision"]
+            && current["receipt"]["snapshot_id"] == ready["source"]["snapshot_id"]
+            && current["receipt"]["root"] == ready["source"]["root"])
+}
+
+// Automatic scheduling can win the claim while the terminal is authorizing
+// it. Subscribe before re-reading to cover a completion during setup. Never
+// retry execute here, even if a stream breaks or delivery is still uncertain.
+async fn local_receipt(
+    client: &AdminClient,
+    project: &str,
+    ready: &Value,
+    sent: Result<Value>,
+) -> Result<Value> {
+    let read = || {
+        client.work(
+            project,
+            json!({"action":"delivery.get","id":ready["id"],"expected_instance":ready["uid"]}),
+        )
+    };
+    let pending =
+        |o: &Value| matches!(o["state"].as_str(), Some("PREPARING" | "ISSUED" | "QUEUED"));
+    let mut current = match sent {
+        Ok(o) => o,
+        Err(_) => read().await?,
+    };
+    if pending(&current) {
+        let observed = timeout(Duration::from_secs(3), async {
+            let mut stream = client.subscribe_work_updates().await?;
+            loop {
+                current = read().await?;
+                if !local_receipt_matches(ready, &current)
+                    || !pending(&current)
+                    || stream.next_event().await?.is_none()
+                {
+                    return Ok::<(), String>(());
+                }
+            }
+        })
+        .await;
+        if !matches!(observed, Ok(Ok(()))) || pending(&current) {
+            current = read().await?;
+        }
+    }
+    if !local_receipt_matches(ready, &current) {
+        return Err(STALE.into());
+    }
+    Ok(current)
+}
+
+#[test]
+fn local_handoff_pins_the_original_approval_and_receipt() {
+    let id = || mint_random_hex(12).unwrap();
+    let ready = json!({"id":id(),"uid":id(),"operation_id":id(),"method":"directory",
+        "destination":id(),"source":{"snapshot_id":id(),"root":id(),"revision":3},
+        "authorization":{"id":id()},"state":"QUEUED","attempt":0});
+    let mut current = ready.clone();
+    current["state"] = json!("PREPARING");
+    current["attempt"] = json!(1);
+    assert!(local_receipt_matches(&ready, &current));
+    current["state"] = json!("SUCCEEDED");
+    assert!(!local_receipt_matches(&ready, &current));
+    current["receipt"] = json!({"id":ready["id"],"uid":ready["uid"],"operation_id":ready["operation_id"],
+        "method":"directory","destination":ready["destination"],"attempt":1,"revision":3,
+        "root":ready["source"]["root"],"snapshot_id":ready["source"]["snapshot_id"]});
+    assert!(local_receipt_matches(&ready, &current));
+    for pointer in [
+        "/id",
+        "/uid",
+        "/operation_id",
+        "/destination",
+        "/authorization/id",
+        "/receipt/destination",
+        "/receipt/operation_id",
+        "/receipt/root",
+        "/receipt/attempt",
+        "/receipt/snapshot_id",
+        "/receipt/revision",
+    ] {
+        let mut other = current.clone();
+        *other.pointer_mut(pointer).unwrap() = json!(id());
+        assert!(!local_receipt_matches(&ready, &other), "{pointer}");
+    }
 }
 
 fn nonce() -> Result<String> {
@@ -203,7 +320,7 @@ impl App {
         let review = self.personal.handoff.take()?;
         let r = review.request;
         let req = json!({"view":"activity","kind":"order","id":r["id"],"project":review.project,
-            "instance":r["expected_instance"]});
+            "instance":r["expected_instance"],"order_version":r["order_version"]});
         Some((Op::Personal(Operation::Decisions), req.to_string()))
     }
 
@@ -331,7 +448,13 @@ impl App {
             "Y  仅验收 · R  退回等操作 · Esc  稍后",
         )
         .to_owned();
-        if let Some(order) = &local {
+        if project_only(&board, goal) {
+            body.push('\n');
+            body.push_str(tr(
+                "Project only. Acceptance keeps the files in the project. Directory export is disabled.",
+                "成果仅限项目内使用。验收后文件保留在项目中，不能导出到其他目录。",
+            ));
+        } else if let Some(order) = &local {
             body.push_str(&format!(
                 "\n{}  {:?}\n{}",
                 tr(
@@ -354,6 +477,9 @@ impl App {
                 body,
                 request,
                 local,
+                trial_root: client
+                    .uses_local_socket()
+                    .then(|| text(&goal["integration"]["verification"]["root"]).to_owned()),
             },
         );
         Ok(())
@@ -361,7 +487,7 @@ impl App {
 
     fn show_review(&mut self, op: Operation, review: Review) {
         self.popup_scroll = 0;
-        self.dialog = Some(Dialog::Confirm(Op::Personal(op), review.body.clone()));
+        self.dialog = Some(Dialog::Confirm(Op::Personal(op), review.display_body()));
         self.personal.handoff = Some(review);
     }
 
@@ -371,15 +497,16 @@ impl App {
         op: Operation,
         shown: &str,
     ) -> Result<()> {
-        let Review {
-            project,
-            body,
-            mut request,
-            local,
-        } = self.personal.handoff.take().ok_or(STALE)?;
-        if body != shown || !self.personal_home() || !self.personal.secretary() {
+        let review = self.personal.handoff.take().ok_or(STALE)?;
+        if review.display_body() != shown || !self.personal_home() || !self.personal.secretary() {
             return Err(STALE.into());
         }
+        let Review {
+            project,
+            mut request,
+            local,
+            ..
+        } = review;
         request["request_id"] = json!(nonce()?);
         if op == Operation::DeliverLocal {
             if request["action"] != "delivery.authorize" {
@@ -395,14 +522,7 @@ impl App {
             let sent = client
                 .work(&project, delivery_ref(&ready, "delivery.execute"))
                 .await;
-            let receipt = match sent {
-                Ok(v) => v,
-                // The automatic scheduler can claim the authorized order first.
-                Err(_) => {
-                    let lookup = json!({"action":"delivery.get","id":ready["id"],"expected_instance":ready["uid"]});
-                    client.work(&project, lookup).await?
-                }
-            };
+            let receipt = local_receipt(client, &project, &ready, sent).await?;
             self.notice = if receipt["state"] == "SUCCEEDED" {
                 format!("{}  {dest:?}", tr("Delivered", "本机交付完成"))
             } else {
@@ -427,8 +547,15 @@ impl App {
             project,
             accepted["revision"]
         );
+        if client.uses_local_socket() && accepted["snapshot_id"].is_string() {
+            self.notice.push_str(tr(
+                " · For linked assignments only, retrieve via F7 → Completed → Original request → V → T",
+                " · 仅关联个人交办时可从 F7 → 已结束 → 原交办 → V → T 取回文件",
+            ));
+        }
         if op == Operation::PrepareLocal {
-            let r = prepare(client, &project, &accepted, local.ok_or(STALE)?)
+            let r = self
+                .prepare_delivery_review(client, &project, &accepted, local.ok_or(STALE)?)
                 .await
                 .map_err(|e| {
                     format!(
@@ -441,6 +568,34 @@ impl App {
         }
         Ok(())
     }
+
+    async fn prepare_delivery_review(
+        &mut self,
+        client: &AdminClient,
+        project: &str,
+        accepted: &Value,
+        input: Value,
+    ) -> Result<Review> {
+        let recipient = self.personal.peer["address"].clone();
+        let session = self.personal.session.clone();
+        let order = prepare(client, project, accepted, input).await?;
+        // Both promotion and creating the pending delivery can rotate the
+        // home epoch. Subscribe after those writes and read the new home
+        // page before showing the independently authorized preview. An old
+        // stream's queued resets cannot dismiss the new confirmation.
+        self.reset_personal_view(true);
+        self.personal.stream = None;
+        let page = self.read_personal_page(client, false).await?.ok_or(STALE)?;
+        if !self.install_page(&page, false)
+            || self.personal.peer["address"] != recipient
+            || !self.personal.secretary()
+            || self.personal.session != session
+            || !self.personal.cursor.related_ready()
+        {
+            return Err(STALE.into());
+        }
+        preview_directory(client, project, &order).await
+    }
 }
 
 async fn prepare(
@@ -448,7 +603,7 @@ async fn prepare(
     project: &str,
     accepted: &Value,
     mut input: Value,
-) -> Result<Review> {
+) -> Result<Value> {
     if input["expected_instance"] != accepted["uid"]
         || input["revision"] != accepted["revision"]
         || input["snapshot_id"] != accepted["snapshot_id"]
@@ -464,7 +619,7 @@ async fn prepare(
     {
         return Err(STALE.into());
     }
-    preview_directory(client, project, &order).await
+    Ok(order)
 }
 
 async fn preview_directory(client: &AdminClient, project: &str, order: &Value) -> Result<Review> {
@@ -501,5 +656,6 @@ async fn preview_directory(client: &AdminClient, project: &str, order: &Value) -
         body,
         request,
         local: None,
+        trial_root: None,
     })
 }

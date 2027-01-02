@@ -40,7 +40,7 @@ pub(super) fn checks(board: &Value, target: &Value) -> Result<Vec<Value>> {
 impl Tray {
     // The home receipt alone does not keep an expanded project view
     // authorized. Leave only the receipt on a failed/aborted second read.
-    fn project_fallback(&self, live: Option<&[Value]>) -> Self {
+    pub(super) fn project_fallback(&self, live: Option<&[Value]>) -> Self {
         let mut next = self.clone();
         if self.note.is_some() && live.is_some_and(|rows| next.refresh_check(rows).is_ok()) {
             return next;
@@ -147,6 +147,10 @@ impl App {
                 && tray.detail["state"] == "submitted")
         {
             tray.result = Some(tray.result_text(&board)?);
+            tray.trial = self.accepted_trial(client, tray, &board).await;
+            if !self.personal.cursor.related_ready() {
+                return Err(STALE.into());
+            }
             tray.scroll = 0;
             return Ok(false);
         }

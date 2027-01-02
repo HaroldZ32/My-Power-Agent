@@ -80,7 +80,15 @@ async fn snapshots_round_trip_retry_scope_merge_and_retain() {
         .unwrap();
     assert_eq!(diff["changes"], json!(["README.md", "new"]));
     let restore = json!({"project":"app","action":"restore","id":both["id"],"request_id":"read"});
+    let mut bound = restore.clone();
+    bound["expected"] = json!({"instance":uid,"root":both["root"]});
+    for field in ["instance", "root"] {
+        let mut changed = bound.clone();
+        changed["expected"][field] = Value::String("stale".into());
+        assert!(c.snapshots(changed).await.is_err());
+    }
     let restored = c.snapshots(restore.clone()).await.unwrap();
+    assert_eq!(c.snapshots(bound).await.unwrap(), restored);
     let dest = Path::new(restored["path"].as_str().unwrap());
     assert!(dest.join("empty").is_dir());
     assert_eq!(fs::read(dest.join("工具")).unwrap(), [0, 0xff]);

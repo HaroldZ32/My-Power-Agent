@@ -345,6 +345,11 @@ impl AdminClient {
         })
     }
 
+    /// Whether a returned path refers to this machine's local daemon.
+    pub fn uses_local_socket(&self) -> bool {
+        matches!(self.transport, Transport::Unix { .. })
+    }
+
     pub fn connect_unix(socket_path: PathBuf) -> Self {
         Self {
             concurrent_probes: Default::default(),

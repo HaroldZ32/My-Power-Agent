@@ -3,6 +3,7 @@
 use super::*;
 mod destination;
 mod restore;
+mod trial;
 
 pub(in crate::console) const LANES: [&str; 4] = ["decision", "active", "review", "closed"];
 const STALE: &str = "Assignment changed · 交办已变化，请刷新";
@@ -23,6 +24,7 @@ pub(in crate::console) struct Tray {
     pub note: Option<Editor>,
     pub confirm: Option<Value>,
     pub result: Option<String>,
+    trial: Option<trial::Accepted>,
     paused: Option<restore::Position>,
 }
 
@@ -59,6 +61,7 @@ impl Tray {
             target["instance"],
             target["order_id"],
             target["order_version"],
+            self.trial.as_ref().map(trial::Accepted::focus),
             self.notice()["notice_id"],
             self.pending()["id"],
             self.pending()["revision"],
@@ -164,6 +167,7 @@ impl Tray {
     }
     fn reset_detail(&mut self) {
         self.result = None;
+        self.trial = None;
         self.detail = Value::Null;
         self.notice_index = 0;
         self.request_index = 0;
@@ -236,6 +240,7 @@ impl App {
         }
         if key.code == Esc {
             if tray.result.take().is_some() {
+                tray.trial = None;
                 tray.scroll = 0;
                 return None;
             }
@@ -261,6 +266,15 @@ impl App {
                 PageDown => tray.scroll = tray.scroll.saturating_add(6),
                 Home => tray.scroll = 0,
                 End => tray.scroll = u16::MAX,
+                Char('t' | 'T')
+                    if tray.offers_trial()
+                        && key.kind == KeyEventKind::Press
+                        && !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    return action("trial");
+                }
                 Enter | F(6) if key.kind == KeyEventKind::Press => return action("go"),
                 _ => {}
             }
@@ -448,6 +462,7 @@ impl App {
                 tray.load_detail(command, async |req| self.tray_read(client, req).await)
                     .await?;
             }
+            "trial" => self.try_accepted(client, &mut tray).await?,
             "go" | "pending" | "preview" | "confirm" | "result" => {
                 let fresh = self.tray_read(client, tray.detail_query()?).await?;
                 if !tray.matches(&fresh) {

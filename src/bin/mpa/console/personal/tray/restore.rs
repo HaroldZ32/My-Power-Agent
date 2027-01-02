@@ -215,6 +215,9 @@ impl App {
                 if let Some(project) = tray.detail["target"]["project"].as_str() {
                     if let Ok(board) = client.work(project, json!({"action":"list"})).await {
                         pos.restore_project(&mut tray, &board);
+                        if tray.result.is_some() {
+                            tray.trial = self.accepted_trial(&client, &tray, &board).await;
+                        }
                     }
                 }
             } else {
