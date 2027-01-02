@@ -474,8 +474,14 @@ fn interactive_tools_commit_the_confirmed_result_only_after_shutdown_and_recheck
             fresh=work("checkpoint",request_id="changed")
             assert fresh["file_checkpoint"]["draft"]!=saved["file_checkpoint"]["draft"]
             Path("src/data").write_text("new")
+    if "snapshot" in info:
+        missing_action={k:v for k,v in result.items() if k!="action"}
+        assert "error" in work("preview",result=missing_action)
     checked=work("preview",result=result)
     assert checked["status"]=="preflight",checked
+    if "snapshot" in info:
+        changed=dict(result,handoff=job["id"])
+        assert work("confirm",result=changed,review_id=checked["review_id"],request_id="changed_result")["error"]=="work_preview_changed"
     if "snapshot" in info and not info["is_leader"]:
         Path("src/data").write_text("between")
         assert work("confirm",result=result,review_id=checked["review_id"],request_id="once")["error"]=="work_preview_changed"
