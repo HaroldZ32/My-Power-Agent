@@ -377,17 +377,24 @@ impl Store {
                 }
                 if tx.query_row("SELECT EXISTS(SELECT 1 FROM snapshot_operations WHERE uid=? AND state IN ('collecting','writing'))",
                     [&uid],|r|r.get::<_,bool>(0))?{return conflict("snapshot_recovery_pending")}
+                // Retire the internal content key before removing any refs.
+                // A new save can then claim the same bytes under a fresh id
+                // even if cleanup stops before Collected. User keys stay put.
                 for id in plan["ids"].as_array().unwrap() {
-                    if tx.execute("UPDATE snapshot_operations SET state='collecting',updated_ms=? WHERE uid=? AND id=?
-                            AND (state='available' OR (state='quarantined' AND intent->>'purpose'='checkpoint'))",
-                        params![now_ms(),uid,id.as_str()])? != 1 {return conflict("snapshot_gc_plan_changed")}
+                    if tx.execute(
+                        "UPDATE snapshot_operations SET state='collecting',updated_ms=?,
+                        request_id=CASE WHEN intent->>'purpose'='checkpoint' THEN 'collected:checkpoint:'||id ELSE request_id END
+                        WHERE uid=? AND id=? AND (state='available' OR (state='quarantined' AND intent->>'purpose'='checkpoint'))",
+                        params![now_ms(),uid,id.as_str()],
+                    )? != 1 {
+                        return conflict("snapshot_gc_plan_changed");
+                    }
                 }
                 plan
             }
             Op::Collected(ids) => {
                 for id in &ids {
-                    // Release only the internal per-Run content key. Caller
-                    // request receipts and old snapshot ids stay immutable.
+                    // Older interrupted collections still hold the key.
                     if tx.execute("UPDATE snapshot_operations SET state='collected',updated_ms=?,
                         request_id=CASE WHEN intent->>'purpose'='checkpoint' THEN 'collected:checkpoint:'||id ELSE request_id END
                         WHERE uid=? AND id=? AND state='collecting'",

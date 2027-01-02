@@ -60,7 +60,7 @@ def collect_unpinned(lab, first, second, previous):
     # Only the disposable retention timestamps move, never the host clock.
     uid = snapshots("list")["uid"]
     repo = lab.root / "data" / "snapshots" / (uid + ".git")
-    orphan = nonce()
+    orphan, unstaged = nonce(), nonce()
     ref = "refs/mpa/snapshots/"
 
     def git(*args):
@@ -73,6 +73,10 @@ def collect_unpinned(lab, first, second, previous):
             db.execute("""INSERT INTO snapshot_operations
                 SELECT ?,uid,?,input,json_set(intent,'$.id',?),'writing',updated_ms
                 FROM snapshot_operations WHERE id=?""", (orphan, nonce(), orphan, first))
+            # A reservation can also be interrupted before any Git ref exists.
+            db.execute("""INSERT INTO snapshot_operations
+                SELECT ?,uid,?,input,json_set(intent,'$.id',?),'quarantined',updated_ms
+                FROM snapshot_operations WHERE id=?""", (unstaged, nonce(), unstaged, first))
         assert db.execute("SELECT min_writer FROM mpa_format WHERE slot=1").fetchone()[0] >= 64
         if previous:
             reject_old_recovery(db, previous)
@@ -82,12 +86,26 @@ def collect_unpinned(lab, first, second, previous):
         assert not snapshots("preview_gc")["ids"]
         with db:
             db.execute("UPDATE snapshot_operations SET updated_ms=0 WHERE id IN (?,?,?)",
-                       (first, second, orphan))
+                       (second, orphan, unstaged))
         plan = snapshots("preview_gc")
-        assert set(plan["ids"]) == {first, orphan}
+        assert set(plan["ids"]) == {orphan, unstaged}
         assert snapshots("gc", uid=uid, token=plan["token"])["ids"] == plan["ids"]
+
+        # Interrupt the final ledger transaction after Git removed the ref.
+        with db:
+            db.execute("UPDATE snapshot_operations SET updated_ms=0 WHERE id=?", (first,))
+            db.execute("""CREATE TRIGGER stop_collection BEFORE UPDATE OF state ON snapshot_operations
+                WHEN NEW.state='collected' BEGIN SELECT RAISE(ABORT,'interrupted'); END""")
+        try:
+            plan = snapshots("preview_gc")
+            assert plan["ids"] == [first]
+            lab.request("snapshots", dict(project="a", action="gc", uid=uid, token=plan["token"]), code=500)
+        finally:
+            db.execute("DROP TRIGGER stop_collection")
+        assert db.execute("SELECT state,request_id FROM snapshot_operations WHERE id=?",
+                          (first,)).fetchone() == ("collecting", "collected:checkpoint:" + first)
         refs = git("for-each-ref", "--format=%(refname)", ref).splitlines()
-        assert ref + first not in refs and ref + orphan not in refs and ref + second in refs
+        assert all(ref + key not in refs for key in (first, orphan, unstaged)) and ref + second in refs
 
 
 def exercise(previous=None):
@@ -114,6 +132,7 @@ def exercise(previous=None):
             if n == 3:
                 saved = receipt(turns[-1])
                 assert saved["status"] == "saved"
+                api.original = saved
                 api.file = saved["file_checkpoint"]
                 assert api.file["changed"] == 1
                 return "write", dict(path=path, content=final)
@@ -132,15 +151,22 @@ def exercise(previous=None):
                 new = receipt(turns[-1])["file_checkpoint"]
                 assert new["root"] == api.file["root"] and new["draft"] != api.file["draft"]
                 api.file = new
-                return "write", dict(path=path, content=final)
+                return "project_work", dict(action="checkpoint", request_id="first")
             if n == 9:
-                return "project_work", dict(action="preview", result=result)
+                assert receipt(turns[-1]) == api.original
+                prior = api.original["file_checkpoint"]["draft"]
+                assert lab.api("snapshots", project="a", action="reconcile")["completed"] == [prior]
+                restored = lab.api("snapshots", project="a", action="verify", id=api.file["draft"])
+                assert restored["root"] == api.file["root"]
+                return "write", dict(path=path, content=final)
             if n == 10:
+                return "project_work", dict(action="preview", result=result)
+            if n == 11:
                 preview = receipt(turns[-1])
                 assert preview["status"] == "preflight"
                 return "project_work", dict(action="confirm", request_id="end", result=result,
                                             review_id=preview["review_id"])
-            assert n == 11 and receipt(turns[-1])["status"] == "accepted"
+            assert n == 12 and receipt(turns[-1])["status"] == "accepted"
             return dict(action="wait", note=nonce())
 
         def leader(api, req, turns):

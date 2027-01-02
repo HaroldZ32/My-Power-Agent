@@ -361,7 +361,13 @@ impl ControlPlaneHandle {
             parse(old["snapshot"].clone())?
         };
         let repo = store.repo(true).await?;
-        if old.is_null() || old["state"] != "available" && repo.read(&snapshot).await.is_err() {
+        let needs_ref = match old["state"].as_str() {
+            None if old.is_null() => true,
+            Some("available") => false,
+            Some("writing" | "quarantined") => repo.read(&snapshot).await.is_err(),
+            _ => return Err(Error::Conflict("snapshot_collected".into())),
+        };
+        if needs_ref {
             repo.store(&snapshot, files.contents)
                 .await
                 .map_err(io_err)?;

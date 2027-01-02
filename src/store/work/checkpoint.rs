@@ -120,6 +120,9 @@ pub(super) fn record(
         params![uid, id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    if !matches!(state.as_str(), "available" | "writing" | "quarantined") {
+        return conflict("snapshot_collected");
+    }
     let snapshot: Snapshot = decode(raw)?;
     if snapshot.source.run.as_deref() != Some(run)
         || snapshot.root != proof["root"]
@@ -165,4 +168,19 @@ pub(super) fn retire(db: &Connection, run: &str, keep: Option<&str>) -> Result<(
         snapshots::release(db, &uid, &prior, "checkpoint", run)?;
     }
     Ok(())
+}
+
+#[test]
+fn checkpoint_requires_writer_64_before_accepting_a_run() {
+    let db = Store::open(Path::new(":memory:"), 16, Default::default())
+        .unwrap()
+        .db;
+    db.execute("UPDATE mpa_format SET min_writer=63 WHERE slot=1", [])
+        .unwrap();
+    let run = mint_random_hex(16).unwrap();
+    let actor = mint_random_hex(8).unwrap();
+    assert_eq!(
+        eligible(&db, &run, &actor).unwrap_err().code(),
+        "checkpoint_upgrade_required"
+    );
 }
