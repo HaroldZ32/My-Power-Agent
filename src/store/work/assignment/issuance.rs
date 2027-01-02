@@ -336,6 +336,21 @@ pub(in crate::store::work) fn validate(
     }
     let b = binding(db, &r)?;
     let mut live = proposal(db, &r, &f, &b)?;
+    if live["manager_version"] != saved["manager_version"] {
+        let service = secretary::Service::load(db)?;
+        if live["manager_version"] != service.version()
+            || !service.preserves_assignment(
+                field(&live, "project")?,
+                &b.uid,
+                saved["manager_version"].as_i64().ok_or_else(stale)?,
+            )
+        {
+            return Err(stale());
+        }
+        // Keep the original ticket and approval digest. Only the checked
+        // service version can differ. Every other live field must match.
+        live["manager_version"] = saved["manager_version"].clone();
+    }
     let manager = b.item().lookup(db, Action::Manager)?.ok_or_else(stale)?;
     if manager.operation != op || b.item().lookup(db, Action::Root)?.is_some() {
         return Err(stale());
