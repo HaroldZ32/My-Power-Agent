@@ -3,6 +3,7 @@
 //! machine locations, loads the selected login and owns a running writer.
 use super::*;
 mod brief;
+pub(super) mod joint;
 mod rejection;
 
 /// Borrow the exact authorized context. Do not look up a new assignment,
@@ -426,7 +427,9 @@ impl ControlPlaneHandle {
             context["branch_name"] = json!(ManagedPaths::agent_branch_name(owner));
         }
         context["memory"] = json!(self.work_memory(job, None).await.unwrap_or_default());
-        let mut lease = WorkLease::new(context.clone());
+        // The store's grant stays on this Run. The host gets instructions
+        // only if it can actually use the corresponding tool.
+        let mut lease = joint::lease(&mut context);
         lease.member_submit_once = brief::member_submit_once(
             job,
             std::env::var("MPA_MEMBER_SUBMIT_ONCE").as_deref() == Ok("on"),
@@ -607,7 +610,9 @@ impl ControlPlaneHandle {
             subagent_role: None,
             model,
             effort: cfg.effort.clone(),
-            system_prompt: if snapshot {
+            system_prompt: if joint::eligible(&lease) {
+                joint::INSTRUCTIONS.to_owned()
+            } else if snapshot {
                 let planned = leader && !local_only && job["order"]["delivery_plan"].is_object();
                 let delegation = if planned {
                     r#"Review the read-only input against order.delivery_plan. The user has privately bound destinations to this approved version. To propose all its requests reply {"action":"submit","evidence":"what you verified","actions":[{"action":"delivery.propose"}]}. Otherwise wait with a note and no actions. Do not supply targets, edit the workspace, authorize, publish, merge or report delivery success."#
@@ -639,7 +644,7 @@ impl ControlPlaneHandle {
                 if let Some(focus) = brief::snapshot(job) {
                     format!(
                         "{SNAPSHOT_RULES} {SNAPSHOT_FILES}\n{focus}{delivery}{checkpoint}{recovery}\n{}{}",
-                        if lease.member_submit_once { brief::SUBMIT_ONCE } else { "" },
+                        if joint::submit_once(&lease) { brief::SUBMIT_ONCE } else { "" },
                         brief::SUBMISSION
                     )
                 } else {

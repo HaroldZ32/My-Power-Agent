@@ -3,12 +3,98 @@
 use super::{json, tool, Value};
 use agent_channel::store::WORK_EVIDENCE_CHARS;
 
-// Only a live daemon response to this Run can advertise the trial. The
-// normal definition remains usable with older servers and on discovery loss.
-pub(super) fn offer_submit_once(tools: &mut [Value]) {
+// Only a live daemon response to this Run can advertise an optional action.
+// Older servers, discovery loss and conflicting grants keep the base schema.
+pub(super) fn offer_run_protocol(tools: &mut Vec<Value>, response: &Value) {
+    if response["ok"] != true {
+        return;
+    }
     let Some(work) = tools.iter_mut().find(|t| t["name"] == "project_work") else {
         return;
     };
+    let result = &work["inputSchema"]["properties"]["result"]["properties"];
+    if result.get("actions").is_some() {
+        return;
+    }
+    match (
+        response.get("joint_member"),
+        response.get("member_submit_once"),
+    ) {
+        (Some(Value::Bool(true)), None) if result.get("passed").is_none() => {
+            offer_joint_compare(work);
+            // A comparison grant names one recipient. It does not grant a
+            // second recipient access via mail, questions or helper calls.
+            tools.retain(|t| {
+                !matches!(
+                    t["name"].as_str(),
+                    Some("direct" | "contacts" | "project_question" | "project_context")
+                )
+            });
+        }
+        (None, Some(Value::Bool(true))) => offer_submit_once(work),
+        _ => {}
+    }
+}
+
+fn offer_joint_compare(work: &mut Value) {
+    let args = &mut work["inputSchema"]["properties"];
+    args["action"]["enum"] = json!(["read", "joint_compare", "preview", "confirm", "receipt"]);
+    args.as_object_mut().unwrap().remove("text");
+    args["result"]["additionalProperties"] = json!(false);
+    let result = &mut args["result"]["properties"];
+    if let Some(fields) = result.as_object_mut() {
+        fields.remove("commit");
+        fields.remove("handoff");
+    }
+    result["verification_ref"] = json!({"type":"string","pattern":"^[a-f0-9]{32}$",
+        "description":"Copy the exact reference from this Run's observed comparison."});
+    result["passed"] = json!({"type":"boolean","description":"Copy matches even when false."});
+    result["action"]["enum"] = json!(["submit", "wait"]);
+    result["action"]["description"] =
+        json!("submit with the observed comparison and evidence, or wait with a private note.");
+    work["description"] = json!(concat!(
+        "Read-only comparison. Call joint_compare with action alone, no other arguments. ",
+        "For an observation, preview a result with action submit, verification_ref, boolean passed ",
+        "equal to matches and evidence of the actual checks. Confirm the identical result with ",
+        "review_id and a fresh request_id. Stop after submission. No approval or acceptance is granted."
+    ));
+}
+
+pub(super) fn allowed_call(work: &Value, args: &serde_json::Map<String, Value>) -> bool {
+    let schema = &work["inputSchema"]["properties"];
+    let Some(action) = args.get("action") else {
+        return false;
+    };
+    let fields = &schema["result"]["properties"];
+    if fields.get("verification_ref").is_none() {
+        // The daemon returns the business denial for ungranted ordinary
+        // actions (including submit_once). Keep that receipt available.
+        return action != "joint_compare"
+            && args
+                .get("result")
+                .and_then(|v| v.get("verification_ref"))
+                .is_none();
+    }
+    if !schema["action"]["enum"]
+        .as_array()
+        .is_some_and(|a| a.contains(action))
+    {
+        return false;
+    }
+    if action == "joint_compare" {
+        return args.len() == 1;
+    }
+    let Some(result) = args.get("result") else {
+        return true;
+    };
+    matches!(action.as_str(), Some("preview" | "confirm"))
+        && matches!(result["action"].as_str(), Some("submit" | "wait"))
+        && result
+            .as_object()
+            .is_some_and(|r| r.keys().all(|k| fields.get(k).is_some()))
+}
+
+fn offer_submit_once(work: &mut Value) {
     let fields = &mut work["inputSchema"]["properties"];
     let verification = fields["result"]["properties"]["passed"].is_object();
     if let Some(actions) = fields["action"]["enum"].as_array_mut() {
@@ -104,6 +190,104 @@ pub(super) fn definition(leader: bool, snapshot: bool, verification: bool) -> Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn joint_compare_discovery_is_scoped_and_arguments_are_exact() {
+        let grant = json!({"ok":true,"joint_member":true});
+        let call = json!({"action":"joint_compare"});
+        let submit = json!({"action":"preview","result":{"action":"submit","passed":false,
+            "evidence":"opaque","verification_ref":"a".repeat(32)}});
+        for snapshot in [true, false] {
+            let base = definition(false, snapshot, false);
+            let once = json!({"action":"submit_once","request_id":"opaque",
+                "result":{"action":"submit","evidence":"opaque"}});
+            for role in [&base, &definition(true, snapshot, false)] {
+                assert!(allowed_call(role, once.as_object().unwrap()));
+            }
+            assert!(!allowed_call(&base, call.as_object().unwrap()));
+            assert!(!allowed_call(&base, submit.as_object().unwrap()));
+            for response in [
+                json!({"ok":true}),
+                json!({"ok":false,"joint_member":true}),
+                json!({"ok":true,"joint_member":1}),
+                json!({"ok":true,"joint_member":true,"member_submit_once":true}),
+            ] {
+                let mut tools = vec![base.clone()];
+                offer_run_protocol(&mut tools, &response);
+                assert_eq!(tools[0], base);
+            }
+            for unavailable in [
+                definition(true, snapshot, false),
+                definition(false, snapshot, true),
+            ] {
+                let mut tools = vec![unavailable.clone()];
+                offer_run_protocol(&mut tools, &grant);
+                assert_eq!(tools[0], unavailable);
+            }
+            let mut tools = vec![
+                base,
+                json!({"name":"direct"}),
+                json!({"name":"contacts"}),
+                json!({"name":"project_question"}),
+                json!({"name":"project_context"}),
+                json!({"name":"project_snapshot"}),
+            ];
+            offer_run_protocol(&mut tools, &grant);
+            assert_eq!(tools.len(), 2);
+            assert_eq!(tools[1]["name"], "project_snapshot");
+            let work = &tools[0];
+            let args = &work["inputSchema"]["properties"];
+            assert_eq!(
+                args["action"]["enum"],
+                json!(["read", "joint_compare", "preview", "confirm", "receipt"])
+            );
+            assert!(args.get("text").is_none());
+            assert_eq!(args["result"]["additionalProperties"], false);
+            let result = &args["result"]["properties"];
+            assert_eq!(result["verification_ref"]["pattern"], "^[a-f0-9]{32}$");
+            assert_eq!(result["passed"]["type"], "boolean");
+            assert!(result.get("commit").is_none());
+            assert!(allowed_call(work, call.as_object().unwrap()));
+            assert!(allowed_call(work, submit.as_object().unwrap()));
+            for action in ["progress", "checkpoint", "submit_once", "unknown"] {
+                let request = json!({"action":action});
+                assert!(!allowed_call(work, request.as_object().unwrap()));
+            }
+            for field in ["commit", "handoff", "actions", "project_handoff", "options"] {
+                let mut bad = submit.clone();
+                bad["result"][field] = Value::Null;
+                assert!(!allowed_call(work, bad.as_object().unwrap()));
+            }
+            let wait = json!({"action":"preview","result":{"action":"wait","note":"opaque"}});
+            assert!(allowed_call(work, wait.as_object().unwrap()));
+            for key in [
+                "token",
+                "plans",
+                "after",
+                "review_id",
+                "request_id",
+                "result",
+            ] {
+                let mut extra = call.clone();
+                extra[key] = Value::Null;
+                assert!(!allowed_call(work, extra.as_object().unwrap()));
+            }
+        }
+        for verification in [true, false] {
+            let mut tools = vec![definition(false, true, verification)];
+            offer_run_protocol(&mut tools, &json!({"ok":true,"member_submit_once":true}));
+            let args = &tools[0]["inputSchema"]["properties"];
+            assert_eq!(
+                args["action"]["enum"].as_array().unwrap().last(),
+                Some(&json!("submit_once"))
+            );
+            assert!(args["result"]["properties"]
+                .get("verification_ref")
+                .is_none());
+            assert!(!allowed_call(&tools[0], call.as_object().unwrap()));
+        }
+    }
+
     #[test]
     fn project_work_discovery_separates_the_call_from_the_business_result() {
         for (role, snapshot, verification) in [
@@ -144,6 +328,13 @@ mod tests {
             );
             assert_eq!(args["result"]["required"], json!(["action"]));
             assert_eq!(args["result"]["additionalProperties"], true);
+            let ordinary = tools.iter().find(|t| t["name"] == "project_work").unwrap();
+            for action in args["action"]["enum"].as_array().unwrap() {
+                let request = json!({"action":action});
+                assert!(allowed_call(ordinary, request.as_object().unwrap()));
+            }
+            let additional = json!({"action":"preview","result":{"action":"wait","options":[]}});
+            assert!(allowed_call(ordinary, additional.as_object().unwrap()));
             let result = &args["result"]["properties"];
             assert_eq!(result["evidence"]["type"], "string");
             assert_eq!(result["evidence"]["maxLength"], WORK_EVIDENCE_CHARS);

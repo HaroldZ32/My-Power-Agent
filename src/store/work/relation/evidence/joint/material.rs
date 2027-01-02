@@ -91,10 +91,22 @@ pub(in crate::store::work) fn read_plan(
     db: &Connection,
     approved: &ApprovedRead<'_>,
 ) -> Result<ReadPlan> {
-    checked(db, approved).map_err(hidden)
+    checked(db, approved, None).map_err(hidden)
 }
 
-fn checked(db: &Connection, a: &ApprovedRead<'_>) -> Result<ReadPlan> {
+pub(super) fn for_claim(
+    db: &Connection,
+    approved: &ApprovedRead<'_>,
+    pin: &access::member::Pin,
+) -> Result<ReadPlan> {
+    checked(db, approved, Some(pin)).map_err(hidden)
+}
+
+fn checked(
+    db: &Connection,
+    a: &ApprovedRead<'_>,
+    pin: Option<&access::member::Pin>,
+) -> Result<ReadPlan> {
     if db.is_autocommit()
         || a.provider_uid == a.consumer_uid
         || a.expires_ms <= now_ms()
@@ -110,7 +122,10 @@ fn checked(db: &Connection, a: &ApprovedRead<'_>) -> Result<ReadPlan> {
     if link["to"] != a.provider_uid || a.expires_ms > positive(&link, "expires_ms")? {
         return Err(unavailable());
     }
-    let (_, consumer) = active(db, a.consumer_uid)?;
+    let (_, mut consumer) = active(db, a.consumer_uid)?;
+    if let Some(pin) = pin {
+        pin.bind(a.consumer_uid, &mut consumer)?;
+    }
     let child = &consumer.orders[consumer.index(a.step_id)?];
     let leader =
         &consumer.orders[consumer.index(child.parent.as_deref().ok_or_else(unavailable)?)?];

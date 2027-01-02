@@ -266,6 +266,7 @@ fn phase(job: &Value) -> Option<Phase> {
 pub(super) fn member_submit_once(job: &Value, enabled: bool, resumed: bool) -> bool {
     enabled
         && !resumed
+        && job["joint_member"] != true
         && job["seat"]["harness"] == "dsh"
         && job["leader"] == false
         && job["order"]["git_check"].is_null()

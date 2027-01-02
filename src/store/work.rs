@@ -59,6 +59,7 @@ mod knowledge;
 mod leadership;
 pub(super) use knowledge::flush_index;
 mod relation;
+use relation::evidence::joint::access::member as joint_member;
 mod runs;
 mod scope;
 mod text_acceptance;
@@ -86,6 +87,12 @@ pub enum WorkCommand {
     JointAuthorization {
         project: String,
         request: Value,
+    },
+    #[non_exhaustive]
+    JointMember {
+        run: String,
+        actor: String,
+        observed: Option<Value>,
     },
     DirectRun {
         run: String,
@@ -2801,6 +2808,7 @@ impl Store {
             frame.observe_load(&tx);
         }
         tx.execute_batch("SAVEPOINT prepare_attempt")?;
+        let joint = joint_member::select(&tx, &p, &b.orders[idx])?;
         let o = &mut b.orders[idx];
         if resuming {
             o.scope_request["resumed"] = json!(run);
@@ -2884,6 +2892,10 @@ impl Store {
             result["required_input_pin"] = json!(pin);
         }
         environment::claim(&tx, &p, &result)?;
+        if let Some(permit) = joint {
+            joint_member::claim(&tx, &permit, &run)?;
+            result["joint_member"] = json!(true);
+        }
         result.as_object_mut().unwrap().remove("required_input_pin");
         admission::begin(&tx, &p, o, &run)?;
         if let Some(reason) = retries::reserve(&tx, &p, o, &result)? {
@@ -2990,6 +3002,7 @@ impl Store {
             return Ok(changed(&project, res));
         }
         let reply: Value = decode(raw)?;
+        let joint = joint_member::bound(&tx, run)?;
         let mut candidate = b.clone();
         let retired = resolution::superseded(&b, &b.orders[i])?;
         let detached = b.orders[i]
@@ -3067,12 +3080,17 @@ impl Store {
                     "FAILED"
                 }
                 .into();
-                o.note = reply["error"]
-                    .as_str()
-                    .unwrap_or(err.code())
-                    .chars()
-                    .take(1024)
-                    .collect();
+                // A failed run can supply free text in error as well.
+                o.note = if joint {
+                    err.code().to_owned()
+                } else {
+                    reply["error"]
+                        .as_str()
+                        .unwrap_or(err.code())
+                        .chars()
+                        .take(1024)
+                        .collect()
+                };
                 o.version += 1;
                 json!({"id":id,"error":err.code()})
             }
@@ -3100,8 +3118,16 @@ impl Store {
             params![now_ms(), run],
         )?;
         interaction::finalize(&tx, run, &res, &b.orders[i])?;
-        continuation::enqueue(&tx, run, &b.orders[i], &reply, &res, capture)?;
-        let mut audit = reply.clone();
+        continuation::enqueue(&tx, run, &b.orders[i], &reply, &res, capture, joint)?;
+        let mut audit = if joint {
+            json!({"action":match reply["action"].as_str() {
+                Some("wait") => "wait",
+                Some("submit") => "submit",
+                _ => "failed",
+            }})
+        } else {
+            reply.clone()
+        };
         if let Some(fields) = audit.as_object_mut() {
             fields.remove("handoff");
         }
@@ -3132,6 +3158,19 @@ impl Store {
     pub(super) fn work_control(&mut self, command: WorkCommand) -> Result<ControlOutcome> {
         match command {
             WorkCommand::JointAuthorization { project, request } => {
+                if matches!(
+                    request["action"].as_str(),
+                    Some(
+                        "relation.joint.member.preview"
+                            | "relation.joint.member.grant"
+                            | "relation.joint.member.revoke"
+                    )
+                ) {
+                    let tx = self.db.transaction()?;
+                    let value = joint_member::owner(&tx, &project, &request)?;
+                    tx.commit()?;
+                    return Ok(ControlOutcome::plain(value));
+                }
                 if !personal::readiness_enabled()
                     || std::env::var("MPA_JOINT_MATERIAL").as_deref() != Ok("on")
                 {
@@ -3139,6 +3178,16 @@ impl Store {
                 }
                 let tx = self.db.transaction()?;
                 let result = relation::evidence::joint::access::approve(&tx, &project, &request)?;
+                tx.commit()?;
+                Ok(ControlOutcome::plain(result))
+            }
+            WorkCommand::JointMember {
+                run,
+                actor,
+                observed,
+            } => {
+                let tx = self.db.transaction()?;
+                let result = joint_member::inspect(&tx, &run, &actor, observed.as_ref())?;
                 tx.commit()?;
                 Ok(ControlOutcome::plain(result))
             }
@@ -3523,6 +3572,20 @@ impl Board {
         let index = self.index(id)?;
         self.require_input(&self.orders[index])?;
         admission::validate_reply(db, run, &self.orders[index], reply)?;
+        let joint = joint_member::result::validate(db, p, actor, id, completion, reply)?;
+        // Project the status before *any* shared transition, including a
+        // concurrent meeting hold which creates its own handover.
+        let public;
+        let reply = if joint {
+            public = if reply["action"] == "wait" {
+                json!({"action":"wait","note":"Joint comparison paused."})
+            } else {
+                json!({"action":"submit","evidence":"Joint comparison submitted."})
+            };
+            &public
+        } else {
+            reply
+        };
         if !self.dispatch.permits(&self.orders[index]) {
             return conflict("write_permission_changed");
         }
@@ -3766,6 +3829,11 @@ impl Board {
         }
         r["id"] = json!(id);
         self.apply(p, actor, &r)?;
+        if joint {
+            // The member saw scoped outcomes. Keep the original evidence in
+            // the sealed run, out of shared boards and downstream handovers.
+            self.orders[index].result = None;
+        }
         resolution::review(db, p, self)?;
         if reply["actions"].as_array().is_some_and(|actions| {
             actions.iter().any(|a| {
