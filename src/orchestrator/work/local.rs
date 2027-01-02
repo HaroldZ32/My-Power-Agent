@@ -659,6 +659,11 @@ impl ControlPlaneHandle {
             working_dir: workspace.clone(),
             resume_from: None,
         };
+        if calculation::eligible(&lease) {
+            spec.system_prompt.push_str(
+                "\nFor exact integer checks, prefer project_context action calculate when available. Use the authorized inputs and check final claims against the returned results. This checks arithmetic only.",
+            );
+        }
         if leader && job["member_questions"].is_array() {
             spec.system_prompt.push_str(
                 r#"

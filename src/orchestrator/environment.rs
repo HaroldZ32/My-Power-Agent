@@ -6,6 +6,7 @@ use serde_json::Value;
 use std::sync::Mutex;
 
 pub const MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+pub const MAX_CALCULATION_STEPS: usize = 32;
 
 #[derive(Clone, Debug)]
 pub enum RunUpdate {

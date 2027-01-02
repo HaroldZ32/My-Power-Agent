@@ -1,6 +1,7 @@
 //! Shape the common preview result at discovery. Execution authority and
 //! validation remain with the authenticated run and the current board.
 use super::{json, tool, Value};
+use agent_channel::orchestrator::environment::MAX_CALCULATION_STEPS;
 use agent_channel::store::WORK_EVIDENCE_CHARS;
 
 // Only a live daemon response to this Run can advertise an optional action.
@@ -8,6 +9,20 @@ use agent_channel::store::WORK_EVIDENCE_CHARS;
 pub(super) fn offer_run_protocol(tools: &mut Vec<Value>, response: &Value) {
     if response["ok"] != true {
         return;
+    }
+    if response["calculate"] == true
+        && response.get("joint_member").is_none()
+        && response.get("member_submit_once").is_none()
+        && tools.iter().any(|t| {
+            t["name"] == "project_work"
+                && t["inputSchema"]["properties"]["result"]["properties"]
+                    .get("passed")
+                    .is_none()
+        })
+    {
+        if let Some(context) = tools.iter_mut().find(|t| t["name"] == "project_context") {
+            offer_calculation(context);
+        }
     }
     let Some(work) = tools.iter_mut().find(|t| t["name"] == "project_work") else {
         return;
@@ -109,6 +124,33 @@ fn offer_submit_once(work: &mut Value) {
     work["description"] = json!(format!("For your own completed work you may choose submit_once with a fresh request_id and result containing only {allowed}. This previews and confirms the exact result. Retry a lost reply with the same arguments. Otherwise use the regular protocol. {description}"));
 }
 
+fn offer_calculation(context: &mut Value) {
+    let args = &mut context["inputSchema"]["properties"];
+    if args.get("steps").is_some() {
+        return;
+    }
+    let Some(actions) = args["action"]["enum"].as_array_mut() else {
+        return;
+    };
+    actions.push(json!("calculate"));
+    let operand = json!({"anyOf":[
+        {"type":"string","maxLength":40,"pattern":"^(0|-?[1-9][0-9]{0,38})$"},
+        {"type":"object","additionalProperties":false,"required":["step"],"properties":{
+            "step":{"type":"integer","minimum":1,"maximum":MAX_CALCULATION_STEPS-1},
+            "part":{"type":"string","enum":["quotient","remainder"]}
+        }}
+    ]});
+    args["steps"] = json!({"type":"array","minItems":1,"maxItems":MAX_CALCULATION_STEPS,
+        "items":{"type":"object","additionalProperties":false,"required":["op","left","right"],
+            "properties":{"op":{"type":"string","enum":["add","subtract","multiply","divmod"]},
+                "left":operand,"right":operand}}
+    });
+    let description = context["description"].as_str().unwrap_or_default();
+    context["description"] = json!(format!(
+        "Check signed 128-bit integer arithmetic with action calculate and steps only. Each operand is a decimal string or an earlier 1-based step reference. Each result has value, except divmod returns quotient and nonnegative remainder. A reference to divmod must select part quotient or remainder. Omit part otherwise. {description}"
+    ));
+}
+
 pub(super) fn definition(leader: bool, snapshot: bool, verification: bool) -> Value {
     let id = json!({"type":"string","minLength":1,"maxLength":128});
     let text = json!({"type":"string","minLength":1});
@@ -190,6 +232,65 @@ pub(super) fn definition(leader: bool, snapshot: bool, verification: bool) -> Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calculation_discovery_extends_only_the_granted_run_context() {
+        let grant = json!({"ok":true,"calculate":true});
+        for role in [
+            "leader",
+            "member",
+            "personal",
+            "manager",
+            "secretary",
+            "meeting",
+        ] {
+            for (work, snapshot, verification) in [
+                (false, false, false),
+                (true, false, false),
+                (true, true, false),
+                (true, true, true),
+            ] {
+                let mut tools = super::super::tools_for_env(
+                    Some(role),
+                    true,
+                    true,
+                    false,
+                    work,
+                    snapshot,
+                    verification,
+                );
+                let base = tools.clone();
+                for denied in [
+                    json!({"ok":true}),
+                    json!({"ok":false,"calculate":true}),
+                    json!({"ok":true,"calculate":1}),
+                    json!({"ok":true,"calculate":true,"joint_member":false}),
+                ] {
+                    offer_run_protocol(&mut tools, &denied);
+                    assert_eq!(tools, base);
+                }
+                offer_run_protocol(&mut tools, &grant);
+                if !work || verification || !matches!(role, "leader" | "member") {
+                    assert_eq!(tools, base);
+                    continue;
+                }
+                let index = tools
+                    .iter()
+                    .position(|t| t["name"] == "project_context")
+                    .unwrap();
+                let props = &tools[index]["inputSchema"]["properties"];
+                assert_eq!(
+                    props["action"]["enum"].as_array().unwrap().last(),
+                    Some(&json!("calculate"))
+                );
+                assert_eq!(props["steps"]["maxItems"], MAX_CALCULATION_STEPS);
+                assert_eq!(props["steps"]["items"]["additionalProperties"], false);
+                assert!(tools[index].to_string().len() < base[index].to_string().len() + 1500);
+                tools[index] = base[index].clone();
+                assert_eq!(tools, base);
+            }
+        }
+    }
 
     #[test]
     fn joint_compare_discovery_is_scoped_and_arguments_are_exact() {

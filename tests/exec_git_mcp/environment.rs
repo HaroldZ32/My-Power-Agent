@@ -344,6 +344,79 @@ async fn resident_effort_failure_records_the_current_launch_without_a_prompt() {
     );
 }
 
+// The peer sends only protocol frames. Discovery and execution use the
+// installed test binary, the daemon's Run lease and the real channel socket.
+#[test]
+fn calculation_discovery_and_call_follow_the_live_read_only_order() {
+    let p = TestProject::new();
+    p.assignment(r#"
+    version="2025-06-18"
+    args=dict(action="calculate",steps=[
+        dict(op="multiply",left="9007199254740993",right="3"),
+        dict(op="subtract",left=dict(step=1),right="2")])
+    frames=[("initialize",dict(protocolVersion=version)),("tools/list",{})]
+    for params in (args,dict(args,query=""),dict(args,agent_id=job["owner"])):
+        frames.append(("tools/call",dict(name="project_context",arguments=params)))
+    lines="".join(json.dumps(dict(jsonrpc="2.0",id=i,method=m,params=v))+"\n" for i,(m,v) in enumerate(frames))
+    proc=subprocess.run([os.environ["AGENT_CHANNEL_BIN"],"mcp"],input=lines,capture_output=True,text=True,timeout=12,check=True)
+    replies={r["id"]:r for r in map(json.loads,proc.stdout.splitlines())}
+    tools=replies[1]["result"]["tools"]
+    ctx=next(t for t in tools if t["name"]=="project_context")["inputSchema"]["properties"]
+    assert replies[4]["error"]["code"]==-32602
+    assert call("run_protocol",protocol=version,calculate=True)["error"]=="run_operation_denied"
+    if not job.get("read_only"):
+        assert "calculate" not in ctx["action"]["enum"] and "steps" not in ctx
+        assert replies[2]["error"]["code"]==-32602
+        assert call("project_context",**args)["error"]=="run_operation_denied"
+        return dict(action="submit",evidence=job["id"])
+    assert "calculate" in ctx["action"]["enum"] and "steps" in ctx
+    assert replies[3]["result"]["structuredContent"]["error"]=="invalid_calculation"
+    actual=replies[2]["result"]["structuredContent"]
+    assert actual==dict(ok=True,results=[dict(step=1,value="27021597764222979"),dict(step=2,value="27021597764222977")])
+    assert call("project_context",**args)==actual
+    assert call("project_context",**dict(args,action="reader"))["error"]=="invalid_calculation"
+    assert call("project_context",action="continuation")["ok"]
+    answer=actual["results"][-1]["value"]
+    if not info["is_leader"]:
+        return dict(action="submit",evidence=answer)
+    children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+    if not children:
+        return wait(dict(action="create",owner="62",scope=job["id"],outcome=job["id"],acceptance=job["id"],write_paths=[]))
+    child=children[0]
+    review=call("project_candidate",action="evidence",order_id=child["id"])
+    assert review["evidence"]==answer
+    return dict(action="submit",evidence=answer,actions=[
+        dict(action="accept",id=child["id"],note=job["id"],review_ref=review["review_ref"])])
+"#);
+    let _daemon = p.start();
+    let opaque = || agent_channel::store::mint_random_hex(12).unwrap();
+    p.setup(&opaque());
+    p.write(json!({"action":"create","work_kind":"read_only",
+        "outcome":opaque(),"scope":opaque(),"acceptance":opaque()}));
+    p.write(json!({"action":"automatic","on":true}));
+    let board = p.until(|b| {
+        (b["orders"][0]["state"] == "SUBMITTED" && b["orders"][1]["state"] == "SUBMITTED")
+            || b["orders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["state"] == "FAILED")
+    });
+    let orders = &board["orders"];
+    assert_eq!(orders[0]["state"], "SUBMITTED", "{board}");
+    assert_eq!(orders[1]["state"], "SUBMITTED", "{board}");
+    assert_eq!(orders[2]["state"], "ACCEPTED", "{board}");
+    for index in [1, 2] {
+        assert_eq!(orders[index]["result"], "27021597764222977");
+    }
+    // Typed checks leave the original final-message path and ledger intact.
+    let interactions: i64 = p
+        .db()
+        .query_row("SELECT count(*) FROM work_interactions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(interactions, 0);
+}
+
 fn install(p: &TestProject, version: &str, model: &str) {
     p.assignment(r#"
     frames=[
