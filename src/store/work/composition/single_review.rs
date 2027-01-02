@@ -104,6 +104,20 @@ fn eligible(db: &Connection, uid: &str, b: &Board, root: &Order) -> Result<bool>
     )? && delivery::drift::input(db, uid, &root.id)?.is_none())
 }
 
+// Orders have random IDs, but the history belongs to a project instance.
+// Count legacy runs without a recorded instance conservatively within that
+// project. During offer the current Run exists before its environment does.
+fn first_run(db: &Connection, uid: &str, order: &str, run: Option<&str>) -> Result<bool> {
+    Ok(!db
+        .prepare(
+            "SELECT 1 FROM project_instances i JOIN work_runs w ON w.project=i.project
+             LEFT JOIN run_environments e ON e.run=w.id
+             WHERE i.uid=?1 AND w.order_id=?2 AND w.id IS NOT ?3
+             AND (e.claim->>'instance' IS NULL OR e.claim->>'instance'=i.uid)",
+        )?
+        .exists(params![uid, order, run])?)
+}
+
 pub(in crate::store::work) fn offer(
     db: &Connection,
     uid: &str,
@@ -115,9 +129,7 @@ pub(in crate::store::work) fn offer(
         && o.integration.is_none()
         && b.orders.iter().all(|c| c.parent.as_ref() != Some(&o.id))
         && eligible(db, uid, b, o)?
-        && !db
-            .prepare("SELECT 1 FROM work_runs WHERE order_id=? AND ended_ms IS NOT NULL")?
-            .exists([&o.id])?)
+        && first_run(db, uid, &o.id, o.run.as_deref())?)
 }
 
 fn binding(b: &Board, root: &Order, child: &Order) -> String {
@@ -200,55 +212,72 @@ pub(in crate::store::work) fn reserve(
     let Completion::Final(run) = completion else {
         return Ok(());
     };
-    let first = db.query_row(
+    let current = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM work_runs w JOIN run_environments e ON e.run=w.id
           JOIN snapshot_projects s ON s.uid=e.claim->>'instance'
           WHERE s.uid=?1 AND w.id=?2 AND w.order_id=?3 AND w.owner=?4 AND w.ended_ms IS NULL
           AND e.claim->>'appointment'=?5 AND e.claim->>'owner_identity'=?6
-          AND e.claim->>'baseline'=s.head AND e.claim->>'revision'=s.revision
-          AND NOT EXISTS(SELECT 1 FROM work_runs r WHERE r.order_id=w.order_id AND r.id<>w.id))",
+          AND e.claim->>'baseline'=s.head AND e.claim->>'revision'=s.revision AND w.project=?7)",
         params![
             uid,
             run,
             root.id,
             root.owner,
             b.appointments.get(&root.owner),
-            b.owner_identity(root)
+            b.owner_identity(root),
+            p.name
         ],
         |r| r.get::<_, bool>(0),
     )?;
-    if !first {
+    if !current || !first_run(db, &uid, &root.id, Some(run))? {
         return Ok(());
     }
+    remember(db, &uid, b, root, child, run)
+}
+
+fn remember(
+    db: &Connection,
+    uid: &str,
+    b: &Board,
+    root: &Order,
+    child: &Order,
+    run: &str,
+) -> Result<()> {
     let Ok(version) = i64::try_from(root.version) else {
         return Ok(());
     };
-    db.execute_batch("CREATE TEMP TABLE IF NOT EXISTS single_reviews(
-        target TEXT PRIMARY KEY, plan_run TEXT NOT NULL, version INTEGER NOT NULL, child TEXT NOT NULL,
-        binding TEXT NOT NULL, composition TEXT, submitted TEXT, policy INTEGER, admin_seq INTEGER)")?;
+    db.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS single_reviews(
+            uid TEXT NOT NULL, target TEXT NOT NULL, plan_run TEXT NOT NULL, version INTEGER NOT NULL,
+            child TEXT NOT NULL, binding TEXT NOT NULL, composition TEXT, submitted TEXT,
+            policy INTEGER, admin_seq INTEGER, PRIMARY KEY(uid,target));
+         CREATE TEMP TRIGGER IF NOT EXISTS single_reviews_drop_instance
+         AFTER DELETE ON main.project_instances BEGIN
+            DELETE FROM single_reviews WHERE uid=OLD.uid;
+         END;",
+    )?;
     db.execute(
-        "INSERT INTO temp.single_reviews(target,plan_run,version,child,binding,policy,admin_seq)
-         SELECT ?1,?2,?3,?4,?5,(SELECT version FROM secretary_service WHERE slot=1),
-             (SELECT max(seq) FROM work_log WHERE project=?6 AND actor='0')",
+        "INSERT INTO temp.single_reviews(uid,target,plan_run,version,child,binding,policy,admin_seq)
+         SELECT i.uid,?2,?3,?4,?5,?6,(SELECT version FROM secretary_service WHERE slot=1),
+             (SELECT max(seq) FROM work_log WHERE project=i.project AND actor='0')
+         FROM project_instances i WHERE i.uid=?1
+         ON CONFLICT(uid,target) DO NOTHING",
         params![
+            uid,
             root.id,
             run,
             version,
             child.id,
-            binding(b, root, child),
-            p.name
+            binding(b, root, child)
         ],
     )?;
     Ok(())
 }
 
 fn present(db: &Connection) -> Result<bool> {
-    Ok(enabled()
-        && db
-            .prepare(
-                "SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='single_reviews'",
-            )?
-            .exists([])?)
+    Ok(db
+        .prepare("SELECT 1 FROM sqlite_temp_master WHERE type='table' AND name='single_reviews'")?
+        .exists([])?)
 }
 
 // Recheck the original plan, the sole implementation Run and the current
@@ -258,14 +287,14 @@ fn present(db: &Connection) -> Result<bool> {
 fn projection(
     db: &Connection,
     p: &ProjectRecord,
+    uid: &str,
     b: &Board,
     i: usize,
 ) -> Result<Option<(Board, Value)>> {
     let root = &b.orders[i];
-    if !present(db)? || !matches!(root.state.as_str(), "READY" | "RUNNING") {
+    if !matches!(root.state.as_str(), "READY" | "RUNNING") {
         return Ok(None);
     }
-    let uid = knowledge::uid(db, &p.name)?;
     let Ok(version) = i64::try_from(root.version) else {
         return Ok(None);
     };
@@ -273,14 +302,15 @@ fn projection(
         "SELECT t.child,t.binding,t.submitted,w.result->'single_review'
          FROM temp.single_reviews t JOIN work_runs w ON w.id=t.plan_run
          JOIN run_environments e ON e.run=w.id JOIN snapshot_projects s ON s.uid=e.claim->>'instance'
-         WHERE s.uid=?1 AND t.target=?2 AND t.version+?3=?4 AND t.composition IS ?5
+         WHERE t.uid=?1 AND s.uid=t.uid AND t.target=?2 AND t.version+?3=?4 AND t.composition IS ?5
          AND t.policy IS (SELECT version FROM secretary_service WHERE slot=1)
          AND t.admin_seq IS (SELECT max(seq) FROM work_log WHERE project=w.project AND actor='0')
          AND w.ended_ms IS NOT NULL AND w.owner=?6 AND e.claim->>'appointment'=?7
-         AND e.claim->>'owner_identity'=?8 AND e.claim->>'baseline'=s.head AND e.claim->>'revision'=s.revision",
+         AND e.claim->>'owner_identity'=?8 AND e.claim->>'baseline'=s.head AND e.claim->>'revision'=s.revision
+         AND w.order_id=t.target AND w.project=?9",
         params![uid,root.id,if root.state=="RUNNING"{2}else{1},version,
             root.integration.as_ref().and_then(|g|g["id"].as_str()),root.owner,
-            b.appointments.get(&root.owner),b.owner_identity(root)],
+            b.appointments.get(&root.owner),b.owner_identity(root),p.name],
         |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?.map(stored_json).transpose()?,stored_json(r.get(3)?)?)))
         .optional()?;
     let Some((id, bound, frozen, intent)) = reservation else {
@@ -293,7 +323,7 @@ fn projection(
         .integration
         .as_ref()
         .and_then(|g| g["check_id"].as_str());
-    if !eligible(db, &uid, b, root)?
+    if !eligible(db, uid, b, root)?
         || !ordinary(source)
         || source.parent.as_ref() != Some(&root.id)
         || source.state != "SUBMITTED"
@@ -316,13 +346,13 @@ fn projection(
     }
     let same=db.query_row(
         "SELECT EXISTS(SELECT 1 FROM run_environments e JOIN snapshot_projects s ON s.uid=e.claim->>'instance'
-         JOIN snapshot_runs r ON r.run=e.run
+         JOIN snapshot_runs r ON r.run=e.run AND r.uid=s.uid JOIN work_runs w ON w.id=e.run
          WHERE s.uid=?1 AND e.run=?2 AND e.claim->>'owner_identity'=?3 AND e.claim->>'appointment'=?4
          AND e.claim->>'revision'=s.revision AND e.claim->>'input'=s.head AND r.claim->>'base'=s.head
-         AND NOT EXISTS(SELECT 1 FROM work_runs w WHERE w.order_id=?5 AND w.id<>e.run))",
-        params![uid,source.delivery_run,b.owner_identity(source),b.appointments.get(&source.owner),source.id],
+         AND w.order_id=?5 AND w.project=?6)",
+        params![uid,source.delivery_run,b.owner_identity(source),b.appointments.get(&source.owner),source.id,p.name],
         |r|r.get::<_,bool>(0))?;
-    if !same {
+    if !same || !first_run(db, uid, &source.id, source.delivery_run.as_deref())? {
         return Ok(None);
     }
     let mut copy = b.clone();
@@ -356,10 +386,14 @@ pub(in crate::store::work) fn prepare(
         || !root.implementation_assignment()
         || root.integration.is_some()
         || p.snapshot_id.is_none()
+        || !present(db)?
     {
         return Ok(None);
     }
-    let Some((mut copy, intent)) = projection(db, p, b, i)? else {
+    let uid = knowledge::uid(db, &p.name)?;
+    let Some((mut copy, intent)) = projection(db, p, &uid, b, i)? else {
+        // The ordinary Leader turn consumes the only opportunity to prepare.
+        forget(db, &uid, root)?;
         return Ok(None);
     };
     let Some(source) = b
@@ -389,8 +423,8 @@ pub(in crate::store::work) fn prepare(
         Ok(job) => {
             let id = field(&job["composition"], "id")?;
             db.execute(
-                "UPDATE temp.single_reviews SET composition=?,submitted=? WHERE target=?",
-                params![id, reviewed(source).to_string(), root.id],
+                "UPDATE temp.single_reviews SET composition=?,submitted=? WHERE uid=? AND target=?",
+                params![id, reviewed(source).to_string(), uid, root.id],
             )?;
             db.execute_batch("RELEASE single_review")?;
             b.orders[i].integration = Some(json!({"id":id,"kind":KIND,"state":"queued"}));
@@ -399,6 +433,7 @@ pub(in crate::store::work) fn prepare(
         Err(e @ Error::Storage(_)) => Err(e),
         Err(_) => {
             db.execute_batch("ROLLBACK TO single_review; RELEASE single_review")?;
+            forget(db, &uid, root)?;
             Ok(None)
         }
     }
@@ -411,7 +446,10 @@ pub(super) fn valid(
     i: usize,
     row: &Value,
 ) -> Result<bool> {
-    let Some((copy, intent)) = projection(db, p, b, i)? else {
+    if !enabled() || !present(db)? {
+        return Ok(false);
+    }
+    let Some((copy, intent)) = projection(db, p, field(row, "uid")?, b, i)? else {
         return Ok(false);
     };
     let plan = &row["plan"];
@@ -454,19 +492,31 @@ pub(super) fn valid(
     Ok(row["state"] == "building")
 }
 
+fn open_check(root: &Order, check: &Order) -> bool {
+    check.parent.as_ref() == Some(&root.id)
+        && provisional_check(check)
+        && !matches!(check.state.as_str(), "ACCEPTED" | "CANCELLED")
+}
+
 pub(in crate::store::work) fn defer(b: &Board, root: &Order, p: &ProjectRecord) -> bool {
-    pending(root)
-        && root.integration.as_ref().is_some_and(|g| {
-            b.orders.iter().any(|o| {
-                o.id == g["check_id"]
-                    && (o.run.is_some()
-                        || o.reconciliation.is_some()
-                        || (enabled()
-                            && matches!(o.state.as_str(), "READY" | "RUNNING")
-                            && b.dispatch.order(b, o)
-                            && b.blockers(o, p).is_empty()))
-            })
-        })
+    if root.parent.is_some() || p.snapshot_id.is_none() {
+        return false;
+    }
+    // Detach clears the root's integration before a live or unconfirmed Run
+    // can be retired. This barrier also applies after restart with hints off.
+    b.orders.iter().any(|o| {
+        open_check(root, o)
+            && (o.run.is_some()
+                || o.reconciliation.is_some()
+                || (root
+                    .integration
+                    .as_ref()
+                    .is_some_and(|g| g["kind"] == KIND && g["check_id"] == o.id)
+                    && enabled()
+                    && matches!(o.state.as_str(), "READY" | "RUNNING")
+                    && b.dispatch.order(b, o)
+                    && b.blockers(o, p).is_empty()))
+    })
 }
 
 pub(in crate::store::work) fn admit(
@@ -488,14 +538,10 @@ pub(in crate::store::work) fn admit(
         let root = &b.orders[target];
         if p.snapshot_id.is_some() && root.parent.is_none() {
             for check in &b.orders {
-                if check.parent.as_ref() == Some(&root.id)
-                    && provisional_check(check)
-                    && check.run.is_none()
-                    && check.reconciliation.is_none()
-                    && !matches!(check.state.as_str(), "ACCEPTED" | "CANCELLED")
-                    && resolution::superseded(b, check)?
-                {
-                    resolution::retire(b)?;
+                if open_check(root, check) && resolution::superseded(b, check)? {
+                    if check.run.is_none() && check.reconciliation.is_none() {
+                        resolution::retire(b)?;
+                    }
                     return Ok(false);
                 }
             }
@@ -505,7 +551,7 @@ pub(in crate::store::work) fn admit(
     let uid = knowledge::uid(db, &p.name)?;
     let root = &b.orders[target];
     let group = root.integration.as_ref().unwrap();
-    if present(db)? {
+    if enabled() && present(db)? {
         let row = inspect(db, &uid, field(group, "id")?)?;
         if valid(db, p, b, target, &row)?
             && (target != i
@@ -557,9 +603,12 @@ pub(in crate::store::work) fn review(
     Ok(())
 }
 
-fn forget(db: &Connection, root: &Order) -> Result<()> {
+pub(super) fn forget(db: &Connection, uid: &str, root: &Order) -> Result<()> {
     if present(db)? {
-        db.execute("DELETE FROM temp.single_reviews WHERE target=?", [&root.id])?;
+        db.execute(
+            "DELETE FROM temp.single_reviews WHERE uid=? AND target=?",
+            params![uid, root.id],
+        )?;
     }
     Ok(())
 }
@@ -591,7 +640,6 @@ pub(in crate::store::work) fn discard_before_actions(
     let uid = knowledge::uid(db, &p.name)?;
     detach(db, &uid, &mut b.orders[i])?;
     resolution::retire(b)?;
-    forget(db, &b.orders[i])?;
     Ok(true)
 }
 
@@ -622,14 +670,14 @@ pub(in crate::store::work) fn settle(
             v.remove(KIND);
         }
         b.orders[i].integration.as_mut().unwrap()["kind"] = json!("goal");
-        forget(db, &b.orders[i])?;
+        forget(db, &uid, &b.orders[i])?;
     } else if discarded {
         // This hint is consumed once. A bare yield or a returned check
         // cannot leave the root waiting on a retired child forever.
         let root = &b.orders[i];
-        if ["options", "integrate", "hold"]
-            .iter()
-            .all(|key| reply.get(*key).is_none())
+        if reply["options"].is_null()
+            && reply["integrate"].is_null()
+            && matches!(reply.get("hold"), None | Some(Value::Bool(false)))
             && b.blockers(root, p).is_empty()
             && !root.issue_wait
             && !b.orders.iter().any(|o| {
@@ -643,18 +691,8 @@ pub(in crate::store::work) fn settle(
     Ok(())
 }
 
-#[test]
-fn single_review_discard_preserves_the_real_delivery_and_any_unknown_receipt() -> Result<()> {
-    let mut store = Store::open(std::path::Path::new(":memory:"), 16, Default::default()).unwrap();
-    store.execute_control(ControlCommand::CreateProject {
-        name: "delta".into(),
-        location: "/unused".into(),
-        hub_git_path: "/unused".into(),
-    })?;
-    let db = &store.db;
-    let mut p = Store::query_project(db, "delta")?.unwrap();
-    let snapshot = mint_random_hex(16)?;
-    p.snapshot_id = Some(snapshot.clone());
+#[cfg(test)]
+fn review_board() -> Result<Board> {
     let mut board = Board {
         enabled: true,
         leader: Some("8381".into()),
@@ -671,6 +709,161 @@ fn single_review_discard_preserves_the_real_delivery_and_any_unknown_receipt() -
         "8381",
         &json!({"parent":root,"owner":"8382","outcome":"x","scope":"s","acceptance":"a"}),
     )?;
+    Ok(board)
+}
+
+#[test]
+fn single_review_history_and_reservations_are_instance_scoped() -> Result<()> {
+    let mut store = Store::open(std::path::Path::new(":memory:"), 16, Default::default()).unwrap();
+    for name in ["alpha", "beta"] {
+        store.execute_control(ControlCommand::CreateProject {
+            name: name.into(),
+            location: format!("/unused/{name}"),
+            hub_git_path: format!("/unused/{name}"),
+        })?;
+    }
+    let db = &store.db;
+    let alpha = knowledge::uid(db, "alpha")?;
+    let beta = knowledge::uid(db, "beta")?;
+    // Deliberately reuse a board's opaque IDs across two projects. Also
+    // inject a historical claim carrying an obsolete instance for beta.
+    let b = review_board()?;
+    let root = &b.orders[0];
+    let former_beta = mint_random_hex(16)?;
+    for (run, project, instance) in [("plan-a", "alpha", &alpha), ("old-b", "beta", &former_beta)] {
+        db.execute(
+            "INSERT INTO work_runs(id,project,owner,order_id,started_ms,ended_ms)
+             VALUES(?,?,'8381',?,1,2)",
+            params![run, project, root.id],
+        )?;
+        db.execute(
+            "INSERT INTO run_environments(run,claim) VALUES(?,json_object('instance',?))",
+            params![run, instance],
+        )?;
+    }
+    assert!(!first_run(db, &alpha, &root.id, None)?);
+    assert!(first_run(db, &alpha, &root.id, Some("plan-a"))?);
+    assert!(first_run(db, &beta, &root.id, None)?);
+    db.execute(
+        "INSERT INTO work_runs(id,project,owner,order_id,started_ms) VALUES('plan-b','beta','8381',?,3)",
+        [&root.id],
+    )?;
+    assert!(first_run(db, &beta, &root.id, Some("plan-b"))?);
+    assert!(!first_run(db, &beta, &root.id, None)?);
+    db.execute("UPDATE work_runs SET ended_ms=4 WHERE id='plan-b'", [])?;
+
+    let reserved = |uid: &str| {
+        db.query_row(
+            "SELECT plan_run FROM temp.single_reviews WHERE uid=? AND target=?",
+            params![uid, root.id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+    };
+    remember(db, &alpha, &b, root, &b.orders[1], "plan-a")?;
+    remember(db, &beta, &b, root, &b.orders[1], "plan-b")?;
+    remember(db, &beta, &b, root, &b.orders[1], "old-b")?;
+    assert_eq!(reserved(&alpha)?.as_deref(), Some("plan-a"));
+    assert_eq!(reserved(&beta)?.as_deref(), Some("plan-b"));
+    let mut detached = root.clone();
+    detached.integration = Some(json!({"kind":KIND,"id":mint_random_hex(16)?}));
+    detach(db, &alpha, &mut detached)?;
+    assert!(reserved(&alpha)?.is_none());
+    assert_eq!(reserved(&beta)?.as_deref(), Some("plan-b"));
+    db.execute("DELETE FROM projects WHERE name='beta'", [])?;
+    assert!(reserved(&beta)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn single_review_failed_build_releases_its_reservation() -> Result<()> {
+    let mut store = Store::open(std::path::Path::new(":memory:"), 16, Default::default()).unwrap();
+    store.execute_control(ControlCommand::CreateProject {
+        name: "delta".into(),
+        location: "/unused".into(),
+        hub_git_path: "/unused".into(),
+    })?;
+    let db = &store.db;
+    let uid = knowledge::uid(db, "delta")?;
+    let snapshot = crate::snapshot::Snapshot {
+        id: mint_random_hex(16)?,
+        uid: uid.clone(),
+        format: crate::snapshot::FORMAT.into(),
+        root: mint_random_hex(16)?,
+        parents: vec![],
+        purpose: "baseline".into(),
+        source: Default::default(),
+        created_ms: 1,
+    };
+    db.execute(
+        "INSERT INTO snapshot_operations VALUES(?1,?2,?1,'{}',?3,'available',1)",
+        params![snapshot.id, uid, json!(snapshot).to_string()],
+    )?;
+    db.execute(
+        "INSERT INTO snapshots VALUES(?,?,?,?,'[]','baseline',?,1)",
+        params![
+            snapshot.id,
+            uid,
+            snapshot.format,
+            snapshot.root,
+            json!(snapshot.source).to_string()
+        ],
+    )?;
+    db.execute(
+        "INSERT INTO snapshot_projects VALUES(?1,?2,?2,1,'{}')",
+        params![uid, snapshot.id],
+    )?;
+    let p = Store::query_project(db, "delta")?.unwrap();
+    let mut b = review_board()?;
+    let id = mint_random_hex(16)?;
+    let root = &b.orders[0];
+    remember(db, &uid, &b, root, &b.orders[1], "plan")?;
+    db.execute(
+        "UPDATE temp.single_reviews SET composition=? WHERE uid=? AND target=?",
+        params![id, uid, root.id],
+    )?;
+    let plan = json!({"kind":"goal","target":root.id,"version":root.version});
+    db.execute(
+        "INSERT INTO snapshot_compositions VALUES(?,?,?,'building',0,?,'{}',1)",
+        params![id, uid, plan.to_string(), snapshot.id],
+    )?;
+    b.orders[0].integration = Some(json!({"id":id,"kind":KIND,"state":"queued"}));
+    b.orders[1].state = "SUBMITTED".into();
+    b.save(db, &p.name)?;
+    finish(
+        db,
+        &p,
+        &uid,
+        &id,
+        0,
+        CompositionResult::Failed("interrupted".into()),
+    )?;
+    assert_eq!(inspect(db, &uid, &id)?["state"], "stale");
+    assert!(!db
+        .prepare("SELECT 1 FROM temp.single_reviews")?
+        .exists([])?);
+    let after = Board::load(db, &p)?;
+    assert!(after.orders[0].integration.is_none());
+    assert_eq!(after.orders[0].state, "READY");
+    assert_eq!(after.orders[1].state, "SUBMITTED");
+    Ok(())
+}
+
+#[test]
+fn single_review_discard_preserves_the_real_delivery_and_any_unknown_receipt() -> Result<()> {
+    let mut store = Store::open(std::path::Path::new(":memory:"), 16, Default::default()).unwrap();
+    store.execute_control(ControlCommand::CreateProject {
+        name: "delta".into(),
+        location: "/unused".into(),
+        hub_git_path: "/unused".into(),
+    })?;
+    let db = &store.db;
+    let mut p = Store::query_project(db, "delta")?.unwrap();
+    let uid = knowledge::uid(db, &p.name)?;
+    let snapshot = mint_random_hex(16)?;
+    p.snapshot_id = Some(snapshot.clone());
+    let mut board = review_board()?;
+    let root = board.orders[0].id.clone();
     board.orders[1].state = "SUBMITTED".into();
     let id = mint_random_hex(16)?;
     let check = promotion::delegate(
@@ -701,14 +894,19 @@ fn single_review_discard_preserves_the_real_delivery_and_any_unknown_receipt() -
         assert_eq!(resumed.orders[1].state, "SUBMITTED");
         assert_eq!(resumed.orders[2].state, "CANCELLED");
     }
-    for waiting in [false, true] {
+    for (extra, waiting) in [
+        (json!({}), false),
+        (json!({"hold":false}), false),
+        (json!({"options":[]}), true),
+    ] {
         let mut b = board.clone();
         b.orders[0].state = "RUNNING".into();
         b.orders[2].state = "SUBMITTED".into();
         let mut reply = json!({"action":"wait","id":root,"note":"n"});
-        if waiting {
-            reply["options"] = json!([]);
-        }
+        reply
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
         let discarded = discard_before_actions(db, &p, &mut b, 0, &reply)?;
         assert!(discarded);
         settle(db, &p, &mut b, 0, &reply, discarded)?;
@@ -722,6 +920,25 @@ fn single_review_discard_preserves_the_real_delivery_and_any_unknown_receipt() -
     pending_run.orders[2].run = Some(mint_random_hex(16)?);
     pending_run.orders[2].state = "RUNNING".into();
     assert!(defer(&pending_run, &pending_run.orders[0], &p));
+    detach(db, &uid, &mut pending_run.orders[0])?;
+    resolution::retire(&mut pending_run)?;
+    assert!(defer(&pending_run, &pending_run.orders[0], &p));
+    assert!(!queue_ready(
+        db,
+        &uid,
+        &p,
+        &pending_run,
+        &pending_run.orders[0]
+    )?);
+    assert!(!admit(db, &p, &mut pending_run, 0)?);
+    assert!(pending_run.orders[2].run.is_some());
+    assert_eq!(pending_run.orders[2].state, "RUNNING");
+    pending_run.orders[2].run = None;
+    pending_run.orders[2].state = "SUBMITTED".into();
+    assert!(!defer(&pending_run, &pending_run.orders[0], &p));
+    assert!(!admit(db, &p, &mut pending_run, 0)?);
+    assert_eq!(pending_run.orders[2].state, "CANCELLED");
+    assert!(admit(db, &p, &mut pending_run, 0)?);
 
     let mut reviewing = board.clone();
     reviewing.orders[0].state = "RUNNING".into();
@@ -755,18 +972,23 @@ fn single_review_discard_preserves_the_real_delivery_and_any_unknown_receipt() -
     board.orders[2].state = "WAITING".into();
     board.orders[2].reconciliation = Some(mint_random_hex(16)?);
     assert!(defer(&board, &board.orders[0], &p));
-    board.orders[0].integration = None;
+    detach(db, &uid, &mut board.orders[0])?;
     resolution::retire(&mut board)?;
+    assert!(defer(&board, &board.orders[0], &p));
+    assert!(!queue_ready(db, &uid, &p, &board, &board.orders[0])?);
+    assert!(!admit(db, &p, &mut board, 0)?);
     assert_eq!(board.orders[2].state, "WAITING");
     assert!(board.orders[2].reconciliation.is_some());
     for state in ["SUBMITTED", "FAILED"] {
         let mut recovered = board.clone();
         recovered.orders[2].state = state.into();
         recovered.orders[2].reconciliation = None;
+        assert!(!defer(&recovered, &recovered.orders[0], &p));
         assert!(!admit(db, &p, &mut recovered, 0)?);
         assert_eq!(recovered.orders[2].state, "CANCELLED");
         assert_eq!(recovered.orders[1].state, "SUBMITTED");
         assert!(admit(db, &p, &mut recovered, 0)?);
+        assert!(queue_ready(db, &uid, &p, &recovered, &recovered.orders[0])?);
     }
     Ok(())
 }

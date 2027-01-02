@@ -576,6 +576,9 @@ pub(super) fn check_input(db: &Connection, uid: &str, b: &Board, o: &Order) -> R
 // Keep snapshots pinned for inspection, but detach superseded live inputs.
 pub(super) fn detach(db: &Connection, uid: &str, o: &mut Order) -> Result<()> {
     if let Some(g) = o.integration.take() {
+        if g["kind"] == single_review::KIND {
+            single_review::forget(db, uid, o)?;
+        }
         db.execute(
             "UPDATE snapshot_compositions SET state='stale' WHERE uid=? AND id=?",
             params![uid, field(&g, "id")?],
@@ -898,6 +901,9 @@ pub(super) fn finish(
         o.artifact_id = None;
     }
     if state == "stale" {
+        if pending {
+            single_review::forget(db, uid, o)?;
+        }
         o.integration = None;
     } else {
         o.integration = Some(group.clone());
