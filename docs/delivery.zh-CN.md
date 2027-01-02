@@ -59,6 +59,12 @@ delivery_work "$execute" | jq '{state,receipt,reason}'
 delivery_work "$(jq -c '.+{action:"delivery.verify"}' <<<"$base")"
 ```
 
+## 本机交付中断后
+
+如果目录或源码包已经发布，服务却没能保存回执，启动时会按原交付单核对一次。只有项目仍可执行、没有暂停、授权仍有效，且原操作、尝试、目标父目录、发布对象身份和内容摘要都吻合，才会补记一次成功回执。可用 `delivery.get` 查看原单的 `receipt.reconciled` 和 `attempt`。核对期间其他成员可以工作。
+
+目标丢失、内容改变、同内容的替换件、授权失效或证据不完整时保留 `UNCERTAIN`。这次检查不会再次发布文件、签发新尝试或访问远程服务。请核对原目标，再用 `delivery.reconcile` 检查原单。Git 和 GitHub 交付仍按下文分步核对，未确认的推送和创建 PR 不会被自动重发。
+
 ## 让 Leader 处理已登记的交付要求
 
 秘书收到[源码包和 PR 的要求](secretary.zh-CN.md#交付要求和次日进度)后，只记录意向。正式版本晋升后，用户在本机补充交付目标。没有仓库信息时可以先填源码包，稍后单独填 PR。填目标不需要访问 GitHub，也不会打开目标路径。

@@ -255,9 +255,44 @@ impl ControlPlaneHandle {
         }
         tokio::join!(
             self.capture_loop(stop.clone()),
+            self.recover_local_receipts(stop.clone()),
             self.schedule_work(stop, tokio::task::JoinSet::new()),
             async { while draining.join_next().await.is_some() {} }
         );
+    }
+
+    // One read-only pass per startup, independent of model and work
+    // capacity. An unresolved publication never enters the send queue.
+    // Maintenance drains the whole daemon. main joins this task *before*
+    // completing the pause. The next daemon scans again from row zero,
+    // so never wait here for a release or persist a partial cursor.
+    async fn recover_local_receipts(&self, stop: watch::Receiver<bool>) {
+        let drain = self.memory().maintenance();
+        let (mut after, mut through) = (0, None);
+        while !*stop.borrow() && !*drain.borrow() {
+            let Ok(page) = self.work(W::LocalReceipts { after, through }).await else {
+                return;
+            };
+            through = page["through"].as_i64();
+            let Some(rows) = page["items"].as_array().filter(|r| !r.is_empty()) else {
+                return;
+            };
+            for reference in rows {
+                if *stop.borrow() || *drain.borrow() {
+                    return;
+                }
+                let Some(cursor) = reference["cursor"].as_i64().filter(|v| *v > after) else {
+                    return;
+                };
+                if let Err(error) = self.check_local_delivery(reference).await {
+                    if error.code() == "maintenance_active" {
+                        return;
+                    }
+                    eprintln!("local delivery remains uncertain: {}", error.code());
+                }
+                after = cursor;
+            }
+        }
     }
 
     async fn schedule_work(

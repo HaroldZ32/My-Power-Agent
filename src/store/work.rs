@@ -239,6 +239,10 @@ pub enum WorkCommand {
         run: String,
     },
     Recover,
+    LocalReceipts {
+        after: i64,
+        through: Option<i64>,
+    },
     Active {
         run: String,
     },
@@ -3166,6 +3170,9 @@ impl Store {
                 attempt,
                 outcome,
             } => continuation::finish(&self.db, &run, attempt, &outcome),
+            WorkCommand::LocalReceipts { after, through } => {
+                delivery::local_receipts(&self.db, after, through)
+            }
             WorkCommand::Recover => {
                 let draining = direct::dialogue::interrupt(&self.db)?;
                 continuation::recover(&self.db)?;
