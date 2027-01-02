@@ -555,7 +555,13 @@ impl App {
                 }
             }
         }
-        if out.dirty && !out.loading && self.dialog.is_none() && self.composer.menu.is_none() {
+        // A suspended review contains no approval. Its mask must allow
+        // the full authorized page that can unblock or retire it.
+        if out.dirty
+            && !out.loading
+            && (self.dialog.is_none() || self.personal.paused_handoff.is_some())
+            && self.composer.menu.is_none()
+        {
             let client = AdminClient::connect_unix(socket()?);
             let peer = self.personal.peer["address"].clone();
             let revision = self.personal.revision;
@@ -610,7 +616,7 @@ impl App {
                         return Err(e);
                     }
                 };
-                if self.dialog.is_some()
+                if (self.dialog.is_some() && self.personal.paused_handoff.is_none())
                     || self.composer.menu.is_some()
                     || (self.personal.outbox.dirty && !self.personal.cursor.ordered())
                 {

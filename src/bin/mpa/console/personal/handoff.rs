@@ -4,7 +4,9 @@ use super::*;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::{sync::watch, time::timeout};
+mod restore;
 mod trial;
+pub(super) use restore::Position;
 
 const STALE: &str = "Review changed · 请重新核对当前版本";
 pub(in crate::console) type Notices = Arc<Vec<Value>>;
@@ -100,6 +102,7 @@ pub(super) struct Review {
     request: Value,
     local: Option<Value>,
     trial_root: Option<String>,
+    trial_path: Option<String>,
 }
 
 fn label(kind: &str) -> &'static str {
@@ -434,21 +437,29 @@ impl App {
         if !version_matches(&scope, goal) {
             return Err(STALE.into());
         }
-        let Some(review) = promotion::Review::new(&board, goal) else {
+        let Some(review) = Review::from_goal(&board, goal, client.uses_local_socket()) else {
             // Non-versioned goals and other decision types use the normal inbox.
             let req = order_link(project, &scope, goal);
             return self.project_decisions(client, &req.to_string()).await;
         };
+        self.show_review(Operation::AcceptReady, review);
+        Ok(())
+    }
+}
+
+impl Review {
+    fn from_goal(board: &Value, goal: &Value, local_socket: bool) -> Option<Self> {
+        let review = promotion::Review::new(board, goal)?;
         let mut request = review.request(tr("Accepted after review", "已核对并验收"));
         request["version"] = board["version"].clone();
         request["expected_instance"] = board["instance"].clone();
-        let local = local_order(&board, goal);
+        let local = local_order(board, goal);
         let mut body = tr(
             "Y  Accept only · R  More actions or rework · Esc  Later",
             "Y  仅验收 · R  退回等操作 · Esc  稍后",
         )
         .to_owned();
-        if project_only(&board, goal) {
+        if project_only(board, goal) {
             body.push('\n');
             body.push_str(tr(
                 "Project only. Acceptance keeps the files in the project. Directory export is disabled.",
@@ -470,21 +481,19 @@ impl App {
         }
         body.push_str("\n\n");
         body.push_str(&review.detail());
-        self.show_review(
-            Operation::AcceptReady,
-            Review {
-                project: project.to_owned(),
-                body,
-                request,
-                local,
-                trial_root: client
-                    .uses_local_socket()
-                    .then(|| text(&goal["integration"]["verification"]["root"]).to_owned()),
-            },
-        );
-        Ok(())
+        Some(Review {
+            project: text(&board["project"]).to_owned(),
+            body,
+            request,
+            local,
+            trial_root: local_socket
+                .then(|| text(&goal["integration"]["verification"]["root"]).to_owned()),
+            trial_path: None,
+        })
     }
+}
 
+impl App {
     fn show_review(&mut self, op: Operation, review: Review) {
         self.popup_scroll = 0;
         self.dialog = Some(Dialog::Confirm(Op::Personal(op), review.display_body()));
@@ -657,5 +666,6 @@ async fn preview_directory(client: &AdminClient, project: &str, order: &Value) -
         request,
         local: None,
         trial_root: None,
+        trial_path: None,
     })
 }

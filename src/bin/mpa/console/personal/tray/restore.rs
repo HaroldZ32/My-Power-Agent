@@ -228,6 +228,7 @@ impl App {
     }
 
     pub(in crate::console) async fn resume_tray(&mut self) {
+        self.resume_handoff().await;
         self.resume_tray_with(Self::reopen_tray).await;
     }
 
