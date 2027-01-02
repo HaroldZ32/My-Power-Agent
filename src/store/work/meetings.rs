@@ -166,7 +166,11 @@ fn check_fields(r: &Value, fields: &[&str]) -> Result<()> {
 // Do not pass prose through field(), whose byte cap is for protocol fields.
 // The host reply and request envelopes retain their independent byte limits.
 pub(super) fn label(r: &Value, key: &str, max: usize) -> Result<String> {
-    let s = r[key]
+    Ok(checked_text(&r[key], key, max)?.to_owned())
+}
+
+fn checked_text<'a>(value: &'a Value, key: &str, max: usize) -> Result<&'a str> {
+    let s = value
         .as_str()
         .filter(|v| !v.trim().is_empty() && !v.contains('\0'))
         .ok_or_else(|| Error::Request(format!("invalid_{key}")))?;
@@ -176,7 +180,7 @@ pub(super) fn label(r: &Value, key: &str, max: usize) -> Result<String> {
     {
         return invalid("invalid_meeting_text");
     }
-    Ok(s.to_owned())
+    Ok(s)
 }
 
 pub(super) fn requirement(o: &Order) -> Value {

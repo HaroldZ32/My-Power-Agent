@@ -152,7 +152,7 @@ fn validate(
         return invalid("snapshot_result_contains_reserved_fields");
     }
     if reply["action"] == "submit" {
-        field(reply, "evidence")?;
+        work_evidence(reply)?;
     }
     if reply["action"] == "wait" {
         field(reply, "note")?;
@@ -221,7 +221,7 @@ fn plain_submission(r: &Value, verification: bool) -> Result<()> {
     {
         return invalid("invalid_member_submission");
     }
-    field(result, "evidence")?;
+    work_evidence(result)?;
     Ok(())
 }
 
@@ -464,6 +464,30 @@ pub(super) fn handle(
     )?;
     tx.commit()?;
     Ok(changed(&project, receipt))
+}
+
+#[test]
+fn member_submit_once_evidence_uses_unicode_scalars_and_preserves_the_exact_value() {
+    let attempt = |value: &str| {
+        plain_submission(
+            &json!({"action":"submit_once","request_id":"r",
+            "result":{"action":"submit","evidence":value}}),
+            false,
+        )
+    };
+    for unit in ["a", "界", "🟩"] {
+        let edge = unit.repeat(WORK_EVIDENCE_CHARS);
+        assert!(attempt(&edge).is_ok());
+        assert_eq!(
+            attempt(&(edge + "a")).unwrap_err().code(),
+            "evidence_too_long"
+        );
+    }
+    for invalid in ["", " \n\t", "a\0b"] {
+        assert_eq!(attempt(invalid).unwrap_err().code(), "invalid_evidence");
+    }
+    // Other work fields keep their existing byte budgets.
+    assert!(field(&json!({"note":"界".repeat(2000)}), "note").is_err());
 }
 
 #[test]

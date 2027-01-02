@@ -1,5 +1,21 @@
 use super::*;
 
+// Notes are evidence only. Preserve the original shape and ordering in
+// minutes, with the same total text budget for a list as for one string.
+fn has_notes(r: &Value, key: &str) -> Result<bool> {
+    let items = match &r[key] {
+        Value::Null => return Ok(false),
+        Value::Array(items) => items.as_slice(),
+        item => std::slice::from_ref(item),
+    };
+    let mut remaining = 1024;
+    for item in items {
+        let text = checked_text(item, key, remaining)?;
+        remaining -= text.chars().count();
+    }
+    Ok(!items.is_empty())
+}
+
 impl Meeting {
     pub(super) fn opinions(&self, db: &Connection) -> Result<Vec<Value>> {
         self.cells
@@ -240,11 +256,8 @@ impl Meeting {
                 for k in ["conclusion", "basis", "conditions"] {
                     label(r, k, 2048)?;
                 }
-                for k in ["dissent", "unresolved"] {
-                    if !r[k].is_null() {
-                        label(r, k, 1024)?;
-                    }
-                }
+                has_notes(r, "dissent")?;
+                let unresolved = has_notes(r, "unresolved")?;
                 if self.question.decision.is_none() && r["decision_source"].is_number() {
                     return invalid("meeting_decision_not_cited");
                 }
@@ -262,7 +275,7 @@ impl Meeting {
                     self.phase = WaitingUser;
                     return self.invite(db);
                 }
-                if self.question.decision.is_none() && r["unresolved"].is_string() {
+                if self.question.decision.is_none() && unresolved {
                     return self.stop(db, "owner_review_needed");
                 }
                 if let Some(answer) = &self.question.decision {
