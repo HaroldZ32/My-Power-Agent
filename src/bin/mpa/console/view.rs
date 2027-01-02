@@ -20,9 +20,7 @@ fn panel(title: &str, color: Color) -> Block<'_> {
         .title(format!(" {title} ").bold())
 }
 
-fn order_row(board: &Value, order: &Value) -> Row {
-    let state = text(&order["state"]);
-    let child = !order["parent"].is_null();
+fn order_detail(board: &Value, order: &Value, include_result: bool) -> String {
     let mut detail = format!(
         "{}  ·  {}\n\n{}",
         text(&order["id"]),
@@ -35,6 +33,9 @@ fn order_row(board: &Value, order: &Value) -> Row {
         ("result", tr("Result", "交付结果")),
         ("commit", tr("Commit", "提交版本")),
     ] {
+        if key == "result" && !include_result {
+            continue;
+        }
         let value = text(&order[key]);
         if !value.is_empty() {
             detail.push_str(&format!("\n\n{label}\n{value}"));
@@ -47,6 +48,13 @@ fn order_row(board: &Value, order: &Value) -> Row {
             text(blocker)
         ));
     }
+    detail
+}
+
+fn order_row(board: &Value, order: &Value) -> Row {
+    let state = text(&order["state"]);
+    let child = !order["parent"].is_null();
+    let mut detail = order_detail(board, order, true);
     let group = &order["integration"];
     if state == "ACCEPTED" && group["kind"] == "goal" {
         if let Some(version) = group["promoted_revision"].as_u64() {
@@ -1188,11 +1196,29 @@ impl App {
                         models::team_preview(&self.data["board"], h.as_str())
                     )
                 } else if *op == Op::AcceptText {
-                    format!(
-                        "{warning}\n\n{}\n{}",
-                        visible(&self.project),
-                        visible(&self.rows[self.selected].detail)
-                    )
+                    match self.displayed_text_order(value) {
+                        Ok(order) => {
+                            let raw = text(&order["result"]);
+                            let shown = text_acceptance::printable(raw);
+                            let heading = if shown == raw {
+                                tr("Submitted text · C Copy text", "交付原文 · 按 C 复制原文")
+                            } else {
+                                tr(
+                                    "Submitted text · Hidden controls omitted · Copy blocked",
+                                    "交付内容 · 已隐藏控制字符，无法复制原文",
+                                )
+                            };
+                            let context = order_detail(&self.data["board"], order, false);
+                            format!(
+                                "{warning}\n{} · {}\n\n{heading}\n{shown}\n\n── {} ──\n{}",
+                                visible(&self.project),
+                                visible(text(&order["id"])),
+                                tr("Review details", "验收依据"),
+                                visible(&context)
+                            )
+                        }
+                        Err(message) => message,
+                    }
                 } else if *op == Op::Promote {
                     let auto = if self.data["board"]["automatic"] == true {
                         tr(

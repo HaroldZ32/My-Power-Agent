@@ -96,6 +96,42 @@ fn submit() -> Value {
 }
 
 #[test]
+fn text_delivery_keeps_copyable_results_separate_from_internal_checks() {
+    let mut job = claim();
+    assert!(text_delivery(&job["order"]).is_empty());
+    job["order"]["read_only"] = json!(true);
+    let ordinary = text_delivery(&job["order"]);
+    assert!(ordinary.contains("result.evidence"));
+    assert!(ordinary.contains("result.plan.verification"));
+    assert!(ordinary.contains("result.handoff"));
+    assert!(snapshot(&job).is_none());
+    for planning in [true, false] {
+        job["order"]["planning"] = json!(planning);
+        job["order"]["outcome"] = json!(crate::store::mint_random_hex(12).unwrap());
+        assert_eq!(text_delivery(&job["order"]), ordinary);
+        assert!(snapshot(&job).is_none());
+    }
+    for key in [
+        "parent",
+        "delivery_plan",
+        "integration",
+        "integration_check",
+        "git_check",
+        "verifying",
+        "resolution",
+        "require_independent",
+    ] {
+        let mut other = job["order"].clone();
+        other[key] = match key {
+            "parent" => json!("root"),
+            "require_independent" => json!(true),
+            _ => json!({}),
+        };
+        assert!(text_delivery(&other).is_empty(), "{key}");
+    }
+}
+
+#[test]
 fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
     for job in [claim(), review(), submit()] {
         let guidance = leader_guidance(&job["order"]);
