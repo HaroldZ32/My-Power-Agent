@@ -1,0 +1,122 @@
+#!/bin/bash -p
+# Execute directly. Privileged mode ignores inherited shell functions and BASH_ENV.
+set -euo pipefail
+umask 077
+unset BASH_ENV ENV CDPATH LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GCONV_PATH
+PATH=/usr/bin:/bin
+export PATH
+
+trial_error() { printf 'mpa-try: %s\n' "$1" >&2; exit 1; }
+trial_path() {
+    [[ $1 == /* && $1 != *:* && $1 != *[[:cntrl:]]* ]] ||
+        trial_error "an absolute path without control characters or colons is required"
+}
+trial_owned() {
+    [[ -O $1 && ! -L $1 && $(/usr/bin/readlink -e -- "$1") == "$1" ]] ||
+        trial_error "unexpected owner or link in trial installation: $1"
+}
+trial_private() {
+    trial_owned "$1"
+    [[ -d $1 && $(/usr/bin/stat -c %a -- "$1") == 700 ]] ||
+        trial_error "expected a private mode 0700 directory: $1"
+}
+trial_binary() {
+    trial_owned "$1"
+    [[ -f $1 && -x $1 ]] || trial_error "missing trial executable: $1"
+}
+
+entry=$(/usr/bin/readlink -e -- "${BASH_SOURCE[0]}") || trial_error "cannot resolve launcher"
+trial_path "$entry"
+[[ $entry == */.mpa-try/mpa-try ]] || trial_error "unexpected installation layout"
+base=${entry%/*}
+private=$base/home
+bin=$base/release/bin
+plugins=$base/release/share/my-power-agent/plugins
+trial_private "$base"
+trial_binary "$entry"
+trial_binary "$bin/mpa"
+for folder in "$private" "$base"/{state,data,memory,run,tmp}; do
+    trial_private "$folder"
+done
+for folder in "$private"/{.config,.cache,.local,.local/share,.local/state}; do
+    if [[ -e $folder || -L $folder ]]; then trial_private "$folder"; fi
+done
+
+common=(HOME="$private" XDG_CONFIG_HOME="$private/.config" XDG_CACHE_HOME="$private/.cache"
+    XDG_DATA_HOME="$private/.local/share" XDG_STATE_HOME="$private/.local/state"
+    XDG_RUNTIME_DIR="$base/run" TMPDIR="$base/tmp" SHELL=/bin/bash
+    AGENT_CHANNEL_BIN="$bin/agent-channel" AGENT_CHANNEL_STATE_DIR="$base/state"
+    MPA_DATA_DIR="$base/data" AGENT_MEMORY_DIR="$base/memory" MPA_HOST_MODE=on
+    MPA_CODEX_BIN=/dev/null MPA_AGY_BIN=/dev/null)
+for key in TERM COLORTERM LANG LC_ALL LC_CTYPE LC_MESSAGES TZ USER LOGNAME; do
+    if [[ -n ${!key-} ]]; then common+=("$key=${!key}"); fi
+done
+# Preserve the product's recovery opt-out at daemon startup. Only pass a
+# literal disable flag. Credentials, endpoints and state overrides stay out.
+case ${MPA_CHAT_RECOVERY-on} in
+    1|on|true) ;;
+    *) common+=(MPA_CHAT_RECOVERY=off) ;;
+esac
+action=${1-}
+subcommand=${2-}
+if [[ $action == --lang ]]; then action=${3-}; subcommand=${4-}; fi
+[[ $action != install ]] || trial_error "installation is a separate operation"
+# Retain the invoking directory and forward every original argument literally.
+# A missing account or adapter must never prevent an offline pause or resume.
+if [[ $action == doctor && $subcommand == --* ]]; then
+    exec -c /usr/bin/env -i "${common[@]}" PATH="$bin:/usr/bin:/bin" "$bin/mpa" "$@"
+fi
+for name in agent-channel agent-memory-tui mpa_project mpa_agent; do
+    trial_binary "$bin/$name"
+done
+for asset in dsh/{captain,member,subagent}.patch.yml dsh/guard-plugin.mjs \
+             pi/{host.mjs,extensions/agent-channel.js,package.json}; do
+    trial_owned "$plugins/$asset"
+    [[ -f $plugins/$asset && -s $plugins/$asset ]] || trial_error "missing plugin: $asset"
+done
+
+# The installer writes six paths as inert data. Never source a profile or
+# append an inherited PATH, a project, or an entire adapter directory.
+tools=$base/tool-bin
+trial_private "$tools"
+trial_owned "$base/toolchain"
+[[ -f $base/toolchain && $(/usr/bin/stat -c %a -- "$base/toolchain") == 600 ]] ||
+    trial_error "wrong toolchain permissions"
+mapfile -t pinned < "$base/toolchain"
+[[ ${#pinned[@]} == 6 ]] || trial_error "incomplete toolchain"
+dsh=${pinned[0]}
+pi=${pinned[1]}
+node=${pinned[2]}
+sdk=${pinned[3]}
+dsh_source=${pinned[4]}
+pi_source=${pinned[5]}
+
+for name in dsh pi node; do
+    trial_path "${!name}"
+    [[ -L $tools/$name && $(/usr/bin/readlink -e -- "$tools/$name") == "${!name}" ]] ||
+        trial_error "toolchain changed: $name"
+    [[ -f ${!name} && -x ${!name} ]] || trial_error "missing executable: $name"
+done
+for source_dir in "$dsh_source" "$pi_source"; do
+    trial_path "$source_dir"
+    trial_owned "$source_dir"
+    [[ -d $source_dir ]] || trial_error "login source directory unavailable"
+done
+for login in "$dsh_source/.credentials.yaml" "$pi_source/auth.json"; do
+    trial_owned "$login"
+    [[ -f $login && -r $login && -s $login ]] || trial_error "file login unavailable"
+done
+trial_path "$sdk"
+[[ -f $sdk && -r $sdk && $sdk == *.js && $(/usr/bin/readlink -e -- "$sdk") == "$sdk" ]] ||
+    trial_error "Pi SDK unavailable"
+common+=("MPA_PI_SDK_PATH=$sdk")
+search=$bin:$tools:/usr/local/bin:/usr/bin:/bin
+exec -c /usr/bin/env -i "${common[@]}" PATH="$search" \
+    MPA_DSH_BIN="$dsh" MPA_PI_BIN="$pi" MPA_NODE_BIN="$node" \
+    MPA_DSH_SOURCE_HOME="$dsh_source" MPA_PI_SOURCE_AGENT_DIR="$pi_source" \
+    MPA_DSH_CAPTAIN_PATCH="$plugins/dsh/captain.patch.yml" \
+    MPA_DSH_MEMBER_PATCH="$plugins/dsh/member.patch.yml" \
+    MPA_DSH_SUBAGENT_PATCH="$plugins/dsh/subagent.patch.yml" \
+    MPA_PI_HOST_SCRIPT="$plugins/pi/host.mjs" \
+    MPA_PI_EXTENSION_SCRIPT="$plugins/pi/extensions/agent-channel.js" \
+    "$bin/mpa" "$@"
