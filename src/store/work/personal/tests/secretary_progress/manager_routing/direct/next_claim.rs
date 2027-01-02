@@ -3,7 +3,7 @@
 use super::*;
 use crate::store::test_clock;
 
-fn lab(enabled: bool, level: i64, other_first: bool) -> (Store, Value, Value) {
+fn projects(enabled: bool, level: i64) -> Store {
     let mut s = configured_manager();
     s.move_once = enabled;
     s.schedule_replay = Some(Default::default());
@@ -15,24 +15,36 @@ fn lab(enabled: bool, level: i64, other_first: bool) -> (Store, Value, Value) {
         None,
     )
     .unwrap();
-    competing_goals(&mut s, &["delta", "omega"], true);
-    if other_first {
-        change(&mut s, "omega", json!({"action":"priority","priority":3}));
-    }
+    s
+}
+
+fn review_request(s: &mut Store) -> Value {
     let view = s
         .director(&json!({"action":"coordination.list"}), None, None)
         .unwrap()
         .value;
-    let review = json!({"action":"coordination.review","epoch":view["epoch"],
-        "problem":view["conflicts"][0]["problem"]});
-    let ticket = s
-        .director(
-            &review,
-            Some(json!({"reserve":true,"installed":["pi","codex"]})),
-            None,
-        )
-        .unwrap()
-        .value;
+    json!({"action":"coordination.review","epoch":view["epoch"],
+        "problem":view["conflicts"][0]["problem"]})
+}
+
+fn reserve(s: &mut Store, review: &Value, installed: &[&str]) -> Value {
+    s.director(
+        review,
+        Some(json!({"reserve":true,"installed":installed})),
+        None,
+    )
+    .unwrap()
+    .value
+}
+
+fn lab(enabled: bool, level: i64, other_first: bool) -> (Store, Value, Value) {
+    let mut s = projects(enabled, level);
+    competing_goals(&mut s, &["delta", "omega"], true);
+    if other_first {
+        change(&mut s, "omega", json!({"action":"priority","priority":3}));
+    }
+    let review = review_request(&mut s);
+    let ticket = reserve(&mut s, &review, &["pi", "codex"]);
     assert_eq!(
         ticket["input"]["conflict"]["options"]["move"]["candidate"]["project"], "delta",
         "{ticket}"
@@ -65,14 +77,178 @@ fn read(s: &mut Store, review: &Value) -> Value {
 }
 
 fn schedule(s: &mut Store, target: Option<&Value>) -> Result<Value> {
+    schedule_with(s, target, vec!["pi", "codex"])
+}
+
+fn schedule_with(
+    s: &mut Store,
+    target: Option<&Value>,
+    installed: Vec<&'static str>,
+) -> Result<Value> {
     Ok(s.work_control(WorkCommand::Schedule {
         deferred: vec![],
         reserved: None,
-        installed: vec!["pi", "codex"],
+        installed,
         git_input: target
             .map(|t| json!({"target":t,"input":{"tree":mint_random_hex(20).unwrap()}})),
     })?
     .value)
+}
+
+fn host_lab(worker: &str) -> (Store, Value) {
+    let mut s = projects(true, 2);
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    change(
+        &mut s,
+        "delta",
+        json!({"action":"runtime.set","agent":"8382",
+        "expected_instance":uid,"harness":worker,"model":null}),
+    );
+    competing_goals(&mut s, &["delta", "omega"], true);
+    let review = review_request(&mut s);
+    (s, review)
+}
+
+#[test]
+fn move_once_requires_current_manager_and_worker_hosts_before_offering() {
+    for worker in ["codex", "dsh"] {
+        let (mut s, r) = host_lab(worker);
+        let installed = if worker == "dsh" {
+            schedule_with(&mut s, None, vec!["pi", "codex", "dsh"]).unwrap();
+            vec!["pi", "codex"]
+        } else {
+            vec!["codex"]
+        };
+        let cached = environment::installed_hosts(&s.db).unwrap();
+        let ticket = reserve(&mut s, &r, &installed);
+        let options = &ticket["input"]["conflict"]["options"];
+        assert_eq!(
+            options["move"]["candidate"].is_object(),
+            worker == "codex",
+            "{ticket}"
+        );
+        assert!(options["move_once"].is_null(), "{ticket}");
+        let result = s
+            .director(
+                &r,
+                Some(json!({"ticket":ticket["ticket"],
+            "installed":installed,"reply":{"choice":"wait"}})),
+                None,
+            )
+            .unwrap()
+            .value;
+        assert_eq!(result["choice"], "wait", "{result}");
+        assert_eq!(environment::installed_hosts(&s.db).unwrap(), cached);
+    }
+}
+
+#[test]
+fn move_once_submit_rejects_a_lost_worker_host_before_another_schedule() {
+    let (mut s, r) = host_lab("dsh");
+    let installed = vec!["pi", "codex", "dsh"];
+    let original = schedule_with(&mut s, None, installed.clone()).unwrap();
+    let ticket = reserve(&mut s, &r, &installed);
+    assert_eq!(
+        ticket["input"]["conflict"]["options"]["move_once"]["protocol"], 1,
+        "{ticket}"
+    );
+    // Submit observes only pi and codex. The next scheduling pass sees
+    // the worker again, but cannot resurrect the rejected preference.
+    let result = submit(&mut s, &r, &ticket, "move_once").unwrap();
+    assert_eq!(result["status"], "stale", "{result}");
+    assert_eq!(read(&mut s, &r), result);
+    assert_eq!(schedule_with(&mut s, None, installed).unwrap(), original);
+}
+
+#[test]
+fn move_once_review_uses_recovered_hosts_without_changing_scheduler_observation() {
+    for during_review in [false, true] {
+        let (mut s, r) = host_lab("pi");
+        if !during_review {
+            schedule_with(&mut s, None, vec!["codex"]).unwrap();
+        }
+        let ticket = reserve(&mut s, &r, &["pi", "codex"]);
+        assert_eq!(
+            ticket["input"]["conflict"]["options"]["move_once"]["protocol"], 1,
+            "{ticket}"
+        );
+        if during_review {
+            schedule_with(&mut s, None, vec!["codex"]).unwrap();
+        }
+        let hint = submit(&mut s, &r, &ticket, "move_once").unwrap();
+        assert_eq!(hint["status"], "suggestion", "{hint}");
+        assert_eq!(
+            environment::installed_hosts(&s.db).unwrap(),
+            Some(vec!["codex".to_owned()])
+        );
+        let probe = schedule(&mut s, None).unwrap()["probe_git"].clone();
+        assert_eq!(probe["order"], hint["candidate"]["order"], "{probe}");
+        let claim = schedule(&mut s, Some(&probe)).unwrap();
+        assert_eq!(claim["owner"], "8382", "{claim}");
+        assert_eq!(read(&mut s, &r)["status"], "applied");
+    }
+}
+
+#[test]
+fn move_once_and_ordinary_claims_honor_database_admission_without_board_edits() {
+    for enabled in [false, true] {
+        let mut s = projects(enabled, 2);
+        let opaque = competing_goals(&mut s, &["delta", "omega"], false);
+        let first = board(&s.db).orders[0].id.clone();
+        let second = change(
+            &mut s,
+            "delta",
+            json!({"action":"create","outcome":opaque,
+            "scope":opaque,"acceptance":opaque}),
+        );
+        let child = change(
+            &mut s,
+            "delta",
+            json!({"action":"create","outcome":opaque,
+            "scope":opaque,"acceptance":opaque,"parent":second["id"],"owner":"8382"}),
+        );
+        let r = review_request(&mut s);
+        if enabled {
+            let t = reserve(&mut s, &r, &["pi", "codex"]);
+            assert_eq!(
+                submit(&mut s, &r, &t, "move_once").unwrap()["status"],
+                "suggestion"
+            );
+        }
+        let original = schedule(&mut s, None).unwrap()["probe_git"].clone();
+        let second = field(&second, "id").unwrap();
+        let (blocked, fallback) = if enabled {
+            assert_eq!(original["order"], child["id"]);
+            (second, first.as_str())
+        } else {
+            assert_eq!(original["order"], first);
+            (first.as_str(), second)
+        };
+        // Change only the root's dispatch intent. No serialized hold,
+        // order revision or board version can account for this fallback.
+        let before = board(&s.db);
+        let uid = knowledge::uid(&s.db, "delta").unwrap();
+        assert_eq!(
+            s.db.execute(
+                "UPDATE order_dispatch SET intent='hold' WHERE uid=? AND order_id=?",
+                params![uid, blocked]
+            )
+            .unwrap(),
+            1
+        );
+        let after = board(&s.db);
+        assert_eq!(json!(before), json!(after));
+        let denied = &after.orders[after.index(field(&original, "order").unwrap()).unwrap()];
+        assert_eq!(denied.state, "READY");
+        assert!(!after.dispatch.order(&after, denied));
+        let probe = schedule(&mut s, Some(&original)).unwrap()["probe_git"].clone();
+        assert_eq!(probe["order"], fallback, "{probe}");
+        if enabled {
+            assert_eq!(read(&mut s, &r)["status"], "stale");
+        }
+        let work = schedule(&mut s, Some(&probe)).unwrap();
+        assert_eq!(work["order_id"], fallback, "{work}");
+    }
 }
 
 fn queue(s: &Store) -> Value {

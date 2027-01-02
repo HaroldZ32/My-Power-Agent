@@ -458,11 +458,15 @@ impl Board {
         db: &Connection,
         project: &str,
         state: Option<&Path>,
+        installed: Option<&[&str]>,
     ) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
-        let installed = installed_hosts(db)?;
+        let installed = match installed {
+            Some(hosts) => Some(hosts.iter().map(|s| (*s).to_owned()).collect()),
+            None => installed_hosts(db)?,
+        };
         for (agent, seat) in &self.seats {
             if let Some(hosts) = &installed {
                 if !hosts.contains(&seat.harness) {
