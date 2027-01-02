@@ -420,6 +420,9 @@ impl App {
                         .map(|o| {
                             let mut choice = scope.clone();
                             choice["id"] = o["id"].clone();
+                            if let Some(version) = o["version"].as_u64() {
+                                choice["order_version"] = json!(version);
+                            }
                             (
                                 format!(
                                     "{} · {}",
@@ -440,7 +443,9 @@ impl App {
         let Some(review) = Review::from_goal(&board, goal, client.uses_local_socket()) else {
             // Non-versioned goals and other decision types use the normal inbox.
             let req = order_link(project, &scope, goal);
-            return self.project_decisions(client, &req.to_string()).await;
+            self.project_decisions(client, &req.to_string()).await?;
+            self.show_text_handoff(&req, client.uses_local_socket());
+            return Ok(());
         };
         self.show_review(Operation::AcceptReady, review);
         Ok(())

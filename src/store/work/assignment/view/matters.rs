@@ -137,36 +137,47 @@ fn project_row(
     };
     let unknown = execution["needs_reconciliation"] == true || state == "reconcile";
     let verified = r.order.is_some() && state != "unverified";
-    let intervention = r.order.is_none()
+    let revise = r.order.is_none()
+        && state == "blocked"
+        && !unknown
         && matches!(
             base["blocked"].as_str(),
-            Some(
-                "project_required"
-                    | "project_changed"
-                    | "creation_stopped"
-                    | "missing_leader"
-                    | "manager_changed"
-                    | "leader_changed"
-                    | "manager_scope"
-                    | "manager_required"
-                    | "execution_required"
-                    | "board_approval_required"
-                    | "review_required"
-                    | "direct_decision_required"
-                    | "decision_expired"
-                    | "source_unavailable"
-                    | "conflicting_evidence"
-                    | "staffing_stopped"
-                    | "clarification_closed"
-                    | "reconcile"
-            )
+            Some("invalid_write_scope" | "assignment_outcome_too_long")
         );
+    let intervention = revise
+        || r.order.is_none()
+            && matches!(
+                base["blocked"].as_str(),
+                Some(
+                    "project_required"
+                        | "project_changed"
+                        | "creation_stopped"
+                        | "missing_leader"
+                        | "manager_changed"
+                        | "leader_changed"
+                        | "manager_scope"
+                        | "manager_required"
+                        | "execution_required"
+                        | "board_approval_required"
+                        | "review_required"
+                        | "direct_decision_required"
+                        | "decision_expired"
+                        | "source_unavailable"
+                        | "conflicting_evidence"
+                        | "staffing_stopped"
+                        | "clarification_closed"
+                        | "reconcile"
+                )
+            );
     let group = lane(
         state,
         intervention || !pending.is_empty() || alert.is_object(),
         unknown,
     );
     let mut actions = vec!["history"];
+    if revise {
+        actions.push("revise");
+    }
     if verified {
         actions.push(if unknown {
             "inspect_run"

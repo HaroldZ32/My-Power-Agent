@@ -96,6 +96,23 @@ impl Tray {
 }
 
 impl App {
+    fn back_to_secretary(&mut self, tray: &Tray) {
+        self.personal.tray = None;
+        // personal.send has no assignment selector. Keep the reference out
+        // of the user's draft and any message sent to a model.
+        self.notice = if let Some((reference, revision)) = tray.revisable_brief() {
+            format!(
+                "{} {} v{} · {}",
+                tr("Assignment", "交办"),
+                view::visible(reference).replace('\n', " "),
+                revision,
+                tr("No changes made", "尚未修订"),
+            )
+        } else {
+            tr("Returned to chat · no change", "已返回对话，交办未变更").into()
+        };
+    }
+
     async fn open_tray_request(&mut self, client: &AdminClient, tray: &Tray) -> Result<()> {
         let selected = tray.pending();
         let id = selected["id"].as_str().ok_or(STALE)?;
@@ -131,8 +148,7 @@ impl App {
         }
         let target = &tray.detail["target"];
         if !target.is_object() {
-            self.personal.tray = None;
-            self.notice = tr("Returned to chat · no change", "已返回对话，交办未变更").into();
+            self.back_to_secretary(tray);
             return Ok(true);
         }
         if tray.result.is_some() || !tray.checks.is_empty() {
@@ -232,6 +248,112 @@ mod tests {
             "lane":"decision","handler":"human","actions":["history","inspect_run"],"target":target,"pending":[],
             "notices":{"items":[{"notice_id":opaque(),"kind":"root_reconcile","created_ms":42}]},
             "history":{"revisions":[{"revision":3,"kind":"revise","created_ms":33}]}})
+    }
+
+    fn scope_issue() -> Value {
+        json!({"assignment_ref":opaque(),"revision":3,"operation_id":opaque(),"summary":opaque(),
+            "item":1,"project":"delta","state":"blocked","reason":"invalid_write_scope",
+            "lane":"decision","handler":"human","actions":["history","revise"],"pending":[]})
+    }
+
+    #[test]
+    fn tray_revise_brief_explains_recovery_and_preserves_the_draft() {
+        fn compact(s: &str) -> String {
+            s.chars().filter(|c| !c.is_whitespace()).collect()
+        }
+        let render = |t: &mut Tray| {
+            let mut term = Terminal::new(TestBackend::new(156, 24)).unwrap();
+            term.draw(|f| t.draw(f, "")).unwrap();
+            compact(
+                &term
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>(),
+            )
+        };
+        let row = scope_issue();
+        let mut tray = Tray {
+            page: json!({"items":[row],"counts":{"decision":1,"active":0,"review":0,"closed":0}}),
+            ..Default::default()
+        };
+        let list = render(&mut tray);
+        assert!(list.contains(&compact(tr(
+            "Confirm which files may change",
+            "需确认文件写入范围"
+        ))));
+        assert!(!list.contains(&compact(tr("Queued for manager", "等待总经理受理"))));
+        tray.detail = row.clone();
+        let details = render(&mut tray);
+        for phrase in [
+            tr("No order issued", "尚未派工"),
+            tr("revise this assignment", "修订原交办"),
+            tr(
+                "A text reply needs no file changes",
+                "只需文字答复时，无需写文件",
+            ),
+            tr("which project files", "项目内允许改动"),
+            tr("Return to secretary chat", "返回秘书对话"),
+            text(&row["assignment_ref"]),
+        ] {
+            assert!(details.contains(&compact(phrase)), "{phrase}");
+        }
+        assert!(!details.contains("invalid_write_scope"));
+        let mut long = tray.clone();
+        long.detail["reason"] = json!("assignment_outcome_too_long");
+        assert!(long.revisable_brief().is_some());
+        let details = render(&mut long);
+        for phrase in [
+            tr("Shorten the brief", "需精简交办内容"),
+            tr("goal and constraints", "目标和约束"),
+            "4096",
+            tr("keeping every requirement", "保留全部要求和限制"),
+            tr("Return to secretary chat", "返回秘书对话"),
+        ] {
+            assert!(details.contains(&compact(phrase)), "{phrase}");
+        }
+        assert!(!details.contains(&compact(tr("file changes", "写文件"))));
+        let mut app = home();
+        let draft = opaque();
+        app.composer.draft.editor.insert(&draft);
+        app.personal.tray = Some(tray.clone());
+        let (op, command) = app.key(KeyCode::Enter.into()).unwrap();
+        assert!(op == Op::Personal(Operation::Tray));
+        assert_eq!(command, "go");
+        app.back_to_secretary(&tray);
+        assert!(app.personal.tray.is_none());
+        assert!(app.notice.contains(text(&row["assignment_ref"])));
+        assert!(app.notice.contains("v3"));
+        assert_eq!(app.composer.draft.editor.text, draft);
+        let request = app.personal.outgoing(&draft, &[]).unwrap();
+        assert_eq!(request["text"], draft);
+        assert!(!request.to_string().contains(text(&row["assignment_ref"])));
+    }
+
+    #[test]
+    fn tray_revise_brief_rechecks_changes_and_excludes_issued_work() {
+        let tray = Tray {
+            detail: scope_issue(),
+            ..Default::default()
+        };
+        assert!(tray.revisable_brief().is_some());
+        for (key, value) in [
+            ("actions", json!(["history"])),
+            ("reason", json!("manager_offline")),
+            ("pending", json!([{"id":opaque(),"revision":1}])),
+            ("state", json!("issued")),
+            ("target", target()),
+            ("execution", json!({"phase":"running"})),
+            ("revision", Value::Null),
+            ("assignment_ref", Value::Null),
+        ] {
+            let mut stale = tray.clone();
+            stale.detail[key] = value;
+            assert!(!tray.matches(&stale.detail), "{key}");
+            assert!(stale.revisable_brief().is_none(), "{key}");
+        }
     }
 
     #[test]

@@ -1496,10 +1496,42 @@ async fn director_request(
     device: Option<axum::Extension<Device>>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if request["action"] == "coordination.replay"
+        && (state.mode != "live-unix" || state.bearer_token.is_some())
+    {
+        return Err(ControlError::Invalid("schedule_replay_local_only".into()).into());
+    }
     let cp = require_control(&state)?;
     let digest = device.map(|axum::Extension(Device(digest))| digest);
-    let result = cp.director_request(request, digest).await?;
+    let mut result = cp.director_request(request, digest).await?;
+    // A full HTTP admin has no Device extension either. Only the private
+    // Unix listener returns the local note-free confirmation capability.
+    if state.mode != "live-unix" || state.bearer_token.is_some() {
+        omit_text_acceptance(&mut result);
+    }
     Ok(Json(with_ok(result)))
+}
+
+fn omit_text_acceptance(result: &mut Value) {
+    if let Some(rows) = result
+        .pointer_mut("/board/orders")
+        .and_then(Value::as_array_mut)
+    {
+        for order in rows.iter_mut().filter_map(Value::as_object_mut) {
+            order.remove("text_acceptance");
+        }
+    }
+}
+
+#[test]
+fn text_acceptance_remote_inbox_keeps_the_orders_and_normal_review_actions() {
+    let mut page = json!({"board":{"orders":[{"id":"x","text_acceptance":{}},
+        {"id":"y"},{"id":"z","text_acceptance":{"order_version":3}}]},"other":[]});
+    omit_text_acceptance(&mut page);
+    assert_eq!(
+        page,
+        json!({"board":{"orders":[{"id":"x"},{"id":"y"},{"id":"z"}]},"other":[]})
+    );
 }
 
 // No mailbox contents, project metadata or participant IDs on this stream.
@@ -1718,6 +1750,11 @@ async fn work_request(
     AxumPath(project): AxumPath<String>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if request.get("text_acceptance").is_some()
+        && (state.mode != "live-unix" || state.bearer_token.is_some())
+    {
+        return Err(ControlError::Invalid("text_acceptance_local_only".into()).into());
+    }
     if (matches!(
         request["action"].as_str(),
         Some("runtime.preview" | "runtime.batch" | "runtime.forget")
@@ -1772,6 +1809,15 @@ async fn work_request(
             || std::env::var("MPA_PUBLICATION_PREVIEW").as_deref() != Ok("on")
         {
             return Err(ControlError::Invalid("version_evidence_disabled".into()).into());
+        }
+        if request["action"] == "relation.adoption.status" && request.get("wait_ms").is_some() {
+            let mut stop = state.shutdown.clone();
+            let control = require_control(&state)?;
+            let result = tokio::select! {
+                result = control.adoption_status(project, request) => result?,
+                _ = wait_for_shutdown(&mut stop) => return Err(ApiError::Unavailable("shutting_down".into())),
+            };
+            return Ok(Json(with_ok(result)));
         }
     }
     if matches!(

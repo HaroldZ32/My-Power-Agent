@@ -20,6 +20,37 @@ const STAFFING: &str = concat!(
     "Never repeat a refused request."
 );
 
+// Only the assigned Leader receives this hint. An inspection can also be
+// read-only, so the model still determines what the user asked to receive.
+// Never split or rewrite the submitted evidence after the fact.
+pub(super) fn text_delivery(order: &Value) -> &'static str {
+    if order["read_only"] != true
+        || !order["parent"].is_null()
+        || order["require_independent"] == true
+        || [
+            "delivery_plan",
+            "integration",
+            "integration_check",
+            "git_check",
+            "verifying",
+            "resolution",
+        ]
+        .iter()
+        .any(|key| !order[*key].is_null())
+    {
+        return "";
+    }
+    concat!(
+        " The complete result.evidence string is delivered verbatim. ",
+        "When the requested deliverable is finished text, put only that text in result.evidence, ",
+        "ready to copy in the requested form. Verify the whole string before submission. ",
+        "Record internal checks separately in result.plan.verification while planning or in result.handoff. ",
+        "Preserve any requested sources, reasoning and qualifications in the deliverable. ",
+        "An inspection or verification report must still include its supporting evidence and risks. ",
+        "If the result is incomplete or unsafe to use, report the blocker instead of claiming completion."
+    )
+}
+
 pub(super) fn leader_guidance(order: &Value) -> String {
     let review = if order["require_independent"] == true {
         REQUIRED_REVIEW
