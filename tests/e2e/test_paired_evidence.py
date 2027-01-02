@@ -54,6 +54,28 @@ def replay(plan, runs):
 
 
 class Paired(unittest.TestCase):
+    def test_standalone_a_baseline_binds_the_executable_without_a_fictitious_mailbox(self):
+        plan, runs = sample()
+        before = freeze(plan)
+        plan["baseline"].update(standalone=True, commit=None, writer=None)
+        self.assertNotEqual(freeze(plan), before)
+        self.assertEqual(replay(plan, runs), replay(plan, list(reversed(runs))))
+        for override in ({"standalone": 1}, {"standalone": False}, {"writer": 1},
+                         {"commit": "a" * 40}, {"build": None}, {"build": "A" * 64},
+                         {"build": "a" * 40}, {"hosts": 0}):
+            bad = deepcopy(plan)
+            bad["baseline"].update(override)
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                freeze(bad)
+        for group, side in (("A", "candidate"), ("B", "baseline"), ("C", "baseline"), ("D", "baseline")):
+            bad, _ = sample(group)
+            bad[side].update(standalone=True, commit=None, writer=None)
+            with self.subTest(group=group, side=side), self.assertRaises(ValueError):
+                freeze(bad)
+        del plan["baseline"]["standalone"]
+        with self.assertRaises(ValueError):
+            freeze(plan)
+
     def test_cli_freeze_replay_and_closed_schema(self):
         cmd = [sys.executable, "-B", str(Path(__file__).with_name("paired_evidence.py"))]
 

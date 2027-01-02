@@ -17,7 +17,7 @@ python3 -B tests/e2e/paired_evidence.py --digest "$FROZEN_SHA256" < "$LAB/eviden
 | 清单字段 | 约定 |
 |---|---|
 | `format`、`experiment`、`scope`、`frozen_ms` | `paired.v1`、组别、`observed` 实测或 `fault` 故障或 `protocol` 协议、封存时刻（UTC Unix 毫秒）。三类分批 |
-| `baseline`、`candidate` | 各含配置编号 `id`、完整小写提交号 `commit`、安装包 SHA-256 `build`、写入版本 `writer`、宿主版本与实际模型档位 `hosts`、任职 `seats` 和开关 `flags` 引用 |
+| `baseline`、`candidate` | 各含配置编号 `id`、完整小写提交号 `commit`、安装包 SHA-256 `build`、写入版本 `writer`、宿主版本与实际模型档位 `hosts`、任职 `seats` 和开关 `flags` 引用。仅 A 组独立运行且未使用平台的单 Agent 对照可在 `baseline` 加 `standalone=true`。这时 `commit`、`writer` 必须为 `null`，`build` 填实际可执行文件的 SHA-256，保留宿主、独立身份和开关记录 |
 | `tools`、`permissions`、`models`、`quota`、`concurrency`、`unit` | 同等工具、权限、获准模型、额度的引用，并发上限和统一计价单位引用。没有共同计价口径时 `unit` 置空 |
 | 有序数组 `pairs` | 每项含唯一编号 `id`、`kind`（`software` 或 `noncode`）、数据 `data`、独立预期成果和检查法 `oracle`、全批唯一原目标编号数组 `goals`、交替先行侧 `first`（`baseline` 或 `candidate`）、观察窗口 `window_ms`、硬期限 `deadline_ms` 和每侧单次费用上限 `cap`。无硬期限或未设金额上限时相应字段用 `null`。C 另列封存的重要错误编号数组 `seeds`。D 首个目标最紧急，其余为普通目标 |
 

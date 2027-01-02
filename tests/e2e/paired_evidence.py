@@ -53,11 +53,17 @@ def freeze(plan):
     require(plan["unit"] is None or number(plan["unit"], 1))
     for side in SIDES:
         config = plan[side]
-        fields(config, "id commit build writer hosts seats flags")
-        require(all(number(config[k], 1) for k in ("id", "writer", "hosts", "seats", "flags")))
-        for key, sizes in (("commit", (40, 64)), ("build", (64,))):
-            value = config[key]
-            require(type(value) is str and len(value) in sizes and set(value) <= set("0123456789abcdef"))
+        fields(config, "id commit build writer hosts seats flags", "standalone")
+        require(all(number(config[k], 1) for k in ("id", "hosts", "seats", "flags")))
+        if "standalone" in config:
+            # A CLI running on a private copy of the task has no MPA checkout
+            # or mailbox. Its executable digest and host record are mandatory.
+            require(group == "A" and side == "baseline" and config["standalone"] is True)
+            require(config["commit"] is None and config["writer"] is None)
+        else:
+            require(number(config["writer"], 1))
+            require(hex_id(config["commit"], (40, 64)))
+        require(hex_id(config["build"], (64,)))
     pairs = plan["pairs"]
     require(type(pairs) is list and pairs)
     previous = None
@@ -80,6 +86,10 @@ def freeze(plan):
         require(len(pairs) == 6 and all(len(p["goals"]) == 1 for p in pairs))
         require(all(sum(p["kind"] == "software" for p in pairs[:n]) == n // 2 for n in (4, 6)))
     return sha256(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def hex_id(value, sizes):
+    return type(value) is str and len(value) in sizes and set(value) <= set("0123456789abcdef")
 
 
 def union_ms(spans):
