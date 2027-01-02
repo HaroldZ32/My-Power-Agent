@@ -932,3 +932,49 @@ fn writer_63_fences_execution_choices_without_rebuilding_the_project_index() {
         assert_eq!(schema(), before);
     }
 }
+
+#[test]
+fn writer_64_requires_the_complete_retry_ledger_and_rolls_back_with_the_marker() {
+    let f = Fixture::new();
+    let open = || Connection::open(&f.mailbox).unwrap();
+    let marker = |mode| f.report(mode)["databases"][0]["min_writer"].clone();
+    assert_eq!(marker("storage-migrate"), CURRENT_WRITER);
+    previous_writer(&open(), 63);
+    open()
+        .execute_batch(
+            "CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format
+         WHEN new.min_writer=64 BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+        )
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+    assert_eq!(marker("storage-check"), 63);
+    assert!(!open()
+        .prepare("SELECT 1 FROM sqlite_schema WHERE name GLOB 'work_retry_*'")
+        .unwrap()
+        .exists([])
+        .unwrap());
+    open().execute("DROP TRIGGER stop", []).unwrap();
+    for _ in 0..2 {
+        assert_eq!(marker("storage-migrate"), CURRENT_WRITER);
+    }
+    let db = open();
+    db.execute_batch(
+        "INSERT INTO work_retry_limits VALUES('project','root','CNY',200,1,'scope',10);
+         INSERT INTO order_attempts(run,uid,order_id,round,owner,identity,input_version,state,started_ms)
+         VALUES ('r','project','root',1,'61','person',1,'claimed',1);
+         INSERT INTO work_retry_attempts(run,uid,root_id,step_id,input_key,method,phase,created_ms)
+         VALUES ('r','project','root','root',hex(zeroblob(32)),hex(zeroblob(32)),'reserved',1);"
+    ).unwrap();
+    let report = f.report("storage-check");
+    for table in ["work_retry_attempts", "work_retry_limits"] {
+        assert_eq!(report["counts"][table], 1);
+    }
+    db.execute("UPDATE work_retry_attempts SET step_id='other'", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+    db.execute("UPDATE work_retry_attempts SET step_id='root'", [])
+        .unwrap();
+    assert_eq!(marker("storage-migrate"), CURRENT_WRITER);
+    db.execute("DROP INDEX work_retry_step", []).unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}

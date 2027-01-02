@@ -256,6 +256,77 @@ fn v21_faults_are_local_diagnostics_never_approval_to_switch_or_resend() {
 }
 
 #[test]
+fn retry_cost_limit_blocks_only_an_automatic_extra_before_creating_a_run() {
+    let (f, mut s) = setup();
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    let policy = json!({"action":"run.retry_limit","expected_instance":board["instance"],
+        "id":board["orders"][0]["id"],"cap_micros":1000,"currency":"CNY",
+        "version":board["version"],"request_id":mint_random_hex(8).unwrap()});
+    for (k, v) in [
+        ("cap_micros", json!(-1)),
+        ("expected_instance", json!("other")),
+        ("_device", json!("device")),
+        ("currency", json!(null)),
+        ("upper", json!(0)),
+    ] {
+        let mut bad = policy.clone();
+        bad[k] = v;
+        assert!(s
+            .execute_control(ControlCommand::Work(W::User {
+                project: "a".into(),
+                request: bad
+            }))
+            .is_err());
+    }
+    let saved = user(&mut s, "a", policy.clone());
+    assert_eq!(saved["revision"], 1);
+    assert_eq!(saved, user(&mut s, "a", policy));
+    let first = internal(&mut s, W::Next);
+    assert!(first["run"].is_string(), "{first}");
+    internal(&mut s, observation(&first, U::Fault(AttemptFault::Startup)));
+    assert_eq!(
+        complete(&mut s, &first, json!({"error":mint_random_hex(8).unwrap()}))["state"],
+        "READY"
+    );
+    f.db()
+        .execute("UPDATE order_attempts SET retry_ms=1", [])
+        .unwrap();
+    drop(s);
+    let mut s = f.open();
+    let stopped = internal(&mut s, W::Next);
+    assert_eq!(stopped["reason"], "retry_cost_unknown", "{stopped}");
+    assert!(internal(&mut s, W::Next).is_null());
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(board["orders"][0]["state"], "WAITING");
+    assert!(board["orders"][0]["run"].is_null());
+    for table in [
+        "work_runs",
+        "run_environments",
+        "order_attempts",
+        "work_retry_attempts",
+    ] {
+        assert_eq!(
+            f.db()
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "{table}"
+        );
+    }
+    let history = user(&mut s, "a", json!({"action":"run.history"}));
+    let charge = &history["items"][0]["attempt"]["retry"];
+    assert_eq!(charge["extra"], false, "{charge}");
+    assert_eq!(charge["phase"], "unsent");
+    assert_eq!(charge["spent_micros"], 0);
+    assert_eq!(charge["cap_micros"], 1000);
+    write(&mut s, "a", goal());
+    let other = internal(&mut s, W::Next);
+    assert!(other["run"].is_string());
+    assert_ne!(other["order_id"], first["order_id"]);
+}
+
+#[test]
 fn v22_before_send_recovers_with_the_original_order_then_waits_for_the_same_dependency() {
     let (f, mut s) = setup();
     let first = internal(&mut s, W::Next);
@@ -281,6 +352,10 @@ fn v22_before_send_recovers_with_the_original_order_then_waits_for_the_same_depe
     internal(&mut s, W::Recover);
     assert_eq!(finish(&mut s, &second)["state"], "WAITING");
     assert_eq!(state(&f, &second), "waiting");
+    let history = user(&mut s, "a", json!({"action":"run.history"}));
+    assert_eq!(history["items"][0]["attempt"]["retry"]["extra"], false);
+    assert_eq!(history["items"][1]["attempt"]["retry"]["extra"], true);
+    assert_eq!(history["items"][1]["attempt"]["retry"]["spent_micros"], 0);
     let board = user(&mut s, "a", json!({"action":"list"}));
     let root = &board["orders"][0];
     assert_eq!(root["note"], "host_unavailable_review_required");

@@ -213,6 +213,10 @@ pub(super) fn history(db: &Connection, p: &ProjectRecord, req: &Value) -> Result
         "SELECT w.rowid,w.id,w.owner,w.order_id,w.started_ms,w.ended_ms,e.claim,json_remove(e.host,'$._group'),e.session,e.mcp_protocol,
             (SELECT json_object('state',a.state,'started_ms',a.started_ms,
               'heartbeat_ms',a.heartbeat_ms,'progress_ms',a.progress_ms,'waiting_for',a.waiting_for,
+              'retry',json((SELECT json_object('extra',json(CASE WHEN t.predecessor IS NULL THEN 'false' ELSE 'true' END),
+                'phase',t.phase,'reserved_micros',t.reserved_micros,'spent_micros',t.spent_micros,
+                'currency',l.currency,'cap_micros',l.cap_micros) FROM work_retry_attempts t
+                LEFT JOIN work_retry_limits l ON l.uid=t.uid AND l.root_id=t.root_id WHERE t.run=a.run)),
               'last_report_ms',(SELECT i.created_ms FROM work_interactions i
                 WHERE i.run=a.run AND i.kind='progress' ORDER BY i.rowid DESC LIMIT 1),
               'last_active_command_ms',coalesce((SELECT c.observed_ms FROM run_command_activity c WHERE c.run=a.run),

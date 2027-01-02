@@ -245,6 +245,7 @@ pub(super) fn finish(db: &Connection, run: &str, _reply: &Value, order: &mut Ord
         // Old writers could stage a Run without its own attempt row.
         return Ok(());
     };
+    let mut settlement = retries::Outcome::Finished(None);
     let state = match order.state.as_str() {
         "CANCELLED" => "cancelled",
         "FAILED"
@@ -253,6 +254,7 @@ pub(super) fn finish(db: &Connection, run: &str, _reply: &Value, order: &mut Ord
                     || cause.as_deref() == Some(AttemptFault::Shutdown.code())
                     || cause.as_deref() == Some("interrupted_before_send")) =>
         {
+            settlement = retries::Outcome::Unsent;
             let persistent = db
                 .query_row(
                     "SELECT prev.state='interrupted' AND prev.waiting_for IS cur.waiting_for
@@ -286,6 +288,7 @@ pub(super) fn finish(db: &Connection, run: &str, _reply: &Value, order: &mut Ord
             order.state = "WAITING".into();
             order.reconciliation = Some(run.into());
             order.pending = false;
+            settlement = retries::Outcome::Unknown;
             "unknown"
         }
         "FAILED" => "failed",
@@ -310,6 +313,7 @@ pub(super) fn finish(db: &Connection, run: &str, _reply: &Value, order: &mut Ord
             [run],
         )?;
     }
+    retries::settle(db, run, settlement)?;
     dispatch::end(db, run, state)
 }
 
@@ -320,6 +324,7 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
         (SELECT 1 FROM work_runs WHERE id=order_attempts.run AND ended_ms IS NULL)",
         [now_ms()],
     )?;
+    retries::recover(&tx)?;
     // A confirmation is still an intent until output is sealed. Reuse the
     // accepted body only where it needs no filesystem or Git verification.
     // Staged replies and completed transactions are never overwritten.

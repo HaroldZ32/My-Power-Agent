@@ -329,6 +329,7 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> Result<()> {
             | database::STAFFING_SEATS_WRITER
             | database::ASSIGNMENT_WRITER
             | database::PROJECT_WRITER
+            | database::CONSENT_WRITER
     ) {
         return conflict("unexpected_mailbox_writer");
     }
@@ -365,9 +366,18 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> Result<()> {
     }
     // Leave all historical terms, cards and queued turns unchanged. Only
     // new authenticated intake can opt into the combined review protocol.
+    if writer < database::CONSENT_WRITER
+        && tx.execute(
+            "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer=?",
+            params![database::CONSENT_WRITER, database::PROJECT_WRITER],
+        )? != 1
+    {
+        return conflict("unexpected_mailbox_writer");
+    }
+    database::retries::install(&tx)?;
     if tx.execute(
         "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer=?",
-        params![database::CONSENT_WRITER, database::PROJECT_WRITER],
+        params![database::RETRY_WRITER, database::CONSENT_WRITER],
     )? != 1
     {
         return conflict("unexpected_mailbox_writer");
