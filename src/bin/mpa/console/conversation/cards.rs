@@ -19,6 +19,14 @@ pub(in crate::console) fn label(code: &str) -> &str {
         "project_stopped" => tr("New claims paused", "项目已停止领取"),
         "historical_hold" => tr("Old order held for review", "旧工单暂缓"),
         "pending_reconciliation" => tr("Receipt unknown", "原回执待核对"),
+        "required_input_review" => tr(
+            "Check the required publication on this machine",
+            "请在本机复核工单所需的发布版本",
+        ),
+        "rework_required_input" => tr(
+            "Request rework before replacing or removing the required publication",
+            "所需版本已失效，请先退回返工，再换版或解除必要条件",
+        ),
         "write_conflict" => tr("Overlapping writes", "写入范围冲突"),
         "verification_requires_coordination" => {
             tr("Independent reviewer required", "缺少独立验证人")

@@ -569,3 +569,24 @@ fn writer_66_restore_keeps_retired_references_and_never_revives_access() {
         .exists([])
         .unwrap());
 }
+
+#[test]
+fn writer_67_restore_keeps_withdrawn_input_required_across_reopen() {
+    use agent_channel::store::{ControlCommand, Store, WorkCommand};
+    let f = required_input_writer::with_withdrawn_input();
+    let saved = save(&f, &f.root.join("bundle"));
+    let dest = f.root.join("other");
+    let report = ok(&mut restore(&f, &dest, saved["sha256"].as_str().unwrap()));
+    assert_eq!(report["audit"]["counts"]["publication_adoptions"], 1);
+    let copy = target(&dest);
+    for _ in 0..2 {
+        let mut mailbox = Store::open(&copy.mailbox, 16, Default::default()).unwrap();
+        let current=mailbox.execute_control(ControlCommand::Work(WorkCommand::User{
+            project:"app".into(),
+            request:serde_json::json!({"action":"relation.input.get","expected_instance":"app-instance","order_id":"WO-1"}),
+        })).unwrap().value;
+        assert_eq!(current["id"], "PA-x");
+        assert_eq!(current["state"], "requires_review");
+        assert!(current["entry"].is_null());
+    }
+}

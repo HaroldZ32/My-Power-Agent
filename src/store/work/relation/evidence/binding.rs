@@ -117,42 +117,60 @@ pub(super) fn status(db: &Connection, scope: &str, id: &str) -> Result<Value> {
     )
 }
 
-pub(super) fn check(db: &Connection, scope: &str, b: &Board, req: &Value) -> Result<Value> {
-    let id = field(req, "id")?;
-    let saved = db
-        .query_row(
-            "SELECT link,provider,kind,purpose,entry,revision,grant_id,order_id,order_version,
+pub(super) fn saved(db: &Connection, scope: &str, id: &str) -> Result<Value> {
+    db.query_row(
+        "SELECT link,provider,kind,purpose,entry,revision,grant_id,order_id,order_version,
                 step_digest,fields,proof,expires_ms
          FROM publication_adoptions WHERE id=? AND consumer=? AND invalid IS NULL AND expires_ms>?",
-            params![id, scope, now_ms()],
-            |row| {
-                Ok(
-                    json!({"relation":row.get::<_,String>(0)?,"provider":row.get::<_,String>(1)?,
+        params![id, scope, now_ms()],
+        |row| {
+            Ok(
+                json!({"relation":row.get::<_,String>(0)?,"provider":row.get::<_,String>(1)?,
             "kind":row.get::<_,String>(2)?,"purpose":row.get::<_,String>(3)?,
             "entry":row.get::<_,Option<String>>(4)?,"revision":row.get::<_,Option<i64>>(5)?,
             "grant":row.get::<_,Option<String>>(6)?,"order_id":row.get::<_,String>(7)?,
             "order_version":row.get::<_,i64>(8)?,"step":row.get::<_,String>(9)?,
             "fields":stored_json(row.get(10)?)?,"proof":row.get::<_,String>(11)?,
             "expires_ms":row.get::<_,i64>(12)?}),
-                )
-            },
-        )
-        .optional()?
-        .ok_or_else(unavailable)?;
+            )
+        },
+    )
+    .optional()?
+    .ok_or_else(unavailable)
+}
+
+pub(super) fn knowledge_source(saved: &Value) -> Value {
+    json!({"kind":"knowledge","fields":saved["fields"],"id":saved["entry"],
+        "purpose":saved["purpose"],"revision":saved["revision"],"relation":saved["relation"]})
+}
+
+pub(super) fn check(db: &Connection, scope: &str, b: &Board, req: &Value) -> Result<Value> {
+    let id = field(req, "id")?;
+    let saved = saved(db, scope, id)?;
     let order = &b.orders[b.index(field(&saved, "order_id")?).map_err(hidden)?];
+    let required = b.reviewed_binding(order, id)?;
+    let version = if required {
+        json!(order.version)
+    } else {
+        saved["order_version"].clone()
+    };
     let target = json!({"expected_instance":scope,"version":b.version,"order_id":order.id,
-        "order_version":saved["order_version"],"owner":order.owner});
-    let step = step_digest(db, scope, b, &target).map_err(hidden)?;
+        "order_version":version,"owner":order.owner});
+    let step = if required {
+        // Recheck today's authority. The immutable reference and the
+        // separately reviewed semantic step were verified on board load.
+        adoption::step(db, scope, b, &target).map_err(hidden)?;
+        field(&saved, "step")?.to_owned()
+    } else {
+        step_digest(db, scope, b, &target).map_err(hidden)?
+    };
     if saved["step"] != step {
         return Err(unavailable());
     }
     let kind = field(&saved, "kind")?;
     let mut source = json!({"kind":kind,"fields":saved["fields"]});
     if kind == "knowledge" {
-        source["id"] = saved["entry"].clone();
-        for k in ["purpose", "revision", "relation"] {
-            source[k] = saved[k].clone();
-        }
+        source = knowledge_source(&saved);
     } else {
         source["id"] = saved["grant"].clone();
     }

@@ -33,15 +33,20 @@ impl Store {
     ) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
         let me = address::person(&tx, actor)?;
-        let valid:bool=tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work_runs w JOIN run_environments e ON w.id=e.run
+        let current:Option<(String,Option<String>)>=tx.query_row(
+            "SELECT w.project,e.claim->>'required_input_pin' FROM work_runs w JOIN run_environments e ON w.id=e.run
             JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
             JOIN projects p ON p.name=w.project AND p.status IN ('paused','active')
             WHERE w.id=? AND w.owner=? AND e.claim->>'owner_identity'=? AND w.ended_ms IS NULL AND w.result IS NULL
-            AND NOT EXISTS(SELECT 1 FROM meeting_runs WHERE run=w.id))",
-            params![run,actor,me.address.identity],|r|r.get(0))?;
-        if !valid {
+            AND NOT EXISTS(SELECT 1 FROM meeting_runs WHERE run=w.id)",
+            params![run,actor,me.address.identity],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let Some((project, pin)) = current else {
             return conflict("stale_run");
+        };
+        if let Some(pin) = pin {
+            if !relation::required::run_current(&tx, &project, run, &pin)? {
+                return conflict(relation::required::BLOCKED);
+            }
         }
         if op == "direct"
             && matches!(request["action"].as_str(), Some("send" | "ack"))
