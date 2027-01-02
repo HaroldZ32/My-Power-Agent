@@ -378,6 +378,71 @@ fn coordinated_manager_rechecks_each_authority_before_send_and_before_issuance()
 }
 
 #[test]
+fn coordinated_replay_after_member_revision_returns_only_the_original_proposal_receipt() {
+    for withdraw in [true, false] {
+        let (mut s, t, mut args) = example();
+        args["items"][0]["constraints"]["review"] = json!("before_dispatch");
+        let first = register(&mut s, &t, &args, true).unwrap();
+        let original = &first["items"][0];
+        let revised = edit(&mut s, &t, original, withdraw).unwrap();
+        assert_eq!(revised["revision"], 2);
+        let replay = register(&mut s, &t, &args, false).unwrap();
+        assert_eq!(replay["items"], first["items"]);
+        assert_eq!(replay["arrangement"], first["arrangement"]);
+        assert_ne!(replay["call_id"], first["call_id"]);
+        assert_eq!(count(&s, "SELECT count(*) FROM arrangement_revisions"), 1);
+        assert_eq!(count(&s, "SELECT count(*) FROM assignment_revisions"), 3);
+        assert_eq!(count(&s, "SELECT count(*) FROM dispatch_call_items"), 2);
+        assert_eq!(orders(&s), 0);
+        verify(&s);
+    }
+}
+
+#[test]
+fn coordinated_approved_direct_replacement_does_not_block_the_live_manager_sibling() {
+    let (mut s, t, args) = example();
+    let (receipt, batch) = ready_pair(&mut s, &t, &args);
+    phase(&mut s, "send", &batch).unwrap();
+    let later = next(&mut s, &t);
+    let replaced = &receipt["items"][0];
+    let mut q = dispatch_v2::tool(
+        &later,
+        &json!({"item":1,"assignment_ref":replaced["assignment_ref"],
+        "expected_revision":1,"changes":{"constraints":{"route":"leader","override_source":later["request_id"],"override_manager":true}}}),
+    );
+    q["tool"] = json!("assignment_revise");
+    let updated = s.secretary(&q).unwrap().value;
+    let consent = direct_card(&mut s, &updated);
+    assert!(s.secretary(&direct_consent(&consent)).unwrap().value["goal"].is_string());
+    assert_eq!(orders(&s), 1);
+    assert_eq!(phase(&mut s, "live", &batch).unwrap()["valid"], true);
+    let reply = tool(&mut s, &batch, "manager_submit", &decision(&batch)).unwrap();
+    for item in reply["items"].as_array().unwrap() {
+        assert_eq!(
+            item["recorded"],
+            item["operation_id"] != replaced["operation_id"]
+        );
+    }
+    let active = batch["tickets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["operation_id"] == receipt["items"][1]["operation_id"])
+        .unwrap();
+    phase(&mut s, "finish", active).unwrap();
+    advance(&mut s);
+    assert_eq!(orders(&s), 2);
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM order_dispatch WHERE constraints_json->>'assignment_revision'=2"
+        ),
+        1
+    );
+    verify(&s);
+}
+
+#[test]
 fn coordinated_manager_original_reply_cannot_issue_a_replacement_or_lose_the_other_item() {
     for withdraw in [true, false] {
         let (mut s, t, args) = example();

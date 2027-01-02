@@ -77,8 +77,8 @@ fn cancelled(db: &Connection, ticket: &Value) -> Result<bool> {
     let attempt = field(ticket, "attempt")?;
     let (uid, state, limits) = db
         .query_row(
-            "SELECT d.uid,t.state,CASE WHEN d.attempt=t.attempt THEN i.constraints_json
-             ELSE t.receipt->'prior_constraints' END
+            "SELECT d.uid,t.state,coalesce(t.receipt->'prior_constraints',
+                   CASE WHEN d.attempt=t.attempt THEN i.constraints_json END)
          FROM dispatch_attempts t JOIN dispatch_actions d USING(action,operation)
          JOIN dispatch_items i USING(uid,source,slot)
          WHERE t.action='manager' AND t.operation=? AND t.attempt=?

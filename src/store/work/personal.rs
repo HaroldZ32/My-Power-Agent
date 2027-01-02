@@ -1117,6 +1117,11 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
                 turn["assignments"] = page;
                 if turn["arrangement_format"] == 1
                     && turn["resume_id"].is_null()
+                    && turn["parent_turn"].is_null()
+                    && turn["review_required"] != true
+                    && !turn["review_sources"]
+                        .as_array()
+                        .is_some_and(|s| !s.is_empty())
                     && arrangements_enabled()
                 {
                     turn["assignments"]["arrangement_format"] = json!(1);
