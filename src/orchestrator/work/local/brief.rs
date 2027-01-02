@@ -187,7 +187,10 @@ pub(super) fn planning(order: &Value) -> &'static str {
     }
 }
 
-pub(super) const INPUT_LOCATIONS: &str = "When placement depends on existing files, inspect your fixed input with project_candidate action tree without order_id. Follow data.next as offset with the returned version. For a child's tree use its order_id and version. If placement remains ambiguous or conflicts with a write limit, ask before writing. Never widen the grant.";
+pub(super) const INPUT_LOCATIONS: &str = concat!(
+    "Inspect authorized project inputs with project_candidate action tree then file with path. Omit order_id for your fixed input. Follow data.next as offset with the returned version. For a child's tree use its order_id and version. Check existing locations before choosing placement. If placement remains ambiguous or conflicts with a write limit, ask before writing. Never widen the grant. ",
+    "meeting.open is for discussion. Meeting sessions have no file tools. Gather evidence in work sessions first. Assign required separate inspections to eligible members when delegation is allowed. Honor order.meeting_first before delegating. Prepare the decision with only facts authorized for all participants. Afterward check order.decisions and carry out its conditions in the original order. A meeting cannot replace required inspections or justify asking the user to repost available material."
+);
 
 pub(super) const VERIFY_LOCATIONS: &str = " Check full project-relative paths against the requested placement and actual input layout. Report misplaced outputs as failures.";
 
