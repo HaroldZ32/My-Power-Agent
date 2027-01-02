@@ -23,6 +23,7 @@ fn guidance(code: &str) -> Option<&'static str> {
         "invalid_batch_continuation" => "Use continue only for a wait that adds work without an integration request or options.",
         "invalid_integration_request" => "Check the active integration. A new result.integrate belongs on wait without integration_id.",
         "invalid_integration_selection" => "Select the implementation child IDs in result.integrate.orders.",
+        "misplaced_integration_field" => INTEGRATION_FIELD_GUIDANCE,
         _ => return None,
     })
 }
@@ -44,6 +45,7 @@ impl ControlPlaneHandle {
             || (reply.get("plan").is_none()
                 && job["order"]["planning"] != true
                 && reply.get("integrate").is_none()
+                && reply.get("integration").is_none()
                 && reply.get("continue").is_none())
         {
             return None;
@@ -82,6 +84,7 @@ mod tests {
             "invalid_batch_continuation",
             "invalid_integration_request",
             "invalid_integration_selection",
+            "misplaced_integration_field",
         ] {
             assert!(guidance(code).is_some(), "{code}");
         }
