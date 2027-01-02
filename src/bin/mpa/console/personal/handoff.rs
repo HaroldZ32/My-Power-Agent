@@ -109,15 +109,31 @@ fn label(kind: &str) -> &'static str {
 }
 
 fn version_matches(scope: &Value, goal: &Value) -> bool {
-    goal["version"].is_u64()
-        && scope
-            .get("order_version")
-            .is_none_or(|v| v.is_u64() && *v == goal["version"])
+    match scope.get("order_version") {
+        Some(v) => v.is_u64() && *v == goal["version"],
+        None => goal.get("version").is_none_or(Value::is_u64),
+    }
+}
+
+fn order_link(project: &str, scope: &Value, goal: &Value) -> Value {
+    let mut link = json!({"view":"activity","kind":"order","id":goal["id"],
+        "project":project,"instance":scope["instance"]});
+    if let Some(version) = goal["version"].as_u64() {
+        link["order_version"] = json!(version);
+    }
+    link
 }
 
 #[test]
 fn tray_handoff_rejects_malformed_or_outdated_versions() {
     let goal = json!({"version":7});
+    let old = json!({"id":mint_random_hex(12).unwrap()});
+    let scope = json!({"instance":mint_random_hex(16).unwrap()});
+    assert!(version_matches(&scope, &old));
+    assert!(!version_matches(&json!({"order_version":7}), &old));
+    assert!(order_link("p", &scope, &old).get("order_version").is_none());
+    assert_eq!(order_link("p", &scope, &goal)["order_version"], 7);
+    assert!(!version_matches(&scope, &json!({"version":"7"})));
     assert!(version_matches(&json!({}), &goal));
     assert!(version_matches(&json!({"order_version":7}), &goal));
     for value in [json!(null), json!("7"), json!(8), json!(-1)] {
@@ -303,7 +319,7 @@ impl App {
         }
         let Some(review) = promotion::Review::new(&board, goal) else {
             // Non-versioned goals and other decision types use the normal inbox.
-            let req = json!({"view":"activity","kind":"order","id":goal["id"],"order_version":goal["version"],"project":project,"instance":scope["instance"]});
+            let req = order_link(project, &scope, goal);
             return self.project_decisions(client, &req.to_string()).await;
         };
         let mut request = review.request(tr("Accepted after review", "已核对并验收"));
