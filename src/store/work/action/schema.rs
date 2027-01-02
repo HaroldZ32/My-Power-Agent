@@ -19,6 +19,20 @@ fn closed(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object","additionalProperties":false,"properties":properties,"required":required})
 }
 
+impl WorkKind {
+    pub(crate) const GUIDANCE: &str = concat!(
+        "Use work_kind=change to create or modify project files. A new file for direct use requires change even in an empty project. ",
+        "Preserve the file itself as the deliverable. Use work_kind=read_only for work without file writes, including results delivered entirely in a reply. ",
+        "Honor explicit read-only limits and clarify conflicts. Neither choice grants extra access or export rights."
+    );
+
+    pub(crate) fn field_schema() -> Value {
+        let mut field = Self::schema();
+        field["description"] = json!(Self::GUIDANCE);
+        field
+    }
+}
+
 fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
     let mut dep = closed(
         json!({"operation_id":reference(),"item":number(),"receipt":Receipt::schema()}),
@@ -37,7 +51,7 @@ fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
     scope["description"] = json!("Limits on writes only. For read_only omit and preserve inspection limits in outcome. Restricted requires allow or exclude. Each path refers to one project-relative subtree. Placement belongs in outcome. Clarify ambiguous limits before dispatch. Never add guessed alternatives. Exclusions are inherited.");
     let mut properties = json!({
         "item":number(),"after":{"type":["array","null"],"items":dep},
-        "outcome":text(),"work_kind":WorkKind::schema(),
+        "outcome":text(),"work_kind":WorkKind::field_schema(),
         "review":Review::schema(),"dispatch":Dispatch::schema(),"route":Route::schema(),
         "assignee_ref":reference(),"meeting_when":MeetingWhen::schema(),
         "reserve_decision":{"type":"boolean"},"delivery":Delivery::schema(),
@@ -47,7 +61,6 @@ fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
     properties["after"]["description"] =
         json!("Prerequisite receipts from registered operations or items in this batch. Without a dependency, separate orders can run concurrently.");
     properties["outcome"]["description"] = json!("Only the requested result for this item.");
-    properties["work_kind"]["description"] = json!("read_only requests a report or investigation without edits. change requests modifications and uses write_scope for explicit write limits.");
     properties["dispatch"]["default"] = json!(Dispatch::Execute);
     properties["route"]["default"] = json!(Route::Appointed);
     properties["route"]["description"] = json!("Use appointed by default. Select leader only when the human explicitly requests direct dispatch.");
@@ -150,7 +163,7 @@ pub fn order_schema(entry: Entry<'_>) -> Value {
         "item":number(),"review":Review::schema(),"project_ref":reference(),"parent":reference(),"parent_version":number(),
         "assignee_ref":reference(),"order_id":reference(),"revision":number(),"board_version":number(),
         "position":number(),"priority":{"type":"integer","minimum":0,"maximum":100},
-        "outcome":text(),"scope":text(),"acceptance":text(),"work_kind":WorkKind::schema(),
+        "outcome":text(),"scope":text(),"acceptance":text(),"work_kind":WorkKind::field_schema(),
         "write_scope":closed(json!({"mode":{"enum":["restricted","unrestricted"]},"allow":{"type":"array","items":reference()}}),&["mode"])});
     if let Entry::Bound(uid) = entry {
         if !uid.is_empty() {

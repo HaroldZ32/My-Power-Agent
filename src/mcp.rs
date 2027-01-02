@@ -2082,6 +2082,42 @@ mod tests {
     }
 
     #[test]
+    fn work_kind_discovery_agrees_for_intake_revisions_and_direct_dispatch() {
+        use agent_channel::store::action::{create_schema, Entry};
+        let kind = &create_schema(Entry::Api(""), false)["properties"]["work_kind"];
+        assert_eq!(kind["enum"], json!(["read_only", "change"]));
+        assert!(kind.get("default").is_none());
+        assert!(kind["description"].is_string());
+        for (role, protocol) in [
+            ("personal_secretary", "2"),
+            ("direct_manager", "2"),
+            ("personal_dispatch", "2-bound"),
+        ] {
+            let mut tools = agent_channel::store::personal_chat_tools(role, true, true);
+            let goal = tools.iter().find(|t| t["name"] == "chat_goal").unwrap();
+            assert_eq!(&goal["inputSchema"]["properties"]["work_kind"], kind);
+            configure_personal_v2(&mut tools, role, protocol, true);
+            let fields = |name: &str| {
+                &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"]["properties"]
+            };
+            let goal = fields("chat_goal");
+            assert_eq!(&goal["work_kind"], kind);
+            assert_eq!(&goal["items"]["items"]["properties"]["work_kind"], kind);
+            assert_eq!(&fields("chat_order")["work_kind"], kind);
+            if role == "personal_secretary" {
+                let create = fields("assignment_create");
+                for item in [
+                    create,
+                    &create["items"]["items"]["properties"],
+                    &fields("assignment_revise")["changes"]["properties"],
+                ] {
+                    assert_eq!(&item["constraints"]["properties"]["work_kind"], kind);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn v2_bound_leader_uses_member_refs_without_another_project_selection() {
         let role = "personal_dispatch";
         let mut list = tools_for_env(Some(role), true, true, true, false, false, false);
