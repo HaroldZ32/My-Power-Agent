@@ -65,8 +65,16 @@ fn v20_many_distinct_checkpoints_and_no_stale_tool_or_heartbeat_after_completion
             "recorded"
         );
     }
+    assert!(internal(&mut s, observation(&job, U::Probe(false))).is_null());
+    for n in 0..259 {
+        internal(
+            &mut s,
+            observation(&job, U::Evidence(format!("sample-{n}"))),
+        );
+    }
     let key = internal(&mut s, observation(&job, U::Probe(false)));
     assert!(key.is_string());
+    internal(&mut s, observation(&job, U::Evidence("sample-1".into())));
     progress(&mut s, &job, 260, " batch     1 ").unwrap();
     assert_eq!(internal(&mut s, observation(&job, U::Probe(false))), key);
     assert!(internal(&mut s, W::Next).is_null());
@@ -76,6 +84,9 @@ fn v20_many_distinct_checkpoints_and_no_stale_tool_or_heartbeat_after_completion
         json!({"action":"run.history","run":job["run"]}),
     );
     assert_eq!(report["items"][0]["attempt"]["state"], "running");
+    assert_eq!(report["items"][0]["attempt"]["checkpoint_kind"], "tool");
+    assert!(report["items"][0]["attempt"]["last_report_ms"].is_i64());
+    assert!(!report.to_string().contains("batch 1"));
     assert!(!report.to_string().contains("host_group"));
     complete(
         &mut s,
@@ -118,8 +129,67 @@ fn v20_active_command_diagnostics_do_not_advance_or_terminate_the_order() {
     assert!(before["progress_ms"].is_null() && before["ended_ms"].is_null());
     assert!(internal(&mut s, W::Next).is_null());
     progress(&mut s, &job, 1, "verified test group completed").unwrap();
+    let reported = health(&mut s);
+    assert_eq!(reported["diagnostic"], before["diagnostic"]);
+    assert!(reported["progress_ms"].is_null());
+    assert!(reported["last_report_ms"].is_i64());
+    assert_eq!(reported["last_active_command_ms"], before["heartbeat_ms"]);
+    internal(&mut s, observation(&job, U::Evidence("native-test".into())));
     let after = health(&mut s);
     assert!(after["diagnostic"].is_null() && after["progress_ms"].is_i64());
+}
+
+#[test]
+fn active_command_observation_survives_an_idle_probe_and_reopen() {
+    for host in [true, false] {
+        retained_command_observation(host);
+    }
+}
+
+fn retained_command_observation(host: bool) {
+    let (f, mut s) = setup();
+    let job = internal(&mut s, W::Next);
+    sent(&mut s, &job);
+    internal(&mut s, observation(&job, U::Connected(Some(23456))));
+    let db = f.db();
+    let run = job["run"].as_str().unwrap();
+    if host {
+        assert_eq!(
+            db.execute(
+                "UPDATE run_environments SET host=json_object('managed_process',1) WHERE run=?",
+                [run]
+            )
+            .unwrap(),
+            1
+        );
+    }
+    // Fix only the first probe's observed heartbeat. The second must use
+    // a distinct value, even if both probes run in the same millisecond.
+    db.execute_batch(
+        "CREATE TRIGGER fixed_heartbeat AFTER UPDATE OF heartbeat_ms ON order_attempts
+        WHEN NEW.heartbeat_ms != 42 BEGIN
+            UPDATE order_attempts SET heartbeat_ms=42 WHERE run=NEW.run;
+        END;",
+    )
+    .unwrap();
+    let history =
+        |s: &mut Store| user(s, "a", json!({"action":"run.history","run":run}))["items"][0].clone();
+    internal(&mut s, observation(&job, U::Probe(true)));
+    db.execute_batch("DROP TRIGGER fixed_heartbeat;").unwrap();
+    let busy = history(&mut s);
+    assert_eq!(busy["attempt"]["waiting_for"], "active_command");
+    assert_eq!(busy["attempt"]["heartbeat_ms"], 42);
+    assert_eq!(busy["attempt"]["last_active_command_ms"], 42);
+    internal(&mut s, observation(&job, U::Probe(false)));
+    drop(s);
+    let idle = history(&mut f.open());
+    assert!(idle["attempt"]["waiting_for"].is_null());
+    assert!(idle["attempt"]["heartbeat_ms"].as_i64().unwrap() > 42);
+    assert_eq!(idle["host"].is_object(), host);
+    assert_eq!(busy["host"], idle["host"]);
+    assert!(idle["host"].get("last_active_command_ms").is_none());
+    assert_eq!(idle["attempt"]["last_active_command_ms"], 42);
+    assert!(idle["attempt"]["progress_ms"].is_null());
 }
 
 #[test]

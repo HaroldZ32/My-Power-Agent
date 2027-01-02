@@ -507,7 +507,7 @@ impl ControlPlaneHandle {
                     .await
                     .unwrap_or_else(|e| json!({"ok":false,"error":e}))
             }
-            Some("project_candidate") => match self.inspect_candidate(job, r).await {
+            Some("project_candidate") => match self.read_candidate(job, r).await {
                 Ok(v) => v,
                 Err(e) => json!({"ok":false,"error":e}),
             },
