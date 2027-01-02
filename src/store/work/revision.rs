@@ -22,6 +22,7 @@ pub(super) fn source(db: &Connection, uid: &str, b: &Board, root: &Order) -> Res
     let mut active = b.orders.iter().filter(|o| {
         o.parent.as_ref() == Some(&root.id)
             && o.state != "CANCELLED"
+            && !o.write_paths.is_empty()
             && o.integration_check.is_none()
     });
     let Some(child) = active.next() else {
@@ -33,7 +34,6 @@ pub(super) fn source(db: &Connection, uid: &str, b: &Board, root: &Order) -> Res
         || !child.owner_verified
         || !b.seats.contains_key(&child.owner)
         || b.leader(&child.owner)
-        || child.write_paths.is_empty()
         || child.delivery_run.is_none()
         || child.snapshot_id.is_none()
         || !child.issues.is_empty()
@@ -48,9 +48,12 @@ pub(super) fn source(db: &Connection, uid: &str, b: &Board, root: &Order) -> Res
     // Neither a recycled numeric ID nor another project incarnation
     // authorizes the old output. Require both original appointments as
     // well as the exact formal baseline and the selected child version.
+    // A child notification may bump the running root's version. Check the
+    // final decision saved with the submission, never an offset from claim.
     let proved: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM snapshot_runs s
          JOIN work_runs w ON w.id=s.run
+         JOIN work_captures f ON f.run=s.run
          JOIN snapshot_compositions c ON c.uid=s.uid AND c.id=w.result->>'integration_id'
          JOIN snapshot_projects p ON p.uid=s.uid AND p.head=c.plan->>'baseline'
              AND p.revision=c.plan->>'revision'
@@ -62,7 +65,8 @@ pub(super) fn source(db: &Connection, uid: &str, b: &Board, root: &Order) -> Res
          JOIN person_profiles h ON h.agent=? AND h.identity=m.claim->>'owner_identity'
          WHERE s.uid=? AND s.run=? AND s.output=? AND s.phase IN ('finished','cleaned')
          AND w.order_id=? AND w.owner=? AND w.ended_ms IS NOT NULL AND w.result->>'action'='submit'
-         AND s.claim->>'order_version'+1=? AND s.claim->>'input'=c.output
+         AND f.final->>'state'='SUBMITTED' AND f.final->>'snapshot_id'=s.output
+         AND f.final->>'order_version'=? AND s.claim->>'input'=c.output
          AND e.claim->>'appointment'=? AND m.claim->>'appointment'=?
          AND c.plan->>'kind'='goal' AND c.plan->>'target'=w.order_id AND c.plan->>'leader'=w.owner
          AND json_array_length(c.plan,'$.members')=1
