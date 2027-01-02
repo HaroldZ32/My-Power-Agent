@@ -973,7 +973,11 @@ pub(in crate::store::work::personal) fn tool_inner(
             return conflict("assignment_secretary_required");
         }
         let result = if call.tool == "assignment_read" {
-            assignment::host_page(tx, field(&t["to"], "identity")?, args)?
+            let mut page = assignment::host_page(tx, field(&t["to"], "identity")?, args)?;
+            if arrangements_enabled && t["arrangement_format"] == 1 && t["resume_id"].is_null() {
+                assignment::coordinated::offer(tx, t, &mut page)?;
+            }
+            page
         } else {
             let source = (call.tool == "assignment_create")
                 .then(|| source(tx, &origin))
