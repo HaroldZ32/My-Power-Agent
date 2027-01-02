@@ -153,6 +153,44 @@ fn joint_leader_review_rejects_changed_assignments_claims_and_missing_delivery_b
 }
 
 #[test]
+fn joint_leader_review_survives_a_sibling_wake_after_open_or_confirmation() -> Result<()> {
+    let _enabled = testing();
+    for after_confirm in [false, true] {
+        let (mut review, _manager) = delivered(true, true)?;
+        let reference = review.inspect()?;
+        let mut reply = review.acceptance()?;
+        reply["actions"][0]["review_ref"] = reference.clone();
+        if after_confirm {
+            let confirm = review.preview(&reply)?;
+            assert_eq!(review.confirm(confirm)?["status"], "accepted");
+            review.stage(reply)?;
+        }
+        let (project, mut board) = active(&review.store.db, &review.context.uid)?;
+        let root = board.index(&review.context.root_id)?;
+        let version = board.orders[root].version;
+        board.wake_parent(&review.context.root_id);
+        assert!(board.orders[root].pending);
+        assert_eq!(board.orders[root].version, version + 1);
+        board.save(&review.store.db, &project.name)?;
+        if after_confirm {
+            let done = review.finish()?;
+            assert!(done.get("error").is_none(), "{done}");
+            review.check_state(true)?;
+        } else {
+            assert_eq!(review.inspect()?, reference);
+            review.accept(reference)?;
+        }
+        let accepted_at: u64 = review.store.db.query_row(
+            "SELECT review->>'version' FROM joint_member_grants WHERE run=?",
+            [&review.member_run],
+            |row| row.get(0),
+        )?;
+        assert_eq!(accepted_at, version + 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn joint_leader_review_rechecks_expiry_at_open_and_final_acceptance() -> Result<()> {
     let _enabled = testing();
     let (mut review, _manager) = delivered(true, true)?;

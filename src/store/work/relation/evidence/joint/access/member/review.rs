@@ -272,7 +272,9 @@ fn checked(
             delivery,
             reviewed,
             root.id,
-            root.version,
+            // Sibling notifications advance the live parent after inspection.
+            // check_claim has validated this run's immutable input version.
+            leader.row["claim"]["order_version"],
             run,
             leader.digest,
             projection
