@@ -661,6 +661,7 @@ impl ControlPlaneHandle {
                     }
                     let busy=commands.busy(host.pid()).await;
                     if busy {window.active_command();}
+                    window.model_activity(host.last_model_activity(run));
                     let Ok(checkpoint)=self.observe_attempt(run,AttemptUpdate::Probe(busy)).await else{
                         return Err(self.attempt_failure(run,AttemptFault::Probe).await);
                     };

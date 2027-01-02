@@ -46,6 +46,7 @@ impl WorkLease {
 pub(super) struct Window {
     probe: Instant,
     stall: Instant,
+    model_limit: Instant,
     checkpoint: Option<String>,
 }
 
@@ -55,6 +56,7 @@ impl Window {
         Self {
             probe: now + PROBE_AFTER,
             stall: now + STALL_AFTER,
+            model_limit: now + 2 * STALL_AFTER,
             checkpoint: None,
         }
     }
@@ -71,10 +73,24 @@ impl Window {
     pub(super) fn due(&self) -> Instant {
         self.probe.min(self.stall)
     }
+    // A model can spend the entire initial window on one inference, before
+    // any tool runs. A recent streamed delta buys at most one probe from
+    // its own timestamp, with one extra stall window in total. A live
+    // socket, a repeated sample or a stream that never ends cannot reset
+    // the hard limit. Only a new checkpoint below can do that.
+    pub(super) fn model_activity(&mut self, observed: Option<Instant>) {
+        let now = Instant::now();
+        if self.stall <= now && now < self.model_limit {
+            if let Some(at) = observed.filter(|at| *at <= now) {
+                self.stall = self.stall.max((at + PROBE_AFTER).min(self.model_limit));
+            }
+        }
+    }
     pub(super) fn checked(&mut self, checkpoint: Option<&str>) -> Result<(), AttemptFault> {
         let now = Instant::now();
         if let Some(key) = checkpoint.filter(|k| Some(*k) != self.checkpoint.as_deref()) {
             self.stall = now + STALL_AFTER;
+            self.model_limit = self.stall + STALL_AFTER;
             self.checkpoint = Some(key.to_owned());
         }
         self.probe = now + PROBE_AFTER;
@@ -143,6 +159,65 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tokio::time::advance;
+
+    #[tokio::test(start_paused = true)]
+    async fn active_generation_is_bounded_and_never_creates_a_checkpoint() {
+        let mut w = Window::new();
+        let start = Instant::now();
+        let lease = WorkLease::new(json!({"run":"streaming"}));
+        loop {
+            tokio::time::sleep_until(w.due()).await;
+            w.model_activity(Some(Instant::now()));
+            let checked = w.checked(None);
+            assert!(w.checkpoint.is_none());
+            if start.elapsed() >= STALL_AFTER * 2 {
+                assert_eq!(start.elapsed(), STALL_AFTER * 2);
+                assert!(matches!(checked, Err(AttemptFault::Silent)));
+                break;
+            }
+            checked.unwrap();
+            lease.renew().unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stale_model_sample_cannot_purchase_another_probe() {
+        let mut w = Window::new();
+        advance(STALL_AFTER).await;
+        for sample in [
+            None,
+            Some(Instant::now() - PROBE_AFTER),
+            Some(Instant::now() + PROBE_AFTER),
+        ] {
+            w.model_activity(sample);
+            assert!(matches!(w.checked(None), Err(AttemptFault::Silent)));
+        }
+        let sample = Instant::now() - Duration::from_secs(3);
+        w.model_activity(Some(sample));
+        w.checked(None).unwrap();
+        assert_eq!(w.due(), sample + PROBE_AFTER);
+        tokio::time::sleep_until(w.due()).await;
+        w.model_activity(Some(sample));
+        assert!(matches!(w.checked(None), Err(AttemptFault::Silent)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_new_evidence_replenishes_the_model_allowance() {
+        let mut w = Window::new();
+        w.checked(Some("one")).unwrap();
+        let limit = w.model_limit;
+        advance(STALL_AFTER).await;
+        w.model_activity(Some(Instant::now()));
+        w.checked(Some("one")).unwrap();
+        assert_eq!(w.model_limit, limit);
+        w.checked(Some("two")).unwrap();
+        assert_eq!(w.model_limit, limit + STALL_AFTER);
+        advance(2 * STALL_AFTER).await;
+        w.active_command();
+        w.model_activity(Some(Instant::now()));
+        w.checked(Some("two")).unwrap();
+        assert_eq!(w.due(), Instant::now() + PROBE_AFTER);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn v20_long_reasoning_and_tests_renew_only_the_current_live_credential() {

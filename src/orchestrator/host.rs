@@ -409,6 +409,11 @@ pub trait HarnessHost: Send + Sync {
     fn runtime_probe(&self) -> Option<&super::environment::RunProbe> {
         None
     }
+    /// Local observation of model generation for this live session only.
+    /// It conveys no work checkpoint or permission to renew a lease.
+    fn last_model_activity(&self, _session_id: &str) -> Option<tokio::time::Instant> {
+        None
+    }
     fn start_host<'a>(&'a self, config: &'a HostConfig) -> HostFuture<'a, HostStartInfo>;
     fn start_session<'a>(&'a self, spec: &'a SessionSpec) -> HostFuture<'a, SessionStartInfo>;
     fn resume_session<'a>(
