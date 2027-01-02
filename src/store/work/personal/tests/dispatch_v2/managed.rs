@@ -34,6 +34,72 @@ fn staged_dispatch(valid: bool) -> (Store, Value, Value, String) {
 }
 
 #[test]
+fn effective_waits_dispatch_tracks_submission_and_acceptance_only_until_issuance() {
+    use crate::store::work::effective_waits::{isolated, Check, Point, Wait};
+    isolated(true, || {
+        let (mut s, _, first, run) = staged_dispatch(true);
+        let uid = knowledge::uid(&s.db, "delta").unwrap();
+        let root = Point::order(&uid, first["items"][0]["goal"].as_str().unwrap());
+        let reverse = |item: usize| {
+            Wait(
+                root.clone(),
+                Point::step(
+                    &uid,
+                    "dispatch",
+                    first["items"][item]["operation_id"].as_str().unwrap(),
+                ),
+            )
+        };
+        let tx = s.db.transaction().unwrap();
+        for item in [1, 2] {
+            assert!(Check::new(&tx).cyclic(&[reverse(item)]).unwrap());
+        }
+        tx.commit().unwrap();
+        let end = s.work_control(WorkCommand::Finish { run }).unwrap();
+        assert_eq!(end.value["state"], "SUBMITTED");
+        assert_eq!(count(&s.db, "order_dispatch"), 2);
+        let tx = s.db.transaction().unwrap();
+        assert!(!Check::new(&tx).cyclic(&[reverse(1)]).unwrap());
+        assert!(Check::new(&tx).cyclic(&[reverse(2)]).unwrap());
+    });
+}
+
+#[test]
+fn effective_waits_detects_reverse_item_and_operation_bindings_without_issues() {
+    use crate::store::work::effective_waits::{check_dispatch, isolated};
+    isolated(true, || {
+        let (mut s, _, first, _) = staged_dispatch(true);
+        let second = first["items"][1]["operation_id"].as_str().unwrap();
+        let third = first["items"][2]["operation_id"].as_str().unwrap();
+        let tx = s.db.transaction().unwrap();
+        // Stage the same two already bound slots as a restoration would
+        // see them. Test both spellings without editing the durable ledger.
+        let stage = |op: &str, edge: Value| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE dispatch_items SET constraints_json=
+                json_set(constraints_json,'$.create.after',json(?)) WHERE evidence=?",
+                    params![json!([edge]).to_string(), op]
+                )
+                .unwrap(),
+                1
+            );
+        };
+        stage(second, json!({"item":3,"receipt":"submitted"}));
+        check_dispatch(&tx, second).unwrap();
+        stage(third, json!({"operation_id":second,"receipt":"accepted"}));
+        assert_eq!(
+            check_dispatch(&tx, third).unwrap_err().code(),
+            "circular_wait"
+        );
+        stage(third, json!({"operation_id":second,"receipt":"approved"}));
+        check_dispatch(&tx, second).unwrap();
+        tx.rollback().unwrap();
+        assert_eq!(count(&s.db, "order_dispatch"), 1);
+    });
+}
+
+#[test]
 fn dispatch_v2_managed_completion_and_acceptance_release_only_their_dependents() {
     for recover in [false, true] {
         let (mut s, req, first, run) = staged_dispatch(true);

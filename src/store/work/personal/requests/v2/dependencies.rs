@@ -72,6 +72,7 @@ fn resume(
     saved: &Value,
 ) -> Result<Option<ControlOutcome>> {
     let spec: Create = decode(saved["create"].to_string())?;
+    effective_waits::check_dispatch(tx, op)?;
     if !ready(tx, source, &spec.after)? {
         return Ok(None);
     }
@@ -162,6 +163,7 @@ pub(super) fn approve(
         return conflict("dispatch_item_changed");
     }
     // The prerequisite may have been returned for rework during review.
+    effective_waits::check_dispatch(tx, op)?;
     let mut out = if ready(tx, &source, &spec.after)? {
         start(tx, &source, op, limits, &spec)?
     } else {
