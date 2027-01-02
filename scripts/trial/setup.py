@@ -28,8 +28,8 @@ OFFICE = dict(profile_id="studio-dsh", revision=1)
 PI = dict(harness="pi", model="zai-coding-cn/glm-5.3-flash", effort="low")
 DSH = dict(harness="dsh", model="deepseek-official/deepseek-v4-flash", effort="high")
 TEAMS = {
-    "pi": (WORKER, "Pi · 项目团队", PI),
-    "dsh": (OFFICE, "DSH · 秘书、总经理和项目团队", DSH),
+    "pi": (WORKER, "Pi · 项目团队"),
+    "dsh": (OFFICE, "DSH · 秘书、总经理和项目团队"),
 }
 LABEL = "mpa-try configuration"
 CLOCK = time.monotonic()
@@ -52,7 +52,9 @@ def verify_path(p, mode=None, kind=stat.S_ISDIR):
 
 
 class Office:
-    def __init__(self, home, team):
+    def __init__(self, home, team, dsh_effort):
+        check(dsh_effort == "high" or (dsh_effort == "low" and team in ("dsh", "dsh-fast")),
+              "--dsh-effort low requires --team dsh or dsh-fast")
         check(home.is_absolute() and home != Path("/") and home == home.resolve(strict=True),
               "--home must be a canonical absolute path")
         self.fast_path = team == "dsh-fast"
@@ -60,10 +62,12 @@ class Office:
         if self.fast_path:
             team = "dsh"
         self.team = team
-        self.worker, _, model = TEAMS[team]
+        self.dsh = dict(DSH, effort=dsh_effort)
+        self.worker, name = TEAMS[team]
+        model = PI if team == "pi" else self.dsh
         self.seat = {**model, **self.worker}
-        self.profiles = [(OFFICE, "DSH · 秘书及总经理", DSH)] if team == "pi" else []
-        self.profiles.append(TEAMS[team])
+        self.profiles = [(OFFICE, "DSH · 秘书及总经理", self.dsh)] if team == "pi" else []
+        self.profiles.append((self.worker, name, model))
         self.base = base = home / ".mpa-try"
         self.entry = base / "mpa-try"
         self.source = base / PROJECT
@@ -223,6 +227,8 @@ class Office:
         uid = self.create_empty_project()
         self.configure_models(empty["version"], uid)
         proof = self.form_team(uid)
+        if self.dsh["effort"] != DSH["effort"]:
+            proof["dsh_effort"] = self.dsh["effort"]
         LABEL = "individual direct chats"
         self.chat_profiles(proof, bind=True)
         LABEL = "Chinese console"
@@ -272,7 +278,7 @@ class Office:
             preview = self.models("service.preview", **change)
             self.models("service.apply", request_id=key(), preview=preview["preview"], **change)
             services = self.models("service.list")
-            check(services["seats"][role] == {**DSH, **OFFICE}, "service seat mismatch")
+            check(services["seats"][role] == {**self.dsh, **OFFICE}, "service seat mismatch")
 
     def form_team(self, uid):
         global LABEL
@@ -316,6 +322,9 @@ class Office:
         choice = proof.get("fast_path", False if proof["format"] == 1 else None)
         check(choice is self.fast_path and (not choice or proof["format"] == 2),
               "cannot change experiment settings in an existing trial")
+        check(proof.get("dsh_effort", "high") == self.dsh["effort"]
+              and (self.dsh["effort"] == "high" or proof["format"] == 2),
+              "cannot change DSH effort in an existing trial")
         self.runtime()
         uid = proof["instance"]
         board = self.read_board()
@@ -329,7 +338,7 @@ class Office:
               "manager or scope changed")
         services = self.models("service.list")
         check(not services["runtime_errors"] and services["seats"] ==
-              {k: {**DSH, **OFFICE} for k in ("manager", "secretary")}, "service settings changed")
+              {k: {**self.dsh, **OFFICE} for k in ("manager", "secretary")}, "service settings changed")
         catalog = self.models()
         check(catalog["profiles"] == [dict(**pf, **model, disabled=False, deleted=False, name=name)
               for pf, name, model in self.profiles], "model catalog changed")
@@ -343,7 +352,7 @@ class Office:
             startup = self.ask("secretary", "personal.list")
             model = startup["model"]
             check(not startup["items"] and not startup["pending"] and model["binding"] == OFFICE
-                  and all(model.get(k) == v for k, v in DSH.items()), "secretary unavailable")
+                  and all(model.get(k) == v for k, v in self.dsh.items()), "secretary unavailable")
             check(self.language.read_text().strip() == "zh", "Chinese preference not saved")
         self.peer()
 
@@ -400,6 +409,9 @@ def main():
     ap.add_argument("--home", required=True, type=Path, help="owner of .mpa-try created by trial-stage.py")
     ap.add_argument("--team", choices=(*TEAMS, "dsh-fast"), default="pi",
                     help="studio team (default pi). dsh-fast opts into member submit once and single review")
+    ap.add_argument("--dsh-effort", choices=("high", "low"), default=DSH["effort"],
+                    help="DSH profile effort (default high). Select low only for a new dsh or dsh-fast "
+                         "trial and repeat that choice when verifying it.")
     ap.add_argument("--apply", action="store_true", help="configure only a pristine, never-started trial")
     args = ap.parse_args()
     check(sys.platform == "linux" and sys.flags.isolated and os.geteuid() == os.getuid(),
@@ -407,7 +419,7 @@ def main():
     # Use the daemon's precise allowlist. Unknown values must never opt in.
     recovery = os.environ.get("MPA_CHAT_RECOVERY", "on")
     os.environ.clear()
-    office = Office(args.home, args.team)
+    office = Office(args.home, args.team, args.dsh_effort)
     if recovery not in ("1", "on", "true"):
         office.env["MPA_CHAT_RECOVERY"] = "off"
     lock = os.open(office.base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -426,6 +438,7 @@ def main():
             office.require_new()
             if not args.apply:
                 print(json.dumps(dict(state="pristine", project=PROJECT, team=office.team,
+                                      dsh_effort=office.dsh["effort"],
                                       fast_path=office.fast_path, manager_scope=[PROJECT],
                                       manager_level=2, watch=False, expires_ms=None,
                                       profiles=[model for _, _, model in office.profiles])))
@@ -437,6 +450,7 @@ def main():
                 raise
             state = "configured"
         print(json.dumps(dict(proof, state=state, team=office.team, fast_path=office.fast_path,
+                              dsh_effort=office.dsh["effort"],
                               runtime_fast_path=office.runtime_fast_path, elapsed=round(time.monotonic()-CLOCK, 3))))
     finally:
         os.close(lock)
