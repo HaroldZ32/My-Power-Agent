@@ -4,14 +4,18 @@ use super::*;
 
 impl Service {
     fn grant_floor(&self, entry: &Value) -> i64 {
+        self.known_grant_floor(entry).unwrap_or(self.version)
+    }
+
+    fn known_grant_floor(&self, entry: &Value) -> Option<i64> {
         // Old databases have no history. Start from the last known policy,
         // never infer a grant across a gap (including a previous writer).
         if self.bindings["work_grants"]["version"] == self.version {
             if let Some(v) = entry.as_i64().filter(|v| (0..=self.version).contains(v)) {
-                return v;
+                return Some(v);
             }
         }
-        self.version
+        None
     }
 
     pub(super) fn work_since(&self, project: &str, action: &str) -> i64 {
@@ -22,7 +26,38 @@ impl Service {
         self.grant_floor(&self.bindings["work_grants"]["manager"])
     }
 
-    pub(in crate::store::work::secretary) fn record_work_grants(&mut self, previous: &Service) {
+    // Only an isolated access write for *another* project can preserve a
+    // reserved assignment. Missing history (including an earlier writer)
+    // must not backdate this stricter guarantee to an existing API grant.
+    fn assignment_since(&self, project: &str) -> Option<i64> {
+        let grants = &self.bindings["work_grants"];
+        let entry = &grants["projects"][project];
+        Some(
+            self.known_grant_floor(&entry["assignment"])
+                .filter(|v| *v > 0)?
+                .max(self.known_grant_floor(&entry["create"])?)
+                .max(self.known_grant_floor(&grants["manager"])?),
+        )
+    }
+
+    pub(in crate::store::work) fn preserves_assignment(
+        &self,
+        project: &str,
+        uid: &str,
+        version: i64,
+    ) -> bool {
+        self.can_create(project, uid)
+            && self.policy.manager.is_some()
+            && self
+                .assignment_since(project)
+                .is_some_and(|first| (first..self.version).contains(&version))
+    }
+
+    pub(in crate::store::work::secretary) fn record_work_grants(
+        &mut self,
+        previous: &Service,
+        access: Option<&str>,
+    ) {
         let mut projects = json!({});
         for (name, path) in &self.policy.roots {
             let uid = &self.bindings["instances"][name];
@@ -45,6 +80,17 @@ impl Service {
                 } else {
                     self.version
                 });
+                if action == "create" {
+                    let preserve = unchanged
+                        && access.is_some_and(|changed| changed != name.as_str())
+                        && previous.policy.allow == self.policy.allow
+                        && previous.version.checked_add(1) == Some(self.version);
+                    projects[name]["assignment"] = json!(if preserve {
+                        previous.assignment_since(name).unwrap_or(self.version)
+                    } else {
+                        self.version
+                    });
+                }
             }
         }
         // A missing model can be provisioned once. Removing or replacing a
