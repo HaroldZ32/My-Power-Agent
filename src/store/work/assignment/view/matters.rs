@@ -14,6 +14,13 @@ const SELECT: &str = "SELECT a.id,a.item,a.created_ms,a.origin_turn
 
 const LANES: [&str; 4] = ["decision", "active", "review", "closed"];
 
+fn optional(req: &Value, key: &str) -> Result<Option<String>> {
+    if req[key].is_null() {
+        return Ok(None);
+    }
+    opt(req, key)
+}
+
 fn requests(db: &Connection, r: &Record) -> Result<Vec<Value>> {
     // A manager's proposed roster owns a different operation. Use only the
     // latest linked draft and card, with the same checks as staffing::state.
@@ -218,11 +225,11 @@ fn alert_index(
 // return global row numbers, hidden counts or an unfiltered lookahead.
 fn list(db: &Connection, audience: &str, req: &Value) -> Result<Value> {
     models::check_fields(req, &["action", "lane", "after"])?;
-    let filter = opt(req, "lane")?;
+    let filter = optional(req, "lane")?;
     if filter.as_deref().is_some_and(|v| !LANES.contains(&v)) {
         return invalid("invalid_matter_lane");
     }
-    let after = opt(req, "after")?;
+    let after = optional(req, "after")?;
     let mut started = after.is_none();
     let mut counts = json!({"decision":0,"active":0,"review":0,"closed":0});
     let mut items: Vec<Value> = vec![];
@@ -354,7 +361,7 @@ pub(in crate::store::work) fn request(
         None
     };
     item["history"] = history(db, &item, before)?;
-    let after = opt(req, "notice_after")?.unwrap_or_default();
+    let after = optional(req, "notice_after")?.unwrap_or_default();
     item["notices"] = inbox::scoped(db, audience, &after, false, Some(id))?;
     Ok(item)
 }

@@ -34,9 +34,17 @@ def checkpoint(api, request, turns):
         assert "ticket" in previous
         api.received.set()
         return dict(action="wait", note="must never override the confirmed submission")
+    if getattr(api, "checking_alias", False):
+        assert "verified-sample-0." in previous
+        api.checking_alias = False
+        return "project_work", dict(action="preview", result=result)
     if len(turns) == 1:
         assert "agent_id" in previous
         api.started = time.monotonic()
+    elif not api.legacy and len(turns) % 2 == 0:
+        assert f"verified-sample-{api.acknowledged}." in previous
+        return "project_work", dict(action="progress", request_id=f"batch-{api.acknowledged}",
+                                    text=f"Completed controlled test batch {api.acknowledged}")
     else:
         assert "recorded" in previous
         api.acknowledged += 1
@@ -44,7 +52,12 @@ def checkpoint(api, request, turns):
         if remaining > 0:
             api.stop.wait(min(remaining, api.interval))
         if time.monotonic() - api.started >= api.duration:
+            if not api.legacy:
+                api.checking_alias = True
+                return "project_candidate", dict(action="file", path="alias.txt", limit=1)
             return "project_work", dict(action="preview", result=result)
+    if not api.legacy:
+        return "project_candidate", dict(action="file",path=f"sample-{api.acknowledged}.txt")
     return "project_work", dict(action="progress", request_id=f"batch-{len(turns)}",
                                 text=f"Completed controlled test batch {len(turns)}")
 
@@ -52,7 +65,7 @@ def checkpoint(api, request, turns):
 def start_run(lab, stack, api, legacy=False):
     api.process = stack.enter_context(lab.serve())
     stack.callback(api.stop.set)
-    lab.new_project("a")
+    lab.new_project("a", getattr(api, "samples", None))
     lab.spawn(api.owner)
     if getattr(api, "renewal_faults", False):
         lab.spawn("8168")
@@ -112,7 +125,15 @@ def long_run(lab, duration, legacy, faults=False):
         api.RequestHandlerClass = RunTools
         api.required, api.script = "project_work", checkpoint
         api.duration = duration
+        api.legacy = legacy
         api.interval = 150 if duration > 3600 else 1
+        if not legacy:
+            # Each claimed batch must open distinct, immutable input. Public
+            # progress receipts alone no longer renew an attempt.
+            api.samples = {f"sample-{n}.txt":f"verified-sample-{n}.\n"
+                           for n in range(int(duration/api.interval) + 4)}
+            api.samples["alias.txt"] = api.samples["sample-0.txt"]
+            api.post_limit = 90
         api.stop, api.received = threading.Event(), threading.Event()
         api.acknowledged = 0
         if faults:
@@ -148,12 +169,25 @@ def long_run(lab, duration, legacy, faults=False):
             approvals, = db.execute("SELECT count(*) FROM chat_requests").fetchone()
             assert approvals == 0
             dispatches = None
+            if legacy and duration == 3 and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_attempts'").fetchone():
+                # The old manual switch promotes a queued order on the current
+                # writer. It must have the same claim fence as explicit intake.
+                row, = db.execute("""SELECT a.state,a.heartbeat_ms,d.intent FROM order_attempts a
+                    JOIN order_dispatch d ON d.uid=a.uid AND d.order_id=a.order_id
+                    WHERE a.run=? AND a.order_id=?""", [run,item["id"]]).fetchall()
+                assert row[0] == "completed" and row[1] and row[2] == "execute", row
+                dispatches, = db.execute("SELECT count(*) FROM order_dispatch").fetchone()
+                assert dispatches == 1
+                observed.update(legacy_attempt=row[0])
             if not legacy:
                 dispatches, = db.execute("SELECT count(*) FROM order_dispatch").fetchone()
                 assert dispatches == 1
                 row = db.execute("""SELECT state,heartbeat_ms,progress_ms FROM order_attempts
                     WHERE run=? AND ended_ms IS NOT NULL""", [run]).fetchone()
                 assert row and row[0] == "completed" and row[1] and row[2], row
+                assert db.execute("SELECT count(*) FROM order_checkpoints WHERE run=?",
+                                  [run]).fetchone() == (api.acknowledged,)
                 observed.update(heartbeat_ms=row[1], progress_ms=row[2])
                 if duration > 3600:
                     assert max(row[1:]) - begin > 3600000
@@ -438,9 +472,9 @@ if __name__ == "__main__":
         from work_readers import readers
         readers(start_run, attempt, args.short)
     elif args.native:
-        assert args.case == "V20" and not args.short and not args.legacy
+        assert args.case == "V20" and not args.legacy
         from work_native_test import native_test
-        native_test()
+        native_test(short=args.short)
     elif args.case == "V20":
         with tempfile.TemporaryDirectory(prefix="v20-") as folder:
             long_run(Lab(Path(folder)), 3 if args.short else 3660, args.legacy, args.faults)
