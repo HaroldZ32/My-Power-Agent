@@ -1282,8 +1282,9 @@ impl ControlPlaneHandle {
                 self.event_bus()
                     .personal_event(json!({"request_id":personal,"slow":true}));
             } else {
-                let assignment =
-                    role == ServiceRole::Manager && queued_manager["assignment_ref"].is_string();
+                let assignment = role == ServiceRole::Manager
+                    && (queued_manager["assignment_ref"].is_string()
+                        || queued_manager["tickets"].is_array());
                 let current = if assignment {
                     // Live checks the assignment and resolves its launch
                     // seat in one mailbox transaction.

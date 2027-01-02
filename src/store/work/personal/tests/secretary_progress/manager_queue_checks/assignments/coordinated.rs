@@ -14,8 +14,8 @@ fn example() -> (Store, Value, Value) {
     .unwrap();
     let a = knowledge::uid(&s.db, "delta").unwrap();
     let b = knowledge::uid(&s.db, "omega").unwrap();
-    s.db.execute("UPDATE secretary_service SET policy=json_set(policy,'$.allow',json_array('create'),'$.roots.delta','/unused','$.roots.omega','/unused'),
-        bindings=json_set(bindings,'$.instances.delta',?,'$.instances.omega',?) WHERE slot=1",params![a,b]).unwrap();
+    scope::access(&mut s, "delta", true);
+    scope::access(&mut s, "omega", true);
     let mut t = begin_turn(&mut s);
     t["arrangement_format"] = json!(1);
     let data = || mint_random_hex(10).unwrap();
@@ -290,6 +290,31 @@ fn coordinated_manager_never_sees_unrelated_or_pending_items() {
 }
 
 #[test]
+fn coordinated_manager_pins_one_seat_across_unrelated_access_changes() {
+    let (mut s, turn, args) = example();
+    let (_, batch) = ready_pair(&mut s, &turn, &args);
+    manager_routing::direct::add_project(&mut s, "epsilon");
+    scope::access(&mut s, "epsilon", true);
+    let (version, _) = roles::service_seat(&s.db, "manager").unwrap();
+    let launch = roles::launch(&s.db, None, "manager", Some(version))
+        .unwrap()
+        .value;
+    // The frozen grant continues, but the launch revision must be current.
+    assert!(phase(&mut s, "send", &batch).is_err());
+    s.secretary(&json!({"action":"manager.queue","phase":"send",
+        "ticket":batch,"service_version":version}))
+        .unwrap();
+    scope::access(&mut s, "epsilon", false);
+    assert_eq!(phase(&mut s, "live", &batch).unwrap()["seat"], launch);
+    scope::access(&mut s, "omega", false);
+    assert_eq!(phase(&mut s, "live", &batch).unwrap()["seat"], launch);
+    scope::access(&mut s, "delta", false);
+    assert!(phase(&mut s, "live", &batch).is_err());
+    assert_eq!(orders(&s), 0);
+    verify(&s);
+}
+
+#[test]
 fn coordinated_manager_rechecks_each_authority_before_send_and_before_issuance() {
     for moment in ["intake", "send", "effect", "manager"] {
         let (mut s, t, args) = example();
@@ -335,10 +360,7 @@ fn coordinated_manager_rechecks_each_authority_before_send_and_before_issuance()
             );
             assert_eq!(orders(&s), 0);
         } else {
-            assert_eq!(
-                phase(&mut s, "live", &batch).unwrap(),
-                json!({"valid":true})
-            );
+            assert_eq!(phase(&mut s, "live", &batch).unwrap()["valid"], true);
             for i in [0, 1] {
                 let lookup =
                     json!({"operation_id":receipt["items"][i]["operation_id"],"view":"item"});
@@ -365,10 +387,7 @@ fn coordinated_manager_original_reply_cannot_issue_a_replacement_or_lose_the_oth
         let old = &receipt["items"][1];
         edit(&mut s, &later, old, withdraw).unwrap();
         advance(&mut s);
-        assert_eq!(
-            phase(&mut s, "live", &batch).unwrap(),
-            json!({"valid":true})
-        );
+        assert_eq!(phase(&mut s, "live", &batch).unwrap()["valid"], true);
         let reply = tool(&mut s, &batch, "manager_submit", &decision(&batch)).unwrap();
         assert_eq!(reply["recorded"], true);
         for item in reply["items"].as_array().unwrap() {

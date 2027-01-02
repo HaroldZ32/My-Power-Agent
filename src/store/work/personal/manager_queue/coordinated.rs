@@ -135,7 +135,11 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value, phase: &str) -> Result<V
     // can see any business data.
     if phase == "send" {
         for (ticket, _) in tickets.values() {
-            single(tx, &json!({"ticket":ticket}), phase)?;
+            let mut child = json!({"ticket":ticket});
+            if let Some(version) = req.get("service_version") {
+                child["service_version"] = version.clone();
+            }
+            single(tx, &child, phase)?;
         }
         return Ok(json!({"sent":true}));
     }
@@ -143,18 +147,16 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value, phase: &str) -> Result<V
         // A probe after delivery discloses no data. An individual withdrawal
         // must not turn the remaining valid requests into unknown attempts.
         // Tool reads and actual effects still require their own live ticket.
-        let mut active = false;
+        // A surviving ticket resolves the same manager's seat in this
+        // transaction. Do not launch a second check after releasing it.
         for (ticket, _) in tickets.values() {
             match single(tx, &json!({"ticket":ticket}), phase) {
-                Ok(_) => active = true,
+                Ok(active) => return Ok(active.value),
                 Err(e @ Error::Storage(_)) => return Err(e),
                 Err(_) => (),
             }
         }
-        if !active {
-            return Err(stale());
-        }
-        return Ok(json!({"valid":true}));
+        return Err(stale());
     }
     if phase != "tool" {
         return Err(stale());
