@@ -692,7 +692,7 @@ fn resident_meeting_tools() -> [Value; 2] {
             "Read your frozen seat and current meeting material using a notice_id from project_plan work list meeting_inbox. A read does not submit attendance.",
             &["notice_id"], json!({"notice_id":positive}),true),
         tool("requirement_meeting_submit",
-            "Submit one reply to your current meeting notice. Keep the request_id on retry. For ready submit action ready. For opinion provide position and basis. The chair reviews cited opinion sources with action round (question, impact, agent), ask (question, impact, options), or conclude (conclusion, basis, conditions). Cite decision_source in sources if the user decided.",
+            "Submit one reply to your current meeting notice. Keep the request_id on retry. For ready submit action ready. For opinion provide position and basis. Choose only from allowed_actions. The chair reviews cited opinion sources with action round (question, impact, agent), ask (question, impact, options), or conclude (conclusion, basis, conditions). When round_requires is present, a round must cite its amendment_source and a current opinion in sources. Cite decision_source in sources if the user decided.",
             &["notice_id","meeting_id","round","stage","material","request_id","reply"],
             json!({"notice_id":positive,"meeting_id":id,"round":positive,"stage":{"type":"string","enum":["ready","opinion","review"]},
                 "material":positive,"request_id":id,"reply":reply}),false),
@@ -761,7 +761,8 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
         } else {
             "Use the authenticated project_ref for each item."
         };
-        goal["description"]=json!(format!("Register work with action=create. {project} Use outcome and work_kind (change or read_only) on a single request or on each entry in items. Keep read-only inspection limits in outcome. Each item is a separate root order. For independent verification of a deliverable set require_independent=true on the item producing it and include the checks and verifier in its outcome. Only for explicit write limits on changes use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only permanently blocks export, including local archives and directories. delivery=policy preserves separate delivery authorization. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order. For action=create set finish_handoff=true on the last independent dispatch. The local receipt ends the turn and the system reports results later."));
+        let verification = agent_channel::store::action::Create::VERIFICATION_GUIDANCE;
+        goal["description"]=json!(format!("Register work with action=create. {project} Use outcome and work_kind (change or read_only) on a single request or on each entry in items. Keep read-only inspection limits, responsibilities and checks in outcome. Each item is a separate root order. {verification} Only for explicit write limits on changes use a write_scope object with mode=restricted and allow or exclude arrays of relative paths. delivery=local_only permanently blocks export, including local archives and directories. delivery=policy preserves separate delivery authorization. Keep item numbers stable on replay. The receipt distinguishes a question, required review, manager reservation and created order. For action=create set finish_handoff=true on the last independent dispatch. The local receipt ends the turn and the system reports results later."));
         let schema = if role == "personal_secretary" {
             if intake {
                 goal["description"]=json!("Propose a local decision for an existing order or replay a prior dispatch. For accept or rework bind project_ref, order_id, the submitted order version as revision, and the human decision in note. For rework describe the required changes and preserve the user's limits exactly. The order ID already keeps the original goal. Do not infer restrictions on its internal subtasks or add permissions. This opens a review. Acceptance of an integrated snapshot also advances the local project baseline. It never publishes externally. Publish releases a draft internally. Other order controls use chat_order. New work uses assignment_create and corrections before issuance use assignment_revise. Preserve write_scope mode=restricted with allow or exclude lists and delivery=local_only on replay.");
@@ -807,7 +808,7 @@ fn configure_personal_v2(available: &mut Vec<Value>, role: &str, protocol: &str,
             } else {
                 "team_names in this project"
             };
-            let constraint=json!(format!("To bind the member producing the deliverable, copy their exact assignee_ref from chat_lookup view={source}. This field binds the contributor. The leader coordinates independent verification within that order. Omit for the leader or when no member is specified."));
+            let constraint=json!(format!("To bind the member producing the deliverable, copy their exact assignee_ref from chat_lookup view={source}. This field binds the contributor. Keep review duties in outcome. Omit for the leader or when no contributor is specified."));
             schema["properties"]["assignee_ref"]["description"] = constraint.clone();
             schema["properties"]["items"]["items"]["properties"]["assignee_ref"]["description"] =
                 constraint;
@@ -2082,6 +2083,42 @@ mod tests {
     }
 
     #[test]
+    fn work_kind_discovery_agrees_for_intake_revisions_and_direct_dispatch() {
+        use agent_channel::store::action::{create_schema, Entry};
+        let kind = &create_schema(Entry::Api(""), false)["properties"]["work_kind"];
+        assert_eq!(kind["enum"], json!(["read_only", "change"]));
+        assert!(kind.get("default").is_none());
+        assert!(kind["description"].is_string());
+        for (role, protocol) in [
+            ("personal_secretary", "2"),
+            ("direct_manager", "2"),
+            ("personal_dispatch", "2-bound"),
+        ] {
+            let mut tools = agent_channel::store::personal_chat_tools(role, true, true);
+            let goal = tools.iter().find(|t| t["name"] == "chat_goal").unwrap();
+            assert_eq!(&goal["inputSchema"]["properties"]["work_kind"], kind);
+            configure_personal_v2(&mut tools, role, protocol, true);
+            let fields = |name: &str| {
+                &tools.iter().find(|t| t["name"] == name).unwrap()["inputSchema"]["properties"]
+            };
+            let goal = fields("chat_goal");
+            assert_eq!(&goal["work_kind"], kind);
+            assert_eq!(&goal["items"]["items"]["properties"]["work_kind"], kind);
+            assert_eq!(&fields("chat_order")["work_kind"], kind);
+            if role == "personal_secretary" {
+                let create = fields("assignment_create");
+                for item in [
+                    create,
+                    &create["items"]["items"]["properties"],
+                    &fields("assignment_revise")["changes"]["properties"],
+                ] {
+                    assert_eq!(&item["constraints"]["properties"]["work_kind"], kind);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn v2_bound_leader_uses_member_refs_without_another_project_selection() {
         let role = "personal_dispatch";
         let mut list = tools_for_env(Some(role), true, true, true, false, false, false);
@@ -2190,6 +2227,14 @@ mod tests {
                         let limits = &fields["constraints"]["properties"]["restrictions"];
                         assert!(fields["goal"]["description"].is_string());
                         assert!(limits["description"].is_string());
+                        for item in [fields, &fields["items"]["items"]["properties"], changes] {
+                            let check = &item["constraints"]["properties"]["require_independent"];
+                            assert_eq!(check["default"], false);
+                            assert_eq!(
+                                check["description"],
+                                agent_channel::store::action::Create::VERIFICATION_GUIDANCE
+                            );
+                        }
                         for item in [&fields["items"]["items"]["properties"], changes] {
                             assert_eq!(item["goal"], fields["goal"]);
                             assert_eq!(&item["constraints"]["properties"]["restrictions"], limits);
@@ -2262,11 +2307,14 @@ mod tests {
                         let verification = &fields["require_independent"];
                         assert_eq!(verification["type"], "boolean");
                         assert_eq!(verification["default"], false);
-                        assert!(verification["description"]
-                            .as_str()
-                            .is_some_and(|d| d.contains("independent verification")));
+                        let help = verification["description"].as_str().unwrap();
+                        assert!(help.contains("independent verification"));
+                        assert!(help.contains("leader's own review"));
+                        assert!(help.contains("non-leader"));
                         if matches!(role, "direct_manager" | "personal_dispatch") {
-                            assert!(desc.contains("require_independent=true"));
+                            assert!(
+                                desc.contains(help) && help.contains("require_independent=true")
+                            );
                             assert!(desc.contains("separate root order"));
                             assert!(fields["after"]["description"]
                                 .as_str()

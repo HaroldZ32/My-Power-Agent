@@ -165,6 +165,36 @@ fn text_delivery_keeps_copyable_results_separate_from_internal_checks() {
 }
 
 #[test]
+fn read_only_leader_preserves_participation_without_deciding_it_from_prose() {
+    let mut job = claim();
+    job["order"]["read_only"] = json!(true);
+    let guidance = text_delivery(&job["order"]);
+    for field in [
+        "order.dispatch_scope.assignee",
+        "no member participation is required",
+        "result.action wait",
+        "result.actions",
+        "write_paths:[]",
+        "project_candidate action evidence",
+        "review_ref",
+        "requested sequence",
+        "report the gap",
+    ] {
+        assert!(guidance.contains(field), "{field}");
+    }
+    for assignee in [Value::Null, json!("member")] {
+        job["order"]["dispatch_scope"]["assignee"] = assignee;
+        for field in ["outcome", "scope", "acceptance"] {
+            job["order"][field] = json!(crate::store::mint_random_hex(12).unwrap());
+        }
+        assert_eq!(text_delivery(&job["order"]), guidance);
+        assert!(snapshot(&job).is_none());
+    }
+    let child = member_claim(json!({"owner":"member","parent":"root","read_only":true}));
+    assert!(text_delivery(&child["order"]).is_empty());
+}
+
+#[test]
 fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
     for job in [claim(), review(), submit()] {
         let guidance = leader_guidance(&job["order"]);
@@ -188,6 +218,7 @@ fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
     assert!(preferred.contains(PREFERRED_REVIEW));
     assert!(preferred.contains(STAFFING));
     assert!(preferred.contains("false or absent"));
+    assert!(preferred.contains("no extra reviewer"));
     job["order"]["require_independent"] = json!(false);
     job["order"]["acceptance"] = json!(crate::store::mint_random_hex(10).unwrap());
     assert_eq!(leader_guidance(&job["order"]), preferred);
@@ -195,6 +226,8 @@ fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
     job["order"]["require_independent"] = json!(true);
     let required = leader_guidance(&job["order"]);
     assert!(required.contains(REQUIRED_REVIEW));
+    assert!(required.contains("eligible non-leader"));
+    assert!(required.contains("explain the missing capability and wait"));
     assert!(required.contains(STAFFING));
     assert!(required.contains("If forbidden or previously declined"));
     assert_eq!(required.matches("staffing.request").count(), 1);
@@ -404,7 +437,59 @@ fn planning_instructions_require_an_explicit_live_grant() {
         assert!(!prompt.contains("result.plan"));
         assert!(!prompt.contains(inactive));
         assert!(!prompt.contains(INPUT_LOCATIONS));
-        assert_eq!(prompt.contains(VERIFY_LOCATIONS), verifying);
+        assert_eq!(prompt.contains(CANDIDATE_CHECKS), verifying);
+        assert_eq!(prompt.contains(SELF_CHECK), !verifying);
+    }
+}
+
+#[test]
+fn member_checks_follow_the_current_assignment_across_briefings() {
+    assert!(SELF_CHECK.contains("order.acceptance"));
+    assert!(SELF_CHECK.contains("result.evidence"));
+    for (field, value) in [
+        ("feedback", json!([{"version":2}])),
+        ("depends_on", json!(["prior"])),
+    ] {
+        let mut job = member_claim(delivery());
+        job["order"][field] = value;
+        assert!(snapshot(&job).is_none());
+        assert_eq!(member_guidance(&job["order"], false), SELF_CHECK);
+    }
+    for (field, value) in [
+        ("write_paths", json!([])),
+        ("write_paths", Value::Null),
+        ("read_only", json!(true)),
+        ("resolution", json!({})),
+        ("verifying", json!({})),
+    ] {
+        let mut order = delivery();
+        order[field] = value;
+        assert!(member_guidance(&order, false).is_empty(), "{field}");
+    }
+
+    let mut job = member_claim(verification());
+    job["order"]["integration_check"]["independent"] = json!(true);
+    assert!(snapshot(&job).is_none());
+    assert_eq!(member_guidance(&job["order"], true), CANDIDATE_CHECKS);
+}
+
+#[test]
+fn review_scope_preserves_actual_review_and_required_verification() {
+    for job in [review(), submit()] {
+        let prompt = snapshot(&job).unwrap();
+        assert!(prompt.contains(REVIEW_SCOPE));
+        assert!(prompt.contains(REVIEW));
+        assert!(!prompt.contains(SELF_CHECK));
+    }
+    let mut order = claim()["order"].clone();
+    order["require_independent"] = json!(true);
+    let guidance = leader_guidance(&order);
+    assert!(guidance.contains(REVIEW_SCOPE));
+    assert!(guidance.contains(REQUIRED_REVIEW));
+    for (field, value) in [("read_only", json!(true)), ("delivery_plan", json!({}))] {
+        let mut other = order.clone();
+        other[field] = value;
+        assert!(!leader_guidance(&other).contains(REVIEW_SCOPE));
     }
 }
 

@@ -1,5 +1,10 @@
 use super::*;
 
+pub(super) enum RoundRequest {
+    Chair(String),
+    User,
+}
+
 // Notes are evidence only. Preserve the original shape and ordering in
 // minutes, with the same total text budget for a list as for one string.
 fn has_notes(r: &Value, key: &str) -> Result<bool> {
@@ -137,19 +142,30 @@ impl Meeting {
         &mut self,
         db: &Connection,
         text: String,
-        agent: Option<String>,
+        request: RoundRequest,
         refs: Vec<i64>,
     ) -> Result<()> {
         if self.cells.iter().any(|c| c.opinion.is_none()) {
             return conflict("round_in_progress");
         }
-        if agent
-            .as_ref()
-            .is_some_and(|id| !self.cells.iter().any(|c| c.agent == *id))
-        {
-            return invalid("unknown_participant");
-        }
-        if !self.new_material(db, true)? {
+        let by_revision = agenda::revision_rounds();
+        let agent = match request {
+            RoundRequest::Chair(agent) => {
+                if !self.cells.iter().any(|c| c.agent == agent) {
+                    return invalid("unknown_participant");
+                }
+                if by_revision
+                    && self
+                        .round_amendment(db)?
+                        .is_none_or(|seq| !refs.contains(&seq))
+                {
+                    return self.stop(db, "no_new_material");
+                }
+                Some(agent)
+            }
+            RoundRequest::User => None,
+        };
+        if !by_revision && !self.legacy_new_material(db, true)? {
             return self.stop(db, "no_new_material");
         }
         self.round += 1;
@@ -205,7 +221,7 @@ impl Meeting {
                 label(r, "impact", 1536)?;
                 let target = field(r, "agent")?.to_owned();
                 self.event(db, self.chair(), "review", &source)?;
-                self.next_round(db, text, Some(target), sources)
+                self.next_round(db, text, RoundRequest::Chair(target), sources)
             }
             "ask" => {
                 check_fields(r, &["action", "question", "impact", "options", "sources"])?;

@@ -2,9 +2,9 @@
 //! authenticated claim selects a phase. The store still decides every effect.
 use serde_json::Value;
 
-const PREFERRED_REVIEW: &str = "Honor explicit independence requirements in the assignment even if order.require_independent is false or absent. When required, reserve an eligible non-leader who contributes to none of the inputs or conflict resolutions. Otherwise prefer an eligible non-author without making this a plan or staffing prerequisite. Only when independence is optional and all eligible members contributed, have them cross-check each other's changes where feasible and choose one to run all required tests on a clean read-only copy of the actual candidate. Omit independent for contributors and never report their checks as independent.";
+const PREFERRED_REVIEW: &str = "Your own review of a member's work requires no extra reviewer. Honor any separate independent verification required by the assignment even if order.require_independent is false or absent. When required, reserve an eligible non-leader who contributes to none of the inputs or conflict resolutions. Otherwise for a file candidate prefer an eligible non-author without making this a plan or staffing prerequisite. Only when independence is optional and all eligible members contributed, have them cross-check each other's changes where feasible and choose one to run all required tests on a clean read-only copy of the actual candidate. Omit independent for contributors and never report their checks as independent.";
 
-const REQUIRED_REVIEW: &str = "order.require_independent is binding. Reserve an eligible non-leader who contributed to none of the inputs or conflict resolutions. Self-checks and cross-checks cannot replace independent verification.";
+const REQUIRED_REVIEW: &str = "order.require_independent is binding. Reserve an eligible non-leader who contributed to none of the inputs or conflict resolutions. Your own review, self-checks and cross-checks cannot replace independent verification. If no candidate snapshot or Git commit can be verified within the authorized scope, explain the missing capability and wait without expanding the scope or claiming completion.";
 
 const RESERVE: &str = " For a single implementation with no independence or prior review requirement, reserve a separate read-only check by its author. In the first wait include one create in result.actions and a sibling result.single_review object with verifier (the same member ID) and checks (specific tests). This optional request leaves both deliveries for your review. Omit it for any required separation or other workflow.";
 const BOTH: &str = " Neither delivery is accepted. Inspect the implementation and order.integration.check_id separately using project_candidate and each order_id. Check the actual changes and tests against your requirements. This author check is not independent. Only if both suffice and passed is true, send result.action submit with result.evidence, result.integration_id from order.integration.id and exactly two accept actions, each with its child id, note and own current review_ref. For defects wait with note and rework the implementation with its review_ref. For a new check accept a satisfactory implementation and request normal integration in one wait. Leave promotion to the user.";
@@ -18,6 +18,13 @@ const STAFFING: &str = concat!(
     "Omit affected or list directly affected active child IDs. This asks the user and cannot hire. ",
     "If forbidden or previously declined, replan within the constraints or ask for the unresolved decision and wait. ",
     "Never repeat a refused request."
+);
+
+const REVIEW_SCOPE: &str = concat!(
+    " Base checks on the requested outcome and acceptance criteria. Inspect the actual delivery and its evidence. ",
+    "Keep all required reviews, candidate tests and independent checks. ",
+    "Request additional work only for a concrete defect, missing or failed check, or evidence invalidated by a change. ",
+    "Once satisfied, proceed without duplicating proven work or adding requirements."
 );
 
 // Only the assigned Leader receives this hint. An inspection can also be
@@ -41,7 +48,12 @@ pub(super) fn text_delivery(order: &Value) -> &'static str {
         return "";
     }
     concat!(
-        " The complete result.evidence string is delivered verbatim. ",
+        " Check order.outcome, scope and acceptance for required contributions. Honor order.dispatch_scope.assignee when present. ",
+        "You may answer directly only if no member participation is required and you can meet all checks. ",
+        "For required member work, assign concrete contributions to the specified members or, where unspecified, eligible non-leader seats. ",
+        "Use result.action wait with result.note and create entries in result.actions with write_paths:[]. Include the necessary authorized facts in each child's scope. ",
+        "Follow the requested sequence. Personally review each actual submission with project_candidate action evidence and its order_id. Perform the requested checks and use the returned review_ref to accept or request rework. If required participation or checks are unavailable, report the gap and wait for a decision. ",
+        "The complete result.evidence string is delivered verbatim. ",
         "For finished text, preserve the requested audience, language, format, length and content limits from order.outcome in result.plan.acceptance when planning and in the final text. ",
         "Verify the entire answer. Put only the requested text in result.evidence, ready to copy. ",
         "Keep internal checks in result.plan.verification while planning or in result.handoff. ",
@@ -70,7 +82,15 @@ pub(super) fn leader_guidance(order: &Value) -> String {
     } else {
         ""
     };
-    format!("{}{meeting} {review} {STAFFING}{single}", planning(order))
+    let coverage = if order["read_only"] == true || !order["delivery_plan"].is_null() {
+        ""
+    } else {
+        REVIEW_SCOPE
+    };
+    format!(
+        "{}{meeting} {review}{coverage} {STAFFING}{single}",
+        planning(order)
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -292,7 +312,34 @@ const MEETING_HANDOFF: &str = concat!(
     "Batch ready independent orders in result.actions. Skip tasks solely to reread or relay those facts. Keep real input dependencies in depends_on."
 );
 
-pub(super) const VERIFY_LOCATIONS: &str = " Check full project-relative paths against the requested placement and actual input layout. Report misplaced outputs as failures.";
+const SELF_CHECK: &str = concat!(
+    " Check the actual deliverable against order.acceptance and affected existing behavior. ",
+    "Run all required checks directly. In this run, add or repeat checks only for gaps, failures or results affected by later edits. ",
+    "Once requirements are met, complete submission promptly without optional refinements or redundant test scripts. ",
+    "Report the outcome, what you checked, observed results and remaining risks in result.evidence."
+);
+
+const CANDIDATE_CHECKS: &str = concat!(
+    " Check full project-relative paths against the requested placement and actual input layout. Report misplaced outputs as failures. ",
+    "Run all requested and required checks on this candidate regardless of earlier reports. ",
+    "Once you have direct evidence for each check, submit the findings without redundant tests."
+);
+
+pub(super) fn member_guidance(order: &Value, checking_candidate: bool) -> &'static str {
+    if checking_candidate {
+        CANDIDATE_CHECKS
+    } else if order["read_only"] != true
+        && order["resolution"].is_null()
+        && order["verifying"].is_null()
+        && order["write_paths"]
+            .as_array()
+            .is_some_and(|p| !p.is_empty())
+    {
+        SELF_CHECK
+    } else {
+        ""
+    }
+}
 
 pub(super) const DELEGATION: &str = r#"A child gets a pinned input. For dependent work, list every required predecessor in depends_on. Once a child starts, answering it or accepting a sibling cannot add a missing dependency. For a promotable goal, let the service create the final verification on the assembled candidate. A regular review child cannot replace it. Review each delivery as it arrives. While other implementations are running, accept or rework inspected deliveries in a wait with note. Once all are ready, combine the remaining accept actions with result.integrate in one wait with note. Set result.integrate.orders to all required implementation child IDs, result.integrate.verifier to an eligible non-leader seat ID and result.integrate.checks to specific acceptance tests. Their dependencies are included automatically. You may name a non-leader resolver in integrate. Review a resolution child with accept or rework in a wait reply, then wait for a fresh candidate. Omit resolution and integration_check children from your selection. Review the checks from order.integration.check_id. Rework or repair and reintegrate failures. Only accept a passing check with sufficient evidence. Include its accept action and "integration_id" with the ready goal integration id on submit. The verified order.integration.snapshot_id is the candidate for local approval. The service seals your read-only output under a separate run snapshot ID after shutdown and checks that the tree is identical. Cite the verified candidate in evidence. Do not predict the output ID. The user approves promotion separately. order.delivery_requests are future requests only. Do not create their deliveries during development."#;
 
@@ -307,9 +354,9 @@ pub(super) fn snapshot(job: &Value) -> Option<String> {
         Phase::Plan if job["order"]["single_review_available"] == true => format!("{LEADER} {plan} {INPUT_LOCATIONS} Inspect the current board. Assign implementation and self-check together to the eligible member in result.actions on wait with note. Each create needs action, owner seat ID, outcome, scope, acceptance and write_paths within the authorized scope."),
         Phase::Joint => format!("{LEADER} {plan} {INPUT_LOCATIONS} {REVIEW}"),
         Phase::Plan => format!("{LEADER} {plan} {INPUT_LOCATIONS} Inspect the current board. When one eligible non-leader can deliver, assign implementation and self-check together. Preserve required separation of duties. Combine the plan with result.actions in one wait with note. Each create needs action, owner seat ID, outcome, scope, acceptance and write_paths within the plan. The service assigns the final check when you request integration after review. Avoid duplicate work. Omit continue unless another planning batch is needed."),
-        Phase::Implement => "Implement this member order and self-check against its acceptance criteria. Only edit paths authorized by both snapshot.write_paths and order.write_paths. Stop before exceeding the grant. Use scope.request with reason and write_paths for necessary new access. Submit evidence of the actual result, checks and remaining risks. A later check uses a separate read-only candidate.".into(),
+        Phase::Implement => format!("Implement this member order. Only edit paths authorized by both snapshot.write_paths and order.write_paths. Stop before exceeding the grant. Use scope.request with reason and write_paths for necessary new access.{SELF_CHECK} A later check uses a separate read-only candidate."),
         Phase::Review => format!("{LEADER} {plan} {INPUT_LOCATIONS} {REVIEW} If the implementation meets its criteria and an eligible verifier is available, accept it and request integration in the same wait with note. Put orders (implementation child IDs), verifier (eligible non-leader seat ID) and checks (specific tests) in result.integrate. Set independent true only for a genuinely independent non-author. Never substitute a contributor for a required independent check. Your own tree has not received the files. The service creates the verification child on the assembled candidate. Await the actual check."),
-        Phase::Verify => format!("You are the assigned verifier. Check snapshot.input against order.integration_check.snapshot_id. Run the requested acceptance checks on this fresh read-only candidate even if you authored the files.{VERIFY_LOCATIONS} Exercise the actual delivered files, including preserved behavior. Never substitute a reimplementation of their logic. Never change source. Report actual commands, results and risks in result.evidence with result.action submit and boolean result.passed. Report failures as false. If blocked, wait with note. Verification needs no promotion or delivery approval. Never claim an untested pass."),
+        Phase::Verify => format!("You are the assigned verifier. Check snapshot.input against order.integration_check.snapshot_id. Exercise the actual delivered files on this fresh read-only candidate even if you authored them. Cover preserved behavior.{CANDIDATE_CHECKS} Never substitute a reimplementation of their logic. Never change source. Report actual commands, results and risks in result.evidence with result.action submit and boolean result.passed. Report failures as false. If blocked, wait with note. Verification needs no promotion or delivery approval. Never claim an untested pass."),
         Phase::Submit => format!("{LEADER} {plan} {INPUT_LOCATIONS} {REVIEW} Review order.integration.check_id and its actual tests against the ready order.integration.snapshot_id and acceptance criteria. Only for a sufficient passing check, combine its accept action with result.action submit, result.integration_id from order.integration.id and result.evidence identifying the verified candidate and checks. Your read-only output is sealed separately after shutdown. Leave promotion to the user."),
     };
     Some(format!("{role} Respect every order limit and order.dispatch_scope.exclude including new files. When order.dispatch_scope.local_only is true never propose delivery or export, even for another version."))

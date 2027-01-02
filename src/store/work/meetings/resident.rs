@@ -305,11 +305,6 @@ impl Store {
             brief["instance"] = json!(uid);
             brief["phase"] = json!(m.phase);
             brief["revision"] = json!(m.revision);
-            brief["allowed_actions"] = if stage == "review" {
-                json!(["conclude", "round", "ask"])
-            } else {
-                json!([stage])
-            };
             return Ok((brief, None, vec![]));
         }
         if args["meeting_id"] != m.id

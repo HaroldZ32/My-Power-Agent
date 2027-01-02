@@ -46,17 +46,22 @@ pub(super) fn complete(s: &mut Store, job: &Value, result: Value) -> Value {
 }
 
 fn delegate(s: &mut Store, root: &Value) -> Value {
+    // The Leader supplies empty paths. The child inherits the read-only
+    // ceiling without having to repeat the root's work_kind.
+    assert_eq!(root["order"]["read_only"], true);
     let reply = complete(
         s,
         root,
         json!({"action":"wait","note":opaque(),
         "plan":{"scope":opaque(),"acceptance":opaque(),"verification":opaque(),"write_paths":[]},
         "actions":[
-        {"action":"create","scope":opaque(),"outcome":opaque(),"acceptance":opaque(),"owner":"8382","work_kind":"read_only"}]}),
+        {"action":"create","scope":opaque(),"outcome":opaque(),"acceptance":opaque(),"owner":"8382","write_paths":[]}]}),
     );
     assert_eq!(reply["state"], "WAITING", "{reply}");
     let child = s.next_work(None).unwrap().value;
     assert_eq!(child["order"]["parent"], root["order_id"], "{child}");
+    assert_eq!(child["owner"], "8382");
+    assert_eq!(child["order"]["read_only"], true);
     child
 }
 
@@ -93,6 +98,76 @@ fn assignment_matters_issued_goal_requires_a_live_destination() {
             json!({"decision":0,"active":0,"review":0,"closed":0})
         );
         assert!(matters::detail(&mut s, &rec).is_err());
+    }
+}
+
+#[test]
+fn assignment_direct_leader_review_is_distinct_from_independent_verification() {
+    for required in [false, true] {
+        let (mut s, t) = direct_setup(false);
+        let mut item = direct_item(&s, &t, false, 1);
+        let member = &t["project_refs"][0]["candidates"][0];
+        assert_eq!(member["agent"], "8382");
+        item["constraints"]["assignee_ref"] = member["assignee_ref"].clone();
+        let restrictions = opaque();
+        item["constraints"]["restrictions"] = json!(restrictions);
+        if required {
+            item["constraints"]["require_independent"] = json!(true);
+        }
+        let rec = s.secretary(&direct_call(&t, &item)).unwrap().value;
+        let card = direct_card(&mut s, &rec);
+        let effect = &card["effect"];
+        assert_eq!(effect["assignee"], member["agent"]);
+        assert_eq!(effect["input"]["require_independent"], required);
+        let outcome = format!("{}\n{restrictions}", field(&item, "goal").unwrap());
+        assert_eq!(effect["input"]["outcome"], outcome);
+        let issued = s.secretary(&direct_consent(&card)).unwrap().value;
+        let root = s.next_work(None).unwrap().value;
+        assert_eq!(root["order_id"], issued["goal"]);
+        assert_eq!(root["owner"], effect["leader"]);
+        assert_eq!(root["order"]["outcome"], outcome);
+        assert_eq!(root["order"]["dispatch_scope"]["assignee"], member["agent"]);
+        assert_eq!(root["order"]["require_independent"] == true, required);
+
+        let child = delegate(&mut s, &root);
+        let evidence = opaque();
+        complete(
+            &mut s,
+            &child,
+            json!({"action":"submit","evidence":evidence}),
+        );
+        let follow = s.next_work(None).unwrap().value;
+        assert_eq!(follow["order_id"], root["order_id"]);
+        let inspect = |s: &mut Store, opened| {
+            s.work_control(WorkCommand::InspectCandidate {
+                run: field(&follow, "run").unwrap().into(),
+                actor: field(&follow, "owner").unwrap().into(),
+                order: Some(field(&child, "order_id").unwrap().into()),
+                opened,
+            })
+            .unwrap()
+            .value
+        };
+        let seen = inspect(&mut s, None);
+        assert_eq!(seen["evidence"], evidence);
+        let review = inspect(&mut s, Some(seen));
+        assert!(review["review_ref"].is_string());
+        let result = json!({"action":"submit","evidence":opaque(),"actions":[
+            {"action":"accept","id":child["order_id"],"note":opaque(),"review_ref":review["review_ref"]}]});
+        if required {
+            let err = s
+                .work_control(WorkCommand::Interact {
+                    run: field(&follow, "run").unwrap().into(),
+                    actor: field(&follow, "owner").unwrap().into(),
+                    request: json!({"action":"preview","result":result}),
+                    observed: Value::Null,
+                })
+                .unwrap_err();
+            assert_eq!(err.code(), "independent_verification_required");
+        } else {
+            assert_eq!(complete(&mut s, &follow, result)["state"], "SUBMITTED");
+        }
+        verify(&s);
     }
 }
 

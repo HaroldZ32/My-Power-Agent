@@ -1,4 +1,6 @@
 """W24 structured protocol tests. Disposable state and no model calls."""
+from copy import deepcopy
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,7 @@ from unittest.mock import patch
 
 from attempt_usage import zstd
 from daily_observation import sample
+from schedule_replay import replay
 
 
 def source(kind, number):
@@ -49,7 +52,7 @@ class AttemptUsage(unittest.TestCase):
             CREATE TABLE person_profiles(agent,identity);
             CREATE TABLE work_runs(id,project,owner,order_id,started_ms,ended_ms);
             CREATE TABLE order_attempts(run,uid,order_id,round,owner,identity,input_version,
-                                       started_ms,ended_ms);
+                                       started_ms,ended_ms,state);
             CREATE TABLE run_environments(run,claim,host,session);
             INSERT INTO project_instances VALUES('project','instance','abc');
             INSERT INTO person_profiles VALUES('61','actor');
@@ -64,11 +67,25 @@ class AttemptUsage(unittest.TestCase):
             self.assertNotIn(excluded, out)
         return result
 
+    def recorded_turn(self, n, ref=None):
+        """Produce the Rust recorder's identifiers independently of the sampler."""
+        run, order = f"{n:032x}", f"WO-{n:020x}"
+        self.db.execute("UPDATE order_attempts SET order_id=? WHERE run=?", (order, run))
+        self.db.execute("UPDATE work_runs SET order_id=? WHERE id=?", (order, run))
+        source = None
+        if ref:
+            raw = json.dumps([ref["kind"], ref["source_id"], ref["revision"]], separators=(",", ":"))
+            source = sha256(raw.encode()).hexdigest()
+        head = dict(key=str(n), project="project", instance="instance", owner="61", order=order,
+                    version=1, source=source, waits=0, preflight=False)
+        attempt = sha256(f"order_attempt:{run}".encode()).hexdigest()[:32]
+        return dict(at_ms=9, attempt=attempt, actual=head["key"], heads=[head], active=[])
+
     def attempt(self, harness, n, events=(), *, ref=None, ext=None, path_id=False):
         run = f"{n:032x}"
         ext = ext or f"external-{n}"
         # A restarted attempt deliberately has the same order, round and owner.
-        self.db.execute("INSERT INTO order_attempts VALUES(?, 'instance','order',1,'61','actor',2,11,31)",
+        self.db.execute("INSERT INTO order_attempts VALUES(?, 'instance','order',1,'61','actor',2,11,31,'completed')",
                         (run,))
         self.db.execute("INSERT INTO work_runs VALUES(?, 'project','61','order',10,30)", (run,))
         claim = dict(instance="instance", owner_identity="actor", order_version=2, harness=harness,
@@ -281,7 +298,7 @@ class AttemptUsage(unittest.TestCase):
         self.attempt("pi", 2)
         self.db.execute("INSERT INTO work_runs SELECT * FROM work_runs WHERE id=?", (f"{2:032x}",))
         for run in ["", "", None, None]:
-            self.db.execute("INSERT INTO order_attempts VALUES(?, 'instance','order',1,'61','actor',2,11,31)",
+            self.db.execute("INSERT INTO order_attempts VALUES(?, 'instance','order',1,'61','actor',2,11,31,'unknown')",
                             (run,))
         with patch("attempt_usage.session_file", side_effect=AssertionError("unexpected host read")):
             first = self.run_report()
@@ -351,6 +368,102 @@ class AttemptUsage(unittest.TestCase):
         self.assertEqual(rejected.stdout, "")
         with self.assertRaises(ValueError):
             sample(self.root, attempt_usage=True, pools=None)
+
+    def test_claim_metering_is_retrospective_and_uses_only_the_actual_selection(self):
+        ref = source("pi", 9)
+        delta = pi_event("one", dict(output=2, totalTokens=7))
+        alternate = deepcopy(delta)
+        alternate["message"]["model"] = "alternate"
+        self.attempt("pi", 1, [alternate, alternate], ref=ref)
+        self.db.execute("UPDATE run_environments SET session=json_set(session,'$.model','vendor/alternate') WHERE run=?",
+                        (f"{1:032x}",))
+        self.attempt("codex", 2, [codex_event(11, 2), codex_event(9, 2)])
+        self.attempt("codex", 3, [codex_event(7, 2), codex_event(10, 4)])
+        self.attempt("pi", 4, [pi_event("one", None)])
+        self.attempt("pi", 5, [delta])
+        self.attempt("pi", 6, [delta])
+        self.attempt("pi", 7, [pi_event("one", dict(output=0, totalTokens=0))])
+        self.db.execute("UPDATE order_attempts SET state='interrupted' WHERE run=?", (f"{5:032x}",))
+        self.db.execute("UPDATE run_environments SET session=json_set(session,'$.model','other') WHERE run=?",
+                        (f"{6:032x}",))
+        turns = [self.recorded_turn(i, ref if i == 1 else None) for i in range(1, 8)]
+        selected = turns[0]["heads"][0]
+        original = dict(selected, key="old", owner="62", order=f"WO-{99:020x}", source=None)
+        turns[0].update(heads=[original], move_once=selected)
+        turns[2]["heads"].insert(0, dict(original, key="other", project="other", instance="other", owner="61"))
+        page = dict(format="order_turns.v1", omitted=2, turns=turns)
+        pools = [pool(9, 7)]
+        usage = self.run_report(pools)
+        usage["attempts"][0]["groups"][0]["extraneous"] = "private"
+        evidence = dict(page=page, pools=pools, usage=usage)
+        before = deepcopy(evidence)
+        result = replay(**evidence)
+        self.assertEqual(before, evidence)
+        command = [sys.executable, "-B", str(Path(__file__).with_name("schedule_replay.py"))]
+        child = subprocess.run(command, input=json.dumps(evidence), text=True,
+                               capture_output=True, check=True, timeout=5)
+        self.assertEqual(json.loads(child.stdout), result)
+        linked = result.pop("usage")
+        self.assertEqual(result, replay(page, pools=pools))
+        self.assertEqual(result["decisions"][0]["suggested"], "old")
+        self.assertEqual(result["decisions"][2]["suggested"], "other")
+        self.assertNotIn("private", json.dumps(linked))
+        self.assertNotIn(ref["source_id"], json.dumps(linked))
+        self.assertEqual(linked["coverage"], dict(
+            turns=7, attempts=7, by_join={"matched": 7}, with_counts=5, with_all_reported_totals=5,
+            with_verified_pool=1, with_corroborated_output=2))
+        first, regressed, last, missing, stopped, other, zero = linked["claims"]
+        [group] = first["groups"]
+        self.assertEqual((group["observed"]["totalTokens"], group["events"], group["pool"]), (7, 1, 7))
+        self.assertTrue(group["matches_host"])
+        self.assertFalse(group["matches_request"])
+        self.assertTrue(first["corroborated_output"])
+        self.assertEqual((regressed["meter_status"], regressed["groups"]), ("conflict", []))
+        self.assertEqual(last["groups"][0]["observed"]["totalTokens"], 10)
+        self.assertIsNone(last["groups"][0]["pool"])
+        self.assertTrue(last["corroborated_output"])
+        self.assertEqual([c["groups"][0]["model"] for c in linked["claims"] if c["corroborated_output"]],
+                         ["alternate", "actual"])
+        self.assertIsNone(missing["groups"][0]["observed"]["output"])
+        self.assertEqual(stopped["attempt_state"], "interrupted")
+        self.assertFalse(other["groups"][0]["matches_host"])
+        self.assertEqual(zero["groups"][0]["observed"]["output"], 0)
+        self.assertFalse(any(c["corroborated_output"] for c in [missing, stopped, other, zero]))
+        self.assertIsNone(replay(page, usage=usage)["usage"]["claims"][0]["groups"][0]["pool"])
+        mismatch = replay(page, usage=usage, pools=[pool(9, 8)])["usage"]["claims"][0]["groups"][0]
+        self.assertEqual((mismatch["pool"], mismatch["pool_basis"]), (None, "conflict"))
+
+    def test_unverifiable_claims_keep_the_denominator_and_cannot_supply_usage(self):
+        ref = source("pi", 2)
+        self.attempt("pi", 1, [pi_event("event", dict(output=2))], ref=ref)
+        turn = self.recorded_turn(1, ref)
+        page = dict(format="order_turns.v1", omitted=0, turns=[turn])
+        usage = self.run_report()
+        [row] = usage["attempts"]
+
+        def check(reason, sample, records):
+            result = replay(sample, usage=dict(usage, attempts=records))["usage"]
+            self.assertEqual(result["coverage"]["by_join"], {reason: 1})
+            self.assertEqual(result["coverage"]["with_counts"], 0)
+            self.assertNotIn("groups", result["claims"][0])
+
+        for field, wrong in dict(instance="past", project="other", version=2, owner="62",
+                                 order=f"WO-{2:020x}", source=None).items():
+            changed = deepcopy(page)
+            changed["turns"][0]["heads"][0][field] = wrong
+            with self.subTest(field=field):
+                check("mismatch", changed, [row])
+        check("absent", page, [])
+        check("ambiguous", page, [row, row])
+        check("invalid_time", page, [dict(row, run_started_ms=8)])
+        check("unbound", page, [dict(row, claim_key=None)])
+        self.db.execute("UPDATE run_environments SET claim=json_remove(claim,'$.source_ref')")
+        with patch("attempt_usage.session_file", side_effect=AssertionError("unexpected host read")):
+            check("unbound", page, self.run_report()["attempts"])
+        with self.assertRaises(ValueError):
+            replay(page, usage=dict(usage, attempts=[dict(row, status="reported_totals")]))
+        with self.assertRaises(ValueError):
+            replay(page, usage=dict(usage, attempts=[dict(row, groups=row["groups"] * 2)]))
 
     def test_pi_absolute_path_can_use_the_explicit_lab_alias_only(self):
         path, meta = self.attempt("pi", 1, [pi_event("seq", dict(totalTokens=3))], path_id=True)
@@ -442,7 +555,7 @@ class AttemptUsage(unittest.TestCase):
         self.db.execute("UPDATE order_attempts SET identity='former' WHERE run=?", (f"{6:032x}",))
         self.attempt("dsh", 7)
         self.attempt("agy", 8)
-        self.db.execute("INSERT INTO order_attempts VALUES('resident','instance','order',1,'61','actor',2,11,NULL)")
+        self.db.execute("INSERT INTO order_attempts VALUES('resident','instance','order',1,'61','actor',2,11,NULL,'claimed')")
         with patch("attempt_usage.zstd", None):
             result = self.run_report()
         self.assertEqual(result["coverage"]["attempts"], 9)

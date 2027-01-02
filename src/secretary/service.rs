@@ -585,7 +585,7 @@ impl ControlPlaneHandle {
                     err["recovery_hint"]=json!("Use chat_goal to publish, accept or rework an existing order. For board controls use chat_order. A pending write-scope decision uses action=scope_decide, scope_id, approve and optional extend_goal. A failed composition uses action=integration_retry and integration_id. Both use project_ref, order_id and board_version, with no revision or review field. To edit issued order content use action=revise with project_ref, order_id, board_version from top-level progress and only the changed outcome, acceptance or input_baseline. Preserve all constraints. Do not repeat an invalid request.");
                 } else if e.code()=="read_only_goal_has_writes" && req["op"]=="chat_goal"
                     && scope.context["dispatch_protocol"] == 2 {
-                    err["recovery_hint"]=json!("Keep work_kind=read_only and all inspection limits in outcome. Omit positive write paths. Resubmit the corrected call with all original items and item numbers, preserving all other constraints.");
+                    err["recovery_hint"]=json!(format!("Check work_kind against the authorized outcome. {} For read_only omit positive write paths and preserve inspection limits in outcome. Correct only a clear field error, keeping all original items, numbers and constraints.", crate::store::action::WorkKind::GUIDANCE));
                 } else if e.code()=="missing_dispatch" {
                     err["recovery_hint"]=json!("Set dispatch on each goal. hold creates a paused order, execute permits work, register creates a draft. Review controls approval before creation, not release.");
                 } else if let Some(hint)=progress::intake_hint(req["op"].as_str().unwrap_or_default(),e.code()){

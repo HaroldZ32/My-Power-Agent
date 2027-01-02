@@ -3,6 +3,7 @@
 use super::*;
 use crate::store::test_clock;
 mod cross;
+mod queue_advice;
 
 fn projects(enabled: bool, level: i64) -> Store {
     let mut s = configured_manager();

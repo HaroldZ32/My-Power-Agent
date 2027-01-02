@@ -25,6 +25,7 @@ fn instructions(stage: &str) -> &'static str {
             concat!(
                 "Use one string each for conclusion, basis, conditions or question (2048 characters each), impact (1536) and each option (768). ",
                 "Optional dissent and unresolved each accept a string or a list of strings (1024 characters total per field). Omit empty fields. Cite details by source instead of repeating them. ",
+                "When the review includes allowed_actions, choose only from that list. If round_requires is present, a round must cite its amendment_source and a current opinion in sources. ",
                 "Another round cannot read project files. Mark unverified technical details as assumptions in the conclusion. When a safe technical approach is settled within scope, conclude it and put outstanding inspections in conditions for the original work session. Keep required meetings, independent checks and reserved decisions. Never ask the user to repost available material. ",
                 r#"Independently review opinions and the draft. Cite source seq values. Ask the right person the question whose answer would change the plan. For a new round use {"action":"round","agent":"participant id","question":"...","impact":"...","sources":[1]}. Decide implementation, tests, interface details and schedules within scope. The authorized manager coordinates resources. For a genuine product or acceptance conflict present alternatives and impact using {"action":"ask","question":"...","options":["...","..."],"impact":"...","sources":[1]}. Preserve any current invitation. If settled, return {"action":"conclude","kind":"technical","conclusion":"...","basis":"...","conditions":"...","sources":[1]} with optional dissent. An unresolved field pauses for owner review without a decision. Reserve it for a real blocker. If question.decision exists, apply it, add decision_source with its source number and include it in sources. Only conclude within the existing scope and acceptance. Changes require the user. Do not delegate or deliver."#
             )
@@ -39,6 +40,7 @@ fn meeting_review_preserves_the_path_back_to_authorized_work() {
     assert!(review.contains("reserved decisions"));
     assert!(review.contains("decision_source"));
     assert!(review.contains("unresolved field pauses"));
+    assert!(review.contains("allowed_actions") && review.contains("amendment_source"));
     for stage in ["ready", "opinion", "summary"] {
         assert!(!instructions(stage).contains(r#""action":"conclude""#));
     }

@@ -2,7 +2,11 @@
 //! with the original turn. Never borrow the secretary's directory or grants.
 use super::*;
 use crate::store::manager_tools::{allows, manager_role, DIRECT, VIEWS};
+mod advice;
 mod proposals;
+
+#[cfg(test)]
+pub(in crate::store::work::personal) use advice::test_enabled as test_queue_advice;
 
 pub(in crate::store::work::personal::requests) fn is_direct(turn: &Value) -> bool {
     manager_role(turn) == Some(DIRECT)
@@ -113,6 +117,7 @@ fn conflicts(
     manager: &Value,
     refs: &[Value],
     filter: Option<&str>,
+    show_advice: bool,
 ) -> Result<Vec<Value>> {
     let page = director::coordination::scoped_snapshot(db, manager)?;
     let mut by_project = std::collections::HashMap::new();
@@ -182,9 +187,16 @@ fn conflicts(
             && candidate["owner"]
                 .as_str()
                 .is_some_and(|id| visible_member(target, id));
-        result.push(json!({"agent":row["agent"],"name":row["name"],"requests":requests,
+        let mut item = json!({"agent":row["agent"],"name":row["name"],"requests":requests,
                 "project_ref":uid,"conflict_ref":token,"runnable":runnable,"candidate":if runnable{candidate.clone()}else{Value::Null},
-                "boards":stamp["boards"]}));
+                "boards":stamp["boards"]});
+        // A comparison is display-only and is never part of a move or wait.
+        if show_advice && stamp["available"] == true {
+            if let Some(advice) = advice::compare(db, refs, field(row, "agent")?, requests)? {
+                item["queue_advice"] = advice;
+            }
+        }
+        result.push(item);
     }
     Ok(result)
 }
@@ -251,7 +263,9 @@ impl Scope {
         match view {
             "people" => self.people(db),
             "candidates" => secretary::nomination_pool(db, uid, b, &self.manager),
-            "coordination" => conflicts(db, &self.manager, &self.refs, Some(uid)),
+            "coordination" => {
+                conflicts(db, &self.manager, &self.refs, Some(uid), advice::enabled())
+            }
             "meetings" => meetings::chat::manager_meetings(db, uid, &self.manager),
             "reports" | "progress" => {
                 let gate = admission::Gate::load(db, &self.project.name, b)?;
@@ -336,7 +350,7 @@ fn projection(db: &Connection, turn: &Value, a: &Value) -> Result<(Value, Value)
             .collect()
     } else if view == "coordination" && a["project_ref"].is_null() {
         let (manager, refs) = projects(db, turn)?;
-        conflicts(db, &manager, &refs, None)?
+        conflicts(db, &manager, &refs, None, advice::enabled())?
     } else {
         let uid = field(a, "project_ref")?;
         let scope = Scope::load(db, turn, uid)?;

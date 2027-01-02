@@ -251,6 +251,72 @@ fn v14_resident_material_round_and_replacement_are_versioned() {
 }
 
 #[test]
+fn v16_revision_rounds_resident_checks_frozen_notices_and_amended_question() {
+    use revision_rounds::{amendment, request_round, with_revision_rounds};
+    with_revision_rounds(|| {
+        let f = Fixture::new();
+        let mut s = f.open();
+        let (id, attempt) = issued(&mut s, "before_work", false);
+        let open = open_request(&mut s, &id, &attempt);
+        s.execute("1", &open).unwrap();
+        ready(&mut s, "1");
+        ready(&mut s, "2");
+        opinions(&mut s);
+        let old = fetch(&mut s, "1");
+        assert_eq!(old["allowed_actions"], json!(["conclude", "ask"]));
+        user(&mut s, "demo", command(&old, amendment()));
+        let current = fetch(&mut s, "1");
+        let amended = &current["round_requires"]["amendment_source"];
+        assert!(amended.is_number());
+        assert_ne!(current["notice_id"], old["notice_id"]);
+        assert_eq!(
+            current["allowed_actions"],
+            json!(["conclude", "round", "ask"])
+        );
+        let reply = request_round(&current, amended);
+        assert!(s.execute("1", &submit(&old, reply.clone())).is_err());
+        let r = submit(&current, reply);
+        assert!(s.execute("2", &r).is_err());
+        let mut missing = r.clone();
+        missing["reply"]["sources"] = json!([amended]);
+        assert_eq!(
+            s.execute("1", &missing).unwrap_err().code(),
+            "meeting_opinion_not_cited"
+        );
+        let receipt = s.execute("1", &r).unwrap().0;
+        assert_eq!(receipt["phase"], "PREPARING");
+        drop(s);
+
+        let mut s = f.open();
+        internal(&mut s, W::Recover);
+        assert_eq!(s.execute("1", &r).unwrap().0, receipt);
+        assert_eq!(pending(&mut s, "3")["meetings"], json!([]));
+        ready(&mut s, "2");
+        ready(&mut s, "1");
+        opinions(&mut s);
+        let review = fetch(&mut s, "1");
+        assert_eq!(review["round"], 2);
+        assert_eq!(review["allowed_actions"], json!(["conclude", "ask"]));
+        assert_eq!(
+            s.execute("1", &conclude(&review)).unwrap().0["phase"],
+            "WAITING_USER"
+        );
+        user(
+            &mut s,
+            "demo",
+            command(&review, json!({"action":"meeting.decide","choice":"B"})),
+        );
+        let closing = fetch(&mut s, "1");
+        assert_eq!(
+            s.execute("1", &conclude(&closing)).unwrap().0["phase"],
+            "CLOSED"
+        );
+        assert_eq!(pending(&mut s, "1")["work"], true);
+        assert_eq!(count(&f, "SELECT count(*) FROM meeting_runs"), 0);
+    });
+}
+
+#[test]
 fn v15_after_work_locks_acceptance_only_after_submission() {
     let f = Fixture::new();
     let mut s = f.open();

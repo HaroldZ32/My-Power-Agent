@@ -562,6 +562,8 @@ impl ControlPlaneHandle {
             r#"Resolve the conflict in order.resolution. The workspace holds the draft with independent changes and the left side of conflicting edits. Use project_snapshot with {"action":"conflict","path":"..."} to compare each specified path and resolve only those paths. Inspect differences, test the result, explain each choice in evidence and submit for review. Ask via wait if uncertain."#
         } else if snapshot {
             "You are a member. Only edit files or subtrees explicitly listed in snapshot.write_paths. An empty list is read-only. A single dot grants the project tree. Check snapshot.input and snapshot.dependencies. A sibling delivery or a reply cannot add files to your pinned input. Wait and identify any missing input when blocked."
+        } else if job["order"]["read_only"] == true {
+            "You are a read-only member. Inspect authorized inputs with project_candidate. Submit your contribution and checks in result.evidence. Never edit, commit or push. Use wait with a note for missing inputs."
         } else {
             "You are a member. Use native tools only in this workspace. Verify dependency commits before working. After verification, use agent_channel MCP mpa_git_sync with action push and paths listing your changed files to commit and publish them in your assigned local hub branch. If you already committed, omit paths to publish the existing commit. Do not push with shell commands or access the hub path directly. Report missing dependencies via wait."
         };
@@ -579,12 +581,11 @@ impl ControlPlaneHandle {
                 r#"{role}{rework} {planning}{text} Preserve all user constraints and completed work. Use continue:true only for another batch after wait creates work or supplies an authorized plan. Read later board pages via project_work read with after=next_after. On a child with pending scope_request, check the exact request. Only within order.write_paths and when requires_user is false may you resolve it in actions via {{"action":"scope.decide","id":"child order","scope_id":"exact id","approve":true,"note":"reason"}}. Otherwise wait for the human. Child create actions must specify write_paths within this goal. Omission is read-only."#
             )
         } else {
-            let placement = if verification.is_some() || snapshot_verification {
-                brief::VERIFY_LOCATIONS
-            } else {
-                ""
-            };
-            format!("{role}{placement} Never write outside order.write_paths. The default empty list is read-only. If more access is needed, stop first and return action scope.request with reason, write_paths (relative files or subtrees, or a single dot for the project copy) and optional checkpoint. After refusal narrow the task or ask a question. Report staffing gaps to the Leader using wait and a note. Only the Leader can make a staffing request.")
+            let checks = brief::member_guidance(
+                &job["order"],
+                verification.is_some() || snapshot_verification,
+            );
+            format!("{role}{checks} Never write outside order.write_paths. The default empty list is read-only. If more access is needed, stop first and return action scope.request with reason, write_paths (relative files or subtrees, or a single dot for the project copy) and optional checkpoint. After refusal narrow the task or ask a question. Report staffing gaps to the Leader using wait and a note. Only the Leader can make a staffing request.")
         };
         let local_only = job["order"]["dispatch_scope"]["local_only"] == true;
         let role = if job["order"]["dispatch_scope"].is_object() {
@@ -598,7 +599,7 @@ impl ControlPlaneHandle {
             } else {
                 ""
             };
-            format!("{role} Enforce order.dispatch_scope.exclude on every write, including new files. Use its assignee for implementation when present.{delivery}{candidate}")
+            format!("{role} Enforce order.dispatch_scope.exclude on every write, including new files. Its assignee, when present, is the required contributor.{delivery}{candidate}")
         } else {
             role
         };

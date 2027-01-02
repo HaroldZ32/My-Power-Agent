@@ -3,12 +3,13 @@
 Observed choices determine the history, including waiting streaks. Hypothetical
 choices never feed back into that history, activate a seat or change a queue.
 """
+from collections import Counter, defaultdict
 from fractions import Fraction
-from hashlib import sha256
 import json
 import sys
 
-from attempt_usage import _pool, host_label, verified_pools
+from attempt_usage import (ATTEMPT_STATES, FIELDS, HEX_ID, TRANSPORT, _model_match, _pool,
+                           _source_key, claim_key, host_label, meter_status, verified_pools)
 
 
 def _number(n):
@@ -18,10 +19,6 @@ def _number(n):
 def _require(condition):
     if not condition:
         raise ValueError("invalid or ambiguous replay evidence")
-
-
-def _source_key(source):
-    return sha256(json.dumps(source, separators=(",", ":")).encode()).hexdigest()
 
 
 def _evidence(observations, limits, keys):
@@ -76,14 +73,98 @@ def _rank(rows):
     return eligible[0]["key"]
 
 
-def replay(page, *, pools=None, observations=(), limits=()):
+def _usage_group(g, row, source, bindings):
+    # Never copy arbitrary W24 fields or accept a pool number from a host.
+    provider, model = host_label(g["provider"]), host_label(g["model"])
+    count = g["events"]
+    _require(_number(count) and count > 0)
+    observed, coverage = {}, {}
+    for field in FIELDS:
+        n, value = g["coverage"][field], g["observed"][field]
+        _require(_number(n) and n <= count and (value is None or (_number(value) and n > 0)))
+        _require(value is not None or n == 0 or (row["harness"] == "codex" and n < count))
+        observed[field], coverage[field] = value, n
+    pool, basis = _pool(bindings, source, provider, dict(run_start=row["run_started_ms"],
+                                                        run_end=row["run_ended_ms"]))
+    _require((g["pool"] is None and g["pool_basis"] in ("unknown", "conflict"))
+             or (g["pool_basis"] == "operator_verified" and _number(g["pool"]) and g["pool"] > 0))
+    if g["pool_basis"] == "conflict" or (pool is not None and g["pool"] not in (None, pool)):
+        pool, basis = None, "conflict"
+    _require(g["matches_request"] is None or type(g["matches_request"]) is bool)
+    matches_host = _model_match(host_label(row["host_model"]), provider, model)
+    _require(g["matches_host"] is matches_host)
+    return dict(provider=provider, model=model, events=count, observed=observed, coverage=coverage,
+                matches_request=g["matches_request"], pool=pool, pool_basis=basis,
+                matches_host=matches_host)
+
+
+def _claim_usage(turn, selected, matches, sources, bindings):
+    if len(matches) != 1:
+        return dict(join="ambiguous" if matches else "absent")
+    row = matches[0]
+    if not row.get("claim_key"):
+        return dict(join="unbound")
+    # next_work captures the READY version, then increments it exactly once
+    # before inserting the RUNNING version in the immutable claim and attempt.
+    _require(_number(selected["version"]))
+    expected = claim_key(turn["attempt"], selected["instance"], selected["project"],
+                         selected["order"], selected["version"] + 1, selected["owner"], selected["source"])
+    if row["claim_key"] != expected or row["order_id"] != selected["order"]:
+        return dict(join="mismatch")
+    start, end = row["run_started_ms"], row["run_ended_ms"]
+    claimed, finished = row["started_ms"], row["ended_ms"]
+    if not (_number(start) and _number(claimed) and turn["at_ms"] <= start <= claimed
+            and all(t is None or (_number(t) and claimed <= t) for t in (end, finished))):
+        return dict(join="invalid_time")
+    _require(row["harness"] in TRANSPORT and row["attempt_state"] in (*ATTEMPT_STATES, None))
+    _require(isinstance(row["groups"], list))
+    groups = [_usage_group(g, row, sources.get(selected["source"]), bindings) for g in row["groups"]]
+    status = row["status"]
+    if groups:
+        _require(row["mode"] == ("cumulative" if row["harness"] == "codex" else "delta"))
+        _require(len({(g["provider"], g["model"]) for g in groups}) == len(groups))
+        _require(status == meter_status(groups))
+    else:
+        _require(status in ("conflict", "missing", "missing_file", "unbound", "unreadable", "zstd_unavailable"))
+    # A requested model, zero/unknown output or an incomplete run cannot
+    # demonstrate that the host and metering agreed on a model doing work.
+    corroborated = (row["attempt_state"] == "completed" and end is not None and finished is not None
+                    and len(groups) == 1 and groups[0]["provider"] is not None
+                    and groups[0]["matches_host"] is True and bool(groups[0]["observed"]["output"]))
+    return dict(join="matched", harness=row["harness"], attempt_state=row["attempt_state"],
+                mode=row["mode"] if groups else None,
+                run_ms=end - start if end is not None else None, meter_status=status,
+                corroborated_output=corroborated, groups=groups)
+
+
+def _usage(page, selections, usage, sources, bindings):
+    _require(usage["scope"] == "order_attempts" and usage["unit"] == "tokens"
+             and isinstance(usage["attempts"], list))
+    index = defaultdict(list)
+    for row in usage["attempts"]:
+        _require(isinstance(row["attempt"], str) and HEX_ID.fullmatch(row["attempt"]))
+        index[row["attempt"]].append(row)
+    claims = []
+    for turn, selected in zip(page["turns"], selections):
+        attempt = turn["attempt"]
+        detail = _claim_usage(turn, selected, index.get(attempt, ()), sources, bindings)
+        claims.append(dict(attempt=attempt, **detail))
+    metered = [c for c in claims if c.get("meter_status") in ("partial", "reported_totals")]
+    return dict(unit="tokens", claims=claims, coverage=dict(
+        turns=len(claims), attempts=len(usage["attempts"]), by_join=dict(Counter(c["join"] for c in claims)),
+        with_counts=len(metered), with_all_reported_totals=sum(c["meter_status"] == "reported_totals" for c in metered),
+        with_corroborated_output=sum(c["corroborated_output"] for c in metered),
+        with_verified_pool=sum(all(g["pool"] is not None for g in c["groups"]) for c in metered)))
+
+
+def replay(page, *, pools=None, observations=(), limits=(), usage=None):
     _require(page["format"] == "order_turns.v1" and _number(page["omitted"]))
     bindings = verified_pools([] if pools is None else pools)
     sources = {_source_key(s): s for s, _ in bindings}
     keys = {h["key"] for t in page["turns"] for h in t["heads"]}
     keys.update(t["move_once"]["key"] for t in page["turns"] if "move_once" in t)
     facts = _evidence(observations, limits, keys)
-    identities, claims = {}, {}
+    identities, claims, selections = {}, {}, []
     streak, hard_streak, decisions = {}, {}, []
     previous = 0
     for turn in page["turns"]:
@@ -104,6 +185,7 @@ def replay(page, *, pools=None, observations=(), limits=()):
         else:
             _require(actual in heads)
             selected = heads[actual]
+        selections.append(selected)
         # An appointment or seat change produces a new key in the recorder.
         # Never carry evidence or waiting time over a contradictory export.
         observed = {**heads, actual: selected}
@@ -189,7 +271,11 @@ def replay(page, *, pools=None, observations=(), limits=()):
                               candidates=rows))
         if shifted is not None:
             decisions[-1]["move_once"] = {k: selected[k] for k in ("project", "order", "version", "owner")}
-    return dict(mode="offline", balance=None, omitted=page["omitted"], decisions=decisions)
+    result = dict(mode="offline", balance=None, omitted=page["omitted"], decisions=decisions)
+    # Post-claim measurements must never inform ranking or simulated load.
+    if usage is not None:
+        result["usage"] = _usage(page, selections, usage, sources, bindings)
+    return result
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 //! M64 A2: Typed catalog of user-0 operations, boundary exclusions, and MCP
 //! personal-chat tool schema/dispatch contract verification.
+use crate::store::action::WorkKind;
 use serde_json::{json, Value};
 pub(super) mod governance;
 pub(crate) mod manager;
@@ -434,13 +435,13 @@ pub fn personal_chat_tools(
                     "project":{"type":"string"},
                     "goal":{"type":"string","description":"Selector for an existing goal. Omit on create and put the deliverable in outcome."},
                     "item":{"type":"integer","minimum":1,"description":"For create only. If the human requests distinct deliverables in a single message, select the 1-based item in their original order. Implementation and testing of one deliverable share one item. Never increment on a retry."},
-                    "work_kind":{"type":"string","enum":["change","read_only"],"description":"On create infer whether the requested deliverable needs file changes. For change include only paths specified by the human. Omit unknown paths. A read-only investigation cannot implement changes."},
+                    "work_kind":WorkKind::field_schema(),
                     "outcome":{"type":"string"},
                     "scope":{"type":"string"},
                     "acceptance":{"type":"string"},
                     "verification":{"type":"string"},
-                    "write_paths":{"type":"array","items":{"type":"string"}},
-                    "require_independent":{"type":"boolean"},
+                    "write_paths":{"type":"array","items":{"type":"string"},"description":"For change include only paths specified by the human. Omit unknown paths."},
+                    "require_independent":crate::store::action::Create::require_independent_schema(),
                     "dispatch":{"type":"string","enum":["register","queue","execute","hold"]},
                     "note":{"type":"string"}
                 }),
