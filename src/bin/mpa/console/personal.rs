@@ -328,7 +328,9 @@ impl Thread {
             self.secretary()
                 && t["source"] == "order_result"
                 && t["request_id"].is_string()
-                && t["order_receipt"]["kind"] == "root_question"
+                && (t["order_receipt"]["kind"] == "root_question"
+                    || (t["order_receipt"]["kind"] == "member_question"
+                        && t["order_receipt"]["answer_review"].is_object()))
                 && t["order_receipt"]["status"] == "current"
         })
     }

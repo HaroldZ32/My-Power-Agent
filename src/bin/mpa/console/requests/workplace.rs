@@ -90,7 +90,12 @@ impl Panel {
         if text(recipient).is_empty()
             || text(key).is_empty()
             || receipt["status"] != "current"
-            || receipt["kind"] != "root_question"
+            || !matches!(text(&receipt["kind"]), "root_question" | "member_question")
+            || (receipt["kind"] == "member_question"
+                && (text(&receipt["root_order_id"]).is_empty()
+                    || text(&receipt["forwarded_by"]).is_empty()
+                    || receipt["target"] != receipt["order_id"]
+                    || receipt["owner"] == receipt["forwarded_by"]))
             || text(&review["review_id"]).is_empty()
             || text(&review["asked_by"]).is_empty()
             || text(&review["instance"]).is_empty()
@@ -182,7 +187,9 @@ impl App {
             || turn["source"] != "order_result"
             || turn["to"]["identity"] != self.personal.peer["address"]["identity"]
             || receipt["status"] != "current"
-            || receipt["kind"] != "root_question"
+            || (receipt["kind"] != "root_question"
+                && !(receipt["kind"] == "member_question" && receipt["answer_review"].is_object()))
+            || shown["order_receipt"]["kind"] != receipt["kind"]
             || shown["order_receipt"]["answer_review"] != receipt["answer_review"]
         {
             return Err(tr("Report unavailable", "报告已不可用").into());
@@ -379,6 +386,24 @@ fn order_answer_uses_the_reviewed_report_and_original_option_positions() {
     assert_eq!(decision["choices"], json!([2]));
     receipt["owner"] = json!("8382");
     assert!(Panel::reviewed_order(&json!("event"), &receipt, &json!("p")).is_err());
+}
+
+#[test]
+fn member_question_panel_keeps_the_original_child_author_and_checks_the_referral() {
+    let review = json!({"instance":"i","order_id":"child","order_version":5,"question_id":"q",
+        "revision":2,"asked_by":"8382","review_id":mint_random_hex(8).unwrap()});
+    let receipt = json!({"instance":"i","order_id":"child","version":5,"object":"q","revision":2,
+        "kind":"member_question","status":"current","owner":"8382","answer_review":review,
+        "question":mint_random_hex(8).unwrap(),"options":{"choices":[]},"target":"child",
+        "forwarded_by":"8381","root_order_id":"root"});
+    let panel = Panel::reviewed_order(&json!("event"), &receipt, &json!("p")).unwrap();
+    assert_eq!(panel.request["requester"]["id"], "8382");
+    assert_eq!(panel.request["review"], review);
+    for key in ["target", "forwarded_by", "root_order_id", "answer_review"] {
+        let mut invalid = receipt.clone();
+        invalid[key] = Value::Null;
+        assert!(Panel::reviewed_order(&json!("event"), &invalid, &json!("p")).is_err());
+    }
 }
 
 #[test]
