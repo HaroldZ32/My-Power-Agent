@@ -4,6 +4,7 @@ use super::*;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::{sync::watch, time::timeout};
+mod trial;
 
 const STALE: &str = "Review changed · 请重新核对当前版本";
 pub(in crate::console) type Notices = Arc<Vec<Value>>;
@@ -98,6 +99,7 @@ pub(super) struct Review {
     body: String,
     request: Value,
     local: Option<Value>,
+    trial_root: Option<String>,
 }
 
 fn label(kind: &str) -> &'static str {
@@ -187,7 +189,7 @@ impl App {
         let review = self.personal.handoff.take()?;
         let r = review.request;
         let req = json!({"view":"activity","kind":"order","id":r["id"],"project":review.project,
-            "instance":r["expected_instance"]});
+            "instance":r["expected_instance"],"order_version":r["order_version"]});
         Some((Op::Personal(Operation::Decisions), req.to_string()))
     }
 
@@ -338,6 +340,9 @@ impl App {
                 body,
                 request,
                 local,
+                trial_root: client
+                    .uses_local_socket()
+                    .then(|| text(&goal["integration"]["verification"]["root"]).to_owned()),
             },
         );
         Ok(())
@@ -345,7 +350,7 @@ impl App {
 
     fn show_review(&mut self, op: Operation, review: Review) {
         self.popup_scroll = 0;
-        self.dialog = Some(Dialog::Confirm(Op::Personal(op), review.body.clone()));
+        self.dialog = Some(Dialog::Confirm(Op::Personal(op), review.display_body()));
         self.personal.handoff = Some(review);
     }
 
@@ -355,15 +360,16 @@ impl App {
         op: Operation,
         shown: &str,
     ) -> Result<()> {
-        let Review {
-            project,
-            body,
-            mut request,
-            local,
-        } = self.personal.handoff.take().ok_or(STALE)?;
-        if body != shown || !self.personal_home() || !self.personal.secretary() {
+        let review = self.personal.handoff.take().ok_or(STALE)?;
+        if review.display_body() != shown || !self.personal_home() || !self.personal.secretary() {
             return Err(STALE.into());
         }
+        let Review {
+            project,
+            mut request,
+            local,
+            ..
+        } = review;
         request["request_id"] = json!(nonce()?);
         if op == Operation::DeliverLocal {
             if request["action"] != "delivery.authorize" {
@@ -412,7 +418,8 @@ impl App {
             accepted["revision"]
         );
         if op == Operation::PrepareLocal {
-            let r = prepare(client, &project, &accepted, local.ok_or(STALE)?)
+            let r = self
+                .prepare_delivery_review(client, &project, &accepted, local.ok_or(STALE)?)
                 .await
                 .map_err(|e| {
                     format!(
@@ -425,6 +432,34 @@ impl App {
         }
         Ok(())
     }
+
+    async fn prepare_delivery_review(
+        &mut self,
+        client: &AdminClient,
+        project: &str,
+        accepted: &Value,
+        input: Value,
+    ) -> Result<Review> {
+        let recipient = self.personal.peer["address"].clone();
+        let session = self.personal.session.clone();
+        let order = prepare(client, project, accepted, input).await?;
+        // Both promotion and creating the pending delivery can rotate the
+        // home epoch. Subscribe after those writes and read the new home
+        // page before showing the independently authorized preview. An old
+        // stream's queued resets cannot dismiss the new confirmation.
+        self.reset_personal_view(true);
+        self.personal.stream = None;
+        let page = self.read_personal_page(client, false).await?.ok_or(STALE)?;
+        if !self.install_page(&page, false)
+            || self.personal.peer["address"] != recipient
+            || !self.personal.secretary()
+            || self.personal.session != session
+            || !self.personal.cursor.related_ready()
+        {
+            return Err(STALE.into());
+        }
+        preview_directory(client, project, &order).await
+    }
 }
 
 async fn prepare(
@@ -432,7 +467,7 @@ async fn prepare(
     project: &str,
     accepted: &Value,
     mut input: Value,
-) -> Result<Review> {
+) -> Result<Value> {
     if input["expected_instance"] != accepted["uid"]
         || input["revision"] != accepted["revision"]
         || input["snapshot_id"] != accepted["snapshot_id"]
@@ -448,7 +483,7 @@ async fn prepare(
     {
         return Err(STALE.into());
     }
-    preview_directory(client, project, &order).await
+    Ok(order)
 }
 
 async fn preview_directory(client: &AdminClient, project: &str, order: &Value) -> Result<Review> {
@@ -485,5 +520,6 @@ async fn preview_directory(client: &AdminClient, project: &str, order: &Value) -
         body,
         request,
         local: None,
+        trial_root: None,
     })
 }

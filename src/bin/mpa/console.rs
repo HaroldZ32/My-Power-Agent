@@ -152,6 +152,9 @@ impl Op {
             Self::Personal(personal::Operation::Pending) => tr("Pending decisions", "待处理请求"),
             Self::Personal(personal::Operation::Decisions) => tr("Project decisions", "项目待办"),
             Self::Personal(personal::Operation::AcceptReady) => tr("Review submission", "验收成果"),
+            Self::Personal(personal::Operation::TryReady) => {
+                tr("Prepare trial copy", "生成试用副本")
+            }
             Self::Personal(personal::Operation::DeliverLocal) => {
                 tr("Review local delivery", "核对本机交付")
             }
@@ -772,6 +775,20 @@ impl App {
                     if let Some(next) = self.edit_goal_scope(value) {
                         return Some(next);
                     }
+                }
+                (
+                    Dialog::Confirm(Op::Personal(personal::Operation::AcceptReady), value),
+                    Char('t' | 'T'),
+                ) if key.kind == KeyEventKind::Press
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                    && self.trial_offer() =>
+                {
+                    return Some((
+                        Op::Personal(personal::Operation::TryReady),
+                        std::mem::take(value),
+                    ));
                 }
                 (
                     Dialog::Confirm(Op::Personal(personal::Operation::AcceptReady), value),

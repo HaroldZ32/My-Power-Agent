@@ -17,6 +17,13 @@ use tokio::task::spawn_blocking;
 type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectedView {
+    instance: String,
+    root: String,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Preview,
@@ -37,6 +44,7 @@ enum Request {
     Restore {
         id: String,
         request_id: String,
+        expected: Option<ExpectedView>,
     },
     Merge {
         uid: String,
@@ -208,9 +216,20 @@ impl<'a> SnapshotStore<'a> {
         .await
     }
 
-    async fn restore(&self, id: &str, request_id: &str) -> Result<Value> {
+    async fn restore(
+        &self,
+        id: &str,
+        request_id: &str,
+        expected: Option<ExpectedView>,
+    ) -> Result<Value> {
         let key = key(request_id)?;
+        if let Some(e) = &expected {
+            self.authorize(&e.instance)?;
+        }
         let snapshot = self.record(id).await?;
+        if expected.is_some_and(|e| e.root != snapshot.root) {
+            return Err(Error::Conflict("snapshot_view_changed".into()));
+        }
         let archive = self
             .repo(false)
             .await?
@@ -444,7 +463,11 @@ impl<'a> SnapshotStore<'a> {
                 let changes = self.read(&from).await?.diff(&self.read(&to).await?);
                 Ok(json!({"from":from,"to":to,"changes":changes}))
             }
-            Request::Restore { id, request_id } => self.restore(&id, &request_id).await,
+            Request::Restore {
+                id,
+                request_id,
+                expected,
+            } => self.restore(&id, &request_id, expected).await,
             Request::Retain { id } => self.retain(id, true).await,
             Request::Release { id } => self.retain(id, false).await,
             Request::PreviewGc => self.op(Op::PreviewGc).await,

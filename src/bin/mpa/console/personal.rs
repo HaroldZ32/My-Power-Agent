@@ -22,6 +22,7 @@ pub(super) enum Operation {
     Ready,
     Tray,
     AcceptReady,
+    TryReady,
     PrepareLocal,
     DeliverLocal,
     Records,
@@ -753,6 +754,7 @@ impl App {
             Operation::AnswerOrder => return self.open_order_answer(&client, value).await,
             Operation::Ready => return self.review_ready(&client, value).await,
             Operation::Tray => return self.tray_action(&client, value).await,
+            Operation::TryReady => return self.try_handoff(&client, value).await,
             Operation::AcceptReady | Operation::PrepareLocal | Operation::DeliverLocal => {
                 return self.confirm_handoff(&client, op, value).await;
             }
