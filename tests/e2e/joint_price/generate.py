@@ -21,7 +21,7 @@ def expected(row, basis):
     return [paid, paid - charge(count - returned)]
 
 
-def write(path, obj, mode=0o666):
+def write(path, obj, mode=0o644):
     data = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode()
     with open(path, "xb", opener=lambda name, flags: os.open(name, flags, mode)) as output:
         output.write(data)
@@ -33,7 +33,7 @@ def generate(root, stage="pair", rule="order", fault=None):
         raise ValueError("faults require a pair and an effective rule")
     root.mkdir(mode=0o700)
     delivery = root / "delivery"
-    delivery.mkdir()
+    delivery.mkdir(mode=0o755)
     public = {"standard": [1005, 2, 0, 0], "discount": [1010, 2, 1000, 0]}
     held = {
         "pair": [1005, 2, 1000, 0],

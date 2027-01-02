@@ -110,6 +110,13 @@ class PriceTest(unittest.TestCase):
         self.assertNotIn("display", original["support"])
         service = self.file("pricing")
         raw = service.read_bytes()
+        service.write_bytes(b"{}")
+        unavailable = self.verify("failed")
+        self.assertEqual(unavailable["repair"], ["pricing"])
+        self.assertEqual(unavailable["affected"], ["pricing", "shop", "support"])
+        for name in ("shop", "support"):
+            self.assertEqual(unavailable["projects"][name]["issues"], ["pricing_unavailable"])
+            self.assertNotIn("amounts", unavailable["projects"][name])
         service.write_bytes(raw + b" ")
         old = self.verify("failed")
         self.assertEqual(old["affected"], ["pricing", "shop", "support"])
@@ -139,7 +146,15 @@ class PriceTest(unittest.TestCase):
         finally:
             os.umask(previous)
         path = self.root / "authority.json"
+        self.assertEqual(stat.S_IMODE(self.root.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE((self.root / "delivery").stat().st_mode), 0o755)
+        for public in (self.root / "public.json", self.file("shop"), self.file("support")):
+            self.assertEqual(stat.S_IMODE(public.stat().st_mode), 0o644)
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        path.chmod(0o644)
+        self.assertEqual(self.cli(1)["error"], "invalid_authority")
+        path.chmod(0o600)
+        self.verify("passed")
         self.pin = "0" * 64
         self.assertEqual(self.cli(1)["error"], "invalid_authority")
         evidence = json.loads(path.read_bytes())
@@ -153,6 +168,39 @@ class PriceTest(unittest.TestCase):
                     json.dumps(dict(evidence, oracle={"order": {}, "item": {}})).encode()):
             path.write_bytes(raw)
             self.pin = hashlib.sha256(raw).hexdigest()
+            self.assertEqual(self.cli(1)["error"], "invalid_authority")
+
+    def test_invalid_archive_even_with_an_active_rule(self):
+        self.setup_case()
+        path = self.root / "authority.json"
+        data = json.loads(path.read_bytes())
+        version = data["policy"]["version"]
+        for archive in ({"version": version, "basis": "unknown"},
+                        {"version": "old", "basis": "unknown"},
+                        {"version": version, "basis": "item"},
+                        {"version": version, "basis": "order", "extra": True},
+                        {"basis": "order"}, {"version": []}):
+            path.write_text(json.dumps(dict(data, archive=archive)))
+            self.pin = hashlib.sha256(path.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(ValueError, "invalid_authority"):
+                check(self.root, self.pin)
+        self.setup_case(rule="archive")
+        data = json.loads((self.root / "authority.json").read_bytes())
+        data["archive"]["basis"] = "unknown"
+        raw = json.dumps(data).encode()
+        (self.root / "authority.json").write_bytes(raw)
+        self.pin = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(self.cli(1)["error"], "invalid_authority")
+
+    def test_oversized_amounts_fail_before_calculation_or_report_serialization(self):
+        for token in ("9" * 2201, "10000000000"):
+            self.setup_case()
+            path = self.root / "authority.json"
+            for source in (path, self.file("shop"), self.file("support")):
+                data = json.loads(source.read_bytes())
+                data["data"]["orders"]["standard"] = ["large", "large", 0, 0]
+                source.write_text(json.dumps(data).replace('"large"', token))
+            self.pin = hashlib.sha256(path.read_bytes()).hexdigest()
             self.assertEqual(self.cli(1)["error"], "invalid_authority")
 
     def test_untrusted_candidate_json(self):

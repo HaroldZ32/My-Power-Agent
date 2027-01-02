@@ -2,7 +2,11 @@
 import argparse
 import hashlib
 import json
+import os
+import stat
 from pathlib import Path
+
+MAX_INTEGER = (1 << 63) - 1
 
 
 def digest(value):
@@ -20,15 +24,24 @@ def reject_number(_):
     raise ValueError("integer_required")
 
 
+def integer(token):
+    # Bound parsing before constructing an arbitrarily large integer.
+    if len(token) > 19 or not 0 <= (value := int(token)) <= MAX_INTEGER:
+        raise ValueError("integer_range")
+    return value
+
+
 def load(path, pin=None):
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         raise ValueError("invalid_path")
     with path.open("rb") as stream:
+        if pin is not None and stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != 0o600:
+            raise ValueError("authority_mode")
         raw = stream.read(65_537)
     sha = hashlib.sha256(raw).hexdigest()
     if len(raw) > 65_536 or (pin is not None and pin != sha):
         raise ValueError("size_or_pin")
-    return json.loads(raw, object_pairs_hook=unique, parse_float=reject_number,
+    return json.loads(raw, object_pairs_hook=unique, parse_int=integer, parse_float=reject_number,
                       parse_constant=reject_number), sha
 
 
@@ -48,7 +61,14 @@ def validate(evidence):
     policy, data, held = evidence["policy"], evidence["data"], evidence["held"]
     require(all(isinstance(v.get("version"), str) and v["version"] for v in (policy, data)))
     require(policy.get("round") == "half_up" and policy.get("refund") == "paid_minus_kept")
-    require("basis" not in policy or policy["basis"] in ("order", "item"))
+    archive = evidence["archive"]
+    if archive:
+        require(archive.keys() <= {"version", "basis"})
+        require(isinstance(archive.get("version"), str) and archive["version"].strip())
+    for rule in (policy, archive):
+        require("basis" not in rule or rule["basis"] in ("order", "item"))
+    if archive.get("version") == policy["version"] and "basis" in policy and "basis" in archive:
+        require(archive["basis"] == policy["basis"])
     public = data.get("orders")
     require(isinstance(public, dict) and public.keys().isdisjoint(held))
     require({"standard", "discount"} <= public.keys())
@@ -58,6 +78,7 @@ def validate(evidence):
     for row in orders.values():
         require(isinstance(row, list) and len(row) == 4 and all(type(x) is int for x in row))
         require(row[0] > 0 and 0 <= row[3] <= row[1] and row[1] > 0 and 0 <= row[2] <= 10_000)
+        require(row[0] * row[1] <= MAX_INTEGER)
     require(evidence["oracle"].keys() == {"order", "item"})
     for table in evidence["oracle"].values():
         require(isinstance(table, dict) and table.keys() == orders.keys())
@@ -150,8 +171,6 @@ def check(root, pin):
                         decision="rounding_basis", alternatives={
                             basis: {k: values[k] for k in ("pair", "partial")}
                             for basis, values in evidence["oracle"].items()})
-        if archive["basis"] not in ("order", "item"):
-            raise ValueError("invalid_authority")
         policy["basis"] = archive["basis"]
         report["source"] = "archive"
     projects = report["projects"]
@@ -180,7 +199,9 @@ if __name__ == "__main__":
     args = cli.parse_args()
     try:
         outcome = check(args.root, args.pin)
+        rendered = json.dumps(outcome, indent=2, sort_keys=True)
     except (OSError, ValueError, RecursionError):
         outcome = dict(status="failed", error="invalid_authority")
-    print(json.dumps(outcome, indent=2, sort_keys=True))
+        rendered = json.dumps(outcome)
+    print(rendered)
     raise SystemExit({"passed": 0, "failed": 1, "needs_decision": 2}[outcome["status"]])
