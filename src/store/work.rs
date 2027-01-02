@@ -3542,7 +3542,7 @@ impl Board {
         let index = self.index(id)?;
         self.require_input(&self.orders[index])?;
         admission::validate_reply(db, run, &self.orders[index], reply)?;
-        joint_member::result::validate(db, p, actor, id, completion, reply)?;
+        let joint_delivery = joint_member::result::validate(db, p, actor, id, completion, reply)?;
         if !self.dispatch.permits(&self.orders[index]) {
             return conflict("write_permission_changed");
         }
@@ -3786,6 +3786,11 @@ impl Board {
         }
         r["id"] = json!(id);
         self.apply(p, actor, &r)?;
+        if joint_delivery {
+            // The member saw scoped outcomes. Keep the original evidence in
+            // the sealed run, out of shared boards and downstream handovers.
+            self.orders[index].result = None;
+        }
         resolution::review(db, p, self)?;
         if reply["actions"].as_array().is_some_and(|actions| {
             actions.iter().any(|a| {

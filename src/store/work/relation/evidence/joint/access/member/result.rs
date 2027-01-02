@@ -35,19 +35,19 @@ pub(in crate::store::work) fn validate(
     id: &str,
     completion: Completion<'_>,
     reply: &Value,
-) -> Result<()> {
+) -> Result<bool> {
     if reply["action"] != "submit" {
         if reply.get("verification_ref").is_some() {
             return Err(unavailable());
         }
-        return Ok(());
+        return Ok(false);
     }
     let run = completion.run();
     let Some(g) = Grant::load(db, run, actor)? else {
         if reply.get("verification_ref").is_some() {
             return Err(unavailable());
         }
-        return Ok(());
+        return Ok(false);
     };
     let submitted = core(reply)?;
     let observation = g.prior.as_ref().ok_or_else(unavailable)?;
@@ -94,5 +94,5 @@ pub(in crate::store::work) fn validate(
             return Err(unavailable());
         }
     }
-    Ok(())
+    Ok(true)
 }
