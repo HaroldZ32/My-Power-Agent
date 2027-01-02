@@ -55,6 +55,19 @@ class Replay(unittest.TestCase):
         self.assertEqual(turns[4]["would_delay"], "5")
         self.assertEqual(turns[4]["not_adopted"], "historical_rotation")
 
+    def test_own_deadline_preserves_yields_even_against_earlier_deadlines(self):
+        sample = page(*(turn(i, head(str(i), 10), head("n")) for i in range(1, 6)))
+        facts = [fact(str(i), last_safe_ms=0) for i in range(1, 5)]
+        facts.append(fact("n", end=5, last_safe_ms=1))
+        turns = replay(sample, observations=facts)["decisions"]
+        self.assertEqual([t["candidates"][1]["skips_before"] for t in turns], [0, 1, 2, 3, 4])
+        self.assertEqual(turns[2]["third_yield"], ["n"])
+        self.assertEqual(turns[2]["deadline_conflict"], ["n"])
+        self.assertEqual(turns[3]["suggested"], "4")
+        self.assertEqual(turns[3]["candidates"][1]["reason"], "hard_deadline")
+        self.assertEqual(turns[4]["suggested"], "n")
+        self.assertEqual(turns[4]["candidates"][0]["reason"], "three_yields")
+
     def test_longest_debt_first_when_two_heads_have_yielded_three_times(self):
         sample = page(turn(1, head("a"), head("old")),
                       *(turn(i, head(str(i)), head("new", 9), head("old")) for i in range(2, 6)))

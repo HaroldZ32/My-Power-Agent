@@ -22,17 +22,31 @@ pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
 }
 
 fn release(db: &Connection, o: &Value, repair: &str, run: &str, tests: &str) -> Result<Value> {
+    let mut value = confirmed_version(db, o, Some((repair, run)))?;
+    value["tests"] = json!(tests);
+    Ok(value)
+}
+
+// A local support declaration needs the original approved, published
+// bytes, but cannot substitute for an issue-specific repair or retest.
+pub(in crate::store::work) fn supported(db: &Connection, uid: &str, id: &str) -> Result<Value> {
+    let o = load(db, uid, id)?;
+    confirmed_version(db, &o, None)
+}
+
+fn confirmed_version(db: &Connection, o: &Value, repair: Option<(&str, &str)>) -> Result<Value> {
     if o["state"] != "SUCCEEDED" {
         return conflict("delivery_not_confirmed");
     }
     let source = &o["source"];
     let approval = promotion::approved(db, field(o, "uid")?, source)?;
-    if approval["order_id"] != repair
-        || approval["delivery_run"] != run
+    if repair.is_some_and(|(order, run)| {
+        approval["order_id"] != order || approval["delivery_run"] != run
+    }) || repair.is_none() && approval["local_only"] == true
         || approval["revision"] != source["approved_revision"]
         || approval["root"] != source["root"]
         || approval["verification"]["run"] != source["verification_run"]
-        || source["order_id"] != repair
+        || source["order_id"] != approval["order_id"]
     {
         return conflict("wrong_repair_version");
     }
@@ -59,8 +73,7 @@ fn release(db: &Connection, o: &Value, repair: &str, run: &str, tests: &str) -> 
     }
     Ok(
         json!({"version":format!("v{}",r["revision"]),"revision":r["revision"],
-        "method":r["method"],"snapshot_id":r["snapshot_id"],"digest":field(r,"digest")?,
-        "tests":tests}),
+        "method":r["method"],"snapshot_id":r["snapshot_id"],"digest":field(r,"digest")?}),
     )
 }
 

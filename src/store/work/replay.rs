@@ -121,14 +121,18 @@ impl Head {
         // Count only direct, otherwise unblocked prerequisites. Never inspect
         // goals, prose, cross-project payloads, or infer a due date.
         let blocker = format!("dependency:{}", o.id);
+        let snapshot = format!("missing_snapshot:{}", o.id);
         let waits = b
             .orders
             .iter()
             .filter(|d| {
-                d.state == "READY"
-                    && d.depends_on.contains(&o.id)
-                    && b.dispatch.order(b, d)
-                    && b.blockers(d, p) == [blocker.as_str()]
+                d.state == "READY" && d.depends_on.contains(&o.id) && b.dispatch.order(b, d)
+            })
+            .filter(|d| {
+                // A fresh dependency has no snapshot yet. Both blockers
+                // describe this one prerequisite, never an unrelated lock.
+                let reasons = b.blockers(d, p);
+                reasons == [blocker.as_str()] || reasons == [blocker.as_str(), snapshot.as_str()]
             })
             .count();
         Self {
@@ -200,7 +204,16 @@ impl History {
             self.turns.clear();
             return;
         };
-        if self.turns.len() == LIMIT {
+        // A backwards wall-clock jump invalidates the entire earlier streak.
+        // Keep the current claim as the first observation of the new suffix.
+        if self
+            .turns
+            .back()
+            .is_some_and(|last| last.sample.at_ms > sample.at_ms)
+        {
+            self.omitted += self.turns.len();
+            self.turns.clear();
+        } else if self.turns.len() == LIMIT {
             self.omitted += 1;
             self.turns.pop_front();
         }

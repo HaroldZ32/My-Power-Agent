@@ -144,10 +144,12 @@ def replay(page, *, pools=None, observations=(), limits=()):
             first, skips = streak.get(key, (now, 0))
             risk = f.get("last_safe_ms")
             risk = risk if risk is not None and risk <= now else None
-            if reason or risk is not None:
+            # Deadline risk changes rank, not eligibility. A candidate that
+            # loses to a more urgent claim still yielded this turn.
+            if reason:
                 skips = 0
             if not reason and key != actual:
-                next_streak[key] = (first, skips + 1 if risk is None else 0)
+                next_streak[key] = (first, skips + 1)
             rows.append(dict(key=key, project=h["project"], order=h["order"], owner=h["owner"],
                              version=h["version"], position=index, reason=reason, pool=group,
                              backoff_until_ms=backoff, waits=h["waits"], risk_ms=risk,

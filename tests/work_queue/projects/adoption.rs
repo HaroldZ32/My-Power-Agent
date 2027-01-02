@@ -334,3 +334,221 @@ fn publication_preview_does_not_follow_a_reused_project_name() {
     recreate(&mut s, "a");
     refused(&mut s, "a", stale, "stale_project_instance");
 }
+
+fn binding(board: &Value, index: usize, relation: &Value, doc: &Value) -> Value {
+    let target = &board["orders"][index];
+    json!({"action":"relation.adoption.bind","expected_instance":board["instance"],
+        "request_id":mint_random_hex(12).unwrap(),"version":board["version"],
+        "owner":target["owner"],"order_id":target["id"],"order_version":target["version"],
+        "source":{"kind":"knowledge","relation":relation,"purpose":"contract",
+            "id":doc["id"],"revision":doc["revision"],"fields":["content"]}})
+}
+
+fn check(board: &Value, receipt: &Value) -> Value {
+    json!({"action":"relation.adoption.check","expected_instance":board["instance"],"id":receipt["id"]})
+}
+
+#[test]
+fn publication_binding_is_explicit_idempotent_and_per_consumer() {
+    let (f, mut s) = setup();
+    automatic(&mut s, "b");
+    automatic(&mut s, "c");
+    let a = grant(&mut s, "a", "b");
+    let c = grant(&mut s, "c", "b");
+    let doc = seed(&mut s, "private-title");
+    for (name, link) in [("a", &a), ("c", &c)] {
+        publish(&mut s, link, &doc, json!(["title", "content"]));
+        write(&mut s, name, goal());
+    }
+    let left = list(&mut s, "a");
+    let right = list(&mut s, "c");
+    user(&mut s, "a", preview(&left, 0, &a, &doc, json!(["content"])));
+    let count = || {
+        f.db()
+            .query_row("SELECT count(*) FROM publication_adoptions", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(count(), 0);
+    let req = binding(&left, 0, &a, &doc);
+    let receipt = user(&mut s, "a", req.clone());
+    assert_eq!(receipt["recorded"], true);
+    assert_eq!(receipt.as_object().unwrap().len(), 2);
+    assert_eq!(user(&mut s, "a", req.clone()), receipt);
+    let mut reuse = req.clone();
+    reuse["source"]["fields"] = json!(["title"]);
+    refused(&mut s, "a", reuse, "request_id_conflict");
+    let other = user(&mut s, "c", binding(&right, 0, &c, &doc));
+    assert_eq!(count(), 2);
+    let before = check(&left, &receipt);
+    let second = check(&right, &other);
+    let view = user(&mut s, "a", before.clone());
+    assert_eq!(view["entry"], json!({"content":"public-value"}));
+    assert_eq!(view["kind"], "knowledge");
+    assert!(!view.to_string().contains("private-title"));
+    refused(
+        &mut s,
+        "c",
+        check(&right, &receipt),
+        "publication_unavailable",
+    );
+    assert_eq!(list(&mut s, "a"), left);
+    let cancel = json!({"action":"relation.adoption.cancel","expected_instance":left["instance"],
+        "version":left["version"],"request_id":"cancel-adoption","id":receipt["id"]});
+    let cancelled = user(&mut s, "a", cancel.clone());
+    assert_eq!(user(&mut s, "a", cancel), cancelled);
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(user(&mut s, "a", req), receipt);
+    refused(&mut s, "a", before, "publication_unavailable");
+    assert_eq!(user(&mut s, "c", second.clone())["entry"], view["entry"]);
+    write(&mut s, "c", json!({"action":"relation.revoke","id":c}));
+    drop(s);
+    let mut s = f.open();
+    refused(&mut s, "c", second, "publication_unavailable");
+    let db = f.db();
+    for (item, reason) in [(&receipt, "cancelled"), (&other, "relation_revoked")] {
+        let invalid: String = db
+            .query_row(
+                "SELECT invalid FROM publication_adoptions WHERE id=?",
+                [item["id"].as_str().unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(invalid, reason);
+    }
+    assert!(!db
+        .prepare("SELECT 1 FROM work_log WHERE request->>'action' LIKE 'relation.adoption.%'")
+        .unwrap()
+        .exists([])
+        .unwrap());
+}
+
+#[test]
+fn publication_binding_rechecks_knowledge_identity_and_parent() {
+    let (f, mut s) = setup();
+    automatic(&mut s, "b");
+    let link = grant(&mut s, "a", "b");
+    let doc = seed(&mut s, "initial");
+    publish(&mut s, &link, &doc, json!(["content"]));
+    let root = write(&mut s, "a", goal());
+    let mut task = child("consumer");
+    task["parent"] = root["id"].clone();
+    write(&mut s, "a", task);
+    let board = list(&mut s, "a");
+    let req = binding(&board, 1, &link, &doc);
+    for (key, value, code) in [
+        ("version", json!(1.5), "stale_work_version"),
+        ("order_version", json!(1.5), "adoption_step_changed"),
+        ("owner", json!("0"), "adoption_step_changed"),
+        ("_device", json!("local"), "invalid_version_evidence"),
+        (
+            "expected_instance",
+            json!("former"),
+            "stale_project_instance",
+        ),
+    ] {
+        let mut bad = req.clone();
+        bad[key] = value;
+        refused(&mut s, "a", bad, code);
+    }
+    let mut bad = req.clone();
+    bad["source"]["fields"] = json!(["content", "title"]);
+    refused(&mut s, "a", bad, "publication_unavailable");
+    let receipt = user(&mut s, "a", req.clone());
+    let read = check(&board, &receipt);
+    let db = f.db();
+    let original: String = db
+        .query_row("SELECT body FROM work_boards WHERE project='a'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    for replacement in [
+        "json_set(body,'$.orders[0].planning',json('true'))",
+        // Loading a live root takes its owner from the current appointment.
+        "json_set(body,'$.leader','2')",
+        "json_set(body,'$.orders[1].acceptance','')",
+        "json_set(body,'$.orders[1].owner','1')",
+    ] {
+        db.execute(
+            &format!("UPDATE work_boards SET body={replacement} WHERE project='a'"),
+            [],
+        )
+        .unwrap();
+        refused(&mut s, "a", read.clone(), "publication_unavailable");
+        db.execute(
+            "UPDATE work_boards SET body=? WHERE project='a'",
+            [&original],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        user(&mut s, "a", read.clone())["entry"]["content"],
+        "public-value"
+    );
+    write(
+        &mut s,
+        "b",
+        json!({"action":"knowledge.flag","id":doc["id"],"revision":1,"note":"review"}),
+    );
+    assert_eq!(user(&mut s, "a", req), receipt);
+    refused(&mut s, "a", read.clone(), "publication_unavailable");
+    // Even reverting the state in this disposable fixture cannot revive a
+    // previously invalidated adoption.
+    db.execute(
+        "UPDATE project_knowledge SET state='ACTIVE' WHERE id=?",
+        [doc["id"].as_str().unwrap()],
+    )
+    .unwrap();
+    refused(&mut s, "a", read, "publication_unavailable");
+}
+
+#[test]
+fn publication_binding_follows_neither_a_superseding_revision_nor_a_replacement_owner() {
+    let (f, mut s) = setup();
+    automatic(&mut s, "b");
+    let link = grant(&mut s, "a", "b");
+    let first = seed(&mut s, "old");
+    publish(&mut s, &link, &first, json!(["content"]));
+    write(&mut s, "a", goal());
+    let board = list(&mut s, "a");
+    let receipt = user(&mut s, "a", binding(&board, 0, &link, &first));
+    let old = check(&board, &receipt);
+    write(&mut s, "a", json!({"action":"priority","priority":90}));
+    assert_eq!(
+        user(&mut s, "a", old.clone())["entry"]["content"],
+        "public-value"
+    );
+    let next = write(
+        &mut s,
+        "b",
+        json!({"action":"knowledge.seed","id":first["id"],
+        "base":1,"entry":first["entry"]}),
+    );
+    publish(&mut s, &link, &next, json!(["content"]));
+    refused(&mut s, "a", old, "publication_unavailable");
+    let board = list(&mut s, "a");
+    let receipt = user(&mut s, "a", binding(&board, 0, &link, &next));
+    write(&mut s, "a", json!({"action":"leader","agent":"2"}));
+    refused(
+        &mut s,
+        "a",
+        check(&board, &receipt),
+        "publication_unavailable",
+    );
+    let current = list(&mut s, "a");
+    let latest = user(&mut s, "a", binding(&current, 0, &link, &next));
+    f.db()
+        .execute(
+            "UPDATE project_links SET expires=1,body=json_set(body,'$.expires_ms',1) WHERE id=?",
+            [link.as_str().unwrap()],
+        )
+        .unwrap();
+    refused(
+        &mut s,
+        "a",
+        check(&current, &latest),
+        "publication_unavailable",
+    );
+}

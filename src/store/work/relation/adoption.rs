@@ -7,7 +7,7 @@ const INVALID: &str = "invalid_publication_request";
 const UNAVAILABLE: &str = "publication_unavailable";
 const FIELDS: [&str; 3] = ["title", "content", "tests"];
 
-fn unavailable() -> Error {
+pub(super) fn unavailable() -> Error {
     Error::Conflict(UNAVAILABLE.into())
 }
 
@@ -92,7 +92,7 @@ fn selected(req: &Value) -> Result<BTreeSet<&str>> {
 
 // Bind the real step and the current person/appointment, not a user-supplied
 // deliverable or a displayed name. Ordinary waiting does not preclude a read.
-fn step(db: &Connection, uid: &str, b: &Board, req: &Value) -> Result<Value> {
+pub(super) fn step(db: &Connection, uid: &str, b: &Board, req: &Value) -> Result<Value> {
     let changed = || Error::Conflict("adoption_step_changed".into());
     let order_id = field(req, "order_id")?;
     let o = b
@@ -100,11 +100,17 @@ fn step(db: &Connection, uid: &str, b: &Board, req: &Value) -> Result<Value> {
         .iter()
         .find(|o| o.id == order_id)
         .ok_or_else(changed)?;
-    if req["version"].as_u64() != Some(b.version)
+    if req["expected_instance"] != uid
+        || req["version"].as_u64() != Some(b.version)
         || req["order_version"].as_u64() != Some(o.version)
+        || o.owner == "0"
         || !o.owned_by(field(req, "owner")?)
         || b.needs_transfer(o)
+        || o.parent.is_none() && !b.leader(&o.owner)
         || o.planning
+        || [&o.outcome, &o.scope, &o.acceptance]
+            .iter()
+            .any(|s| s.trim().is_empty())
         || o.hold
         || o.approval
         || !matches!(o.state.as_str(), "READY" | "RUNNING" | "WAITING")
@@ -113,6 +119,10 @@ fn step(db: &Connection, uid: &str, b: &Board, req: &Value) -> Result<Value> {
             !b.orders.iter().any(|root| {
                 root.id == *id
                     && root.parent.is_none()
+                    && root.owner_verified
+                    && b.leader(&root.owner)
+                    && !b.needs_transfer(root)
+                    && !root.planning
                     && !root.hold
                     && !root.approval
                     && matches!(root.state.as_str(), "READY" | "RUNNING" | "WAITING")
@@ -130,6 +140,9 @@ fn step(db: &Connection, uid: &str, b: &Board, req: &Value) -> Result<Value> {
         )
         .optional()?
         .ok_or_else(changed)?;
+    if b.owner_identity(o) != Some(identity.as_str()) {
+        return Err(changed());
+    }
     let recipient = b
         .member_ref(uid, &o.owner, &identity, revision)
         .ok_or_else(changed)?;
@@ -227,6 +240,34 @@ pub(in crate::store::work) fn inspect(
         return invalid(INVALID);
     }
     let relation = field(req, "relation")?;
+    let link = authorized(db, uid, relation, purpose)?;
+    let mut result = if req["action"] == "relation.sources" {
+        catalog(db, &link, req)?
+    } else {
+        preview(db, &link, b, req)?
+    };
+    if link["expires_ms"]
+        .as_i64()
+        .is_none_or(|until| until <= now_ms())
+    {
+        return Err(unavailable());
+    }
+    if result["state"] != "missing_fields" {
+        result["version"] = json!(b.version);
+        result["source"] = json!({
+            "relation":relation,"consumer_instance":uid,"provider_instance":link["to"],
+            "purpose":purpose,"module":link["module"],"applies_to":link["applies_to"],
+            "expires_ms":link["expires_ms"]});
+    }
+    Ok(result)
+}
+
+pub(super) fn authorized(
+    db: &Connection,
+    uid: &str,
+    relation: &str,
+    purpose: &str,
+) -> Result<Value> {
     let link = live(db, relation, uid).map_err(|err| match err {
         Error::Storage(_) => err,
         _ => unavailable(),
@@ -252,23 +293,5 @@ pub(in crate::store::work) fn inspect(
     {
         return Err(unavailable());
     }
-    let mut result = if req["action"] == "relation.sources" {
-        catalog(db, &link, req)?
-    } else {
-        preview(db, &link, b, req)?
-    };
-    if link["expires_ms"]
-        .as_i64()
-        .is_none_or(|until| until <= now_ms())
-    {
-        return Err(unavailable());
-    }
-    if result["state"] != "missing_fields" {
-        result["version"] = json!(b.version);
-        result["source"] = json!({
-            "relation":relation,"consumer_instance":uid,"provider_instance":link["to"],
-            "purpose":purpose,"module":link["module"],"applies_to":link["applies_to"],
-            "expires_ms":link["expires_ms"]});
-    }
-    Ok(result)
+    Ok(link)
 }
