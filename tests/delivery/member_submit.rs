@@ -49,14 +49,39 @@ const TRIAL: &str = r#"    enabled = os.environ["TRIAL"] != "off"
         if info["is_leader"]:
             items=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
             if not items:
+                assert bool(job.get("single_review_available"))==(enabled and not independent),job
                 child=create(job["id"],write_paths=["src/result"])
                 child["outcome"]=job["outcome"]
                 reply=wait(child)
+                if os.environ["TRIAL"]!="on":
+                    reply["single_review"]=dict(verifier="62",checks=job["outcome"])
                 if job.get("planning"):
                     reply["plan"]=dict(scope=job["id"],acceptance=job["id"],verification=job["id"],write_paths=child["write_paths"])
                 return reply
             if items[-1]["state"]!="SUBMITTED":return wait()
             review=dict(action="accept",id=items[-1]["id"],note=job["id"])
+            if os.environ["TRIAL"]=="single":
+                assert len(items)==2 and all(c["state"]=="SUBMITTED" for c in items),items
+                group=job["integration"]
+                assert group["kind"]=="single_review" and group["check_id"]==items[1]["id"]
+                assert snap["input"]==group["snapshot_id"] and not snap["write_paths"]
+                assert items[1]["integration_check"]["passed"] and not items[1]["integration_check"]["independent"]
+                actions=[dict(review,id=c["id"]) for c in items]
+                submit=dict(result,actions=actions,integration_id=group["id"])
+                for c,a in zip(items,actions):
+                    assert work(action="preview",result=submit)["error"]=="stale_child_review"
+                    observation=call("project_candidate",action="file",path="src/result",order_id=c["id"],version=c["version"])
+                    a["review_ref"]=observation["review_ref"]
+                assert actions[0]["review_ref"]!=actions[1]["review_ref"]
+                for batch in ([actions[1]],actions):
+                    premature=dict(action="wait",note=job["id"],actions=batch)
+                    assert work(action="preview",result=premature)["error"]=="stale_child_review"
+                forged=dict(submit,actions=[dict(actions[0],review_ref=actions[1]["review_ref"]),actions[1]])
+                assert work(action="preview",result=forged)["error"]=="stale_child_review"
+                preview=work(action="preview",result=submit)
+                assert preview.get("review_id"),preview
+                assert all(o["state"]=="SUBMITTED" for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"])
+                return submit
             if not job.get("integration"):
                 return dict(wait(review),integrate=dict(orders=[items[0]["id"]],verifier="63" if independent else "62",
                     independent=independent,checks=job["outcome"]))
@@ -82,6 +107,17 @@ for line in sys.stdin:
     if method=="initialize": answer=dict(protocolVersion=1,agentInfo=dict(version="0.2.2-rc.5"))
     if method=="session/new": answer=dict(sessionId="trial")
     if method=="session/prompt":
+        # DSH 0.3.0-rc.5 sends the exact tool title only on the first frame.
+        # Emit the same visible result twice with new IDs, before the first
+        # authenticated work call. Both must refer to one durable checkpoint.
+        if os.environ["TRIAL"] == "off":
+            for index in ["a","b"]:
+                begin=dict(sessionUpdate="tool_call",toolCallId=index,title="bash",
+                           kind="other",status="in_progress",rawInput={})
+                end=dict(sessionUpdate="tool_call_update",toolCallId=index,status="completed",
+                         content=[dict(type="content",content=dict(type="text",text="491"))])
+                for step in (begin,end):
+                    emit(method="session/update",params=dict(sessionId="trial",update=step))
         try: reply=assignment()
         except Exception: reply=dict(error=traceback.format_exc())
         update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text=json.dumps(reply)))
@@ -92,7 +128,7 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
-    for mode in ["on", "off", "independent", "late"] {
+    for mode in ["single", "on", "off", "independent", "late"] {
         let p = TestProject::new();
         let ws = &p.ws;
         let path = create_stub_harness_bin_dir(&ws.root, &["dsh"]);
@@ -112,6 +148,10 @@ async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
                 ("MPA_DSH_SOURCE_HOME", home.to_str().unwrap()),
                 ("HOME", home.to_str().unwrap()),
                 ("ACKS", home.to_str().unwrap()),
+                (
+                    "MPA_SINGLE_REVIEW",
+                    if mode == "off" { "off" } else { "on" },
+                ),
                 (
                     "MPA_MEMBER_SUBMIT_ONCE",
                     if mode == "off" { "off" } else { "on" },
@@ -150,6 +190,26 @@ async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
         for child in &board["orders"].as_array().unwrap()[2..] {
             let history = p.work(json!({"action":"run.history","order_id":child["id"]}));
             assert_eq!(history["items"][0]["mcp_protocol"], "2025-03-26");
+            if mode == "off" {
+                use agent_channel::store::{sha256_bytes, sha256_hex};
+                let db = rusqlite::Connection::open_with_flags(
+                    ws.state_dir().join("mailbox.sqlite3"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                let key = format!("tool:{}", sha256_hex(&sha256_hex("491")));
+                let count: i64 = db
+                    .query_row(
+                        "SELECT count(*) FROM order_checkpoints WHERE run=? AND digest=?",
+                        rusqlite::params![
+                            child["delivery_run"].as_str().unwrap(),
+                            sha256_bytes(&key)
+                        ],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 1);
+            }
             let ticket = fs::read_to_string(home.join(child["id"].as_str().unwrap())).unwrap();
             let receipt = p.work(json!({"action":"run.receipt","ticket":ticket}));
             assert_eq!(receipt["order_id"], child["id"]);
@@ -172,6 +232,15 @@ async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
             assert!(root["integration"].is_null());
         } else {
             assert_eq!(root["state"], "SUBMITTED", "{mode}: {board}");
+            let history = p.work(json!({"action":"run.history","order_id":root["id"]}));
+            assert_eq!(
+                history["items"].as_array().unwrap().len(),
+                if mode == "single" { 2 } else { 3 },
+                "{mode}: {board}"
+            );
+            assert_eq!(root["integration"]["kind"], "goal");
+            assert_eq!(board["orders"][2]["state"], "ACCEPTED");
+            assert_eq!(board["orders"][3]["state"], "ACCEPTED");
             let v = p.work(approve(&board, 1));
             assert_eq!(v["local_only"], true);
             assert_eq!(v["verification"]["independent"], mode == "independent");

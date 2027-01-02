@@ -57,8 +57,8 @@ fn names(input: &Value, k: &str) -> Result<Vec<String>> {
 }
 
 fn question(a: &Value, input: &mut Value) -> Result<()> {
-    for k in ["question", "impact"] {
-        input[k] = json!(field(a, k)?);
+    for (key, limit) in [("question", 2048), ("impact", 1536)] {
+        input[key] = json!(meetings::label(a, key, limit)?);
     }
     input["options"] = a.get("options").cloned().unwrap_or(json!([]));
     Ok(())
@@ -323,7 +323,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             Err(q) => return Ok(q),
         };
         input["goal"] = goal["id"].clone();
-        input["topic"] = json!(field(a, "topic")?);
+        input["topic"] = json!(meetings::label(a, "topic", 512)?);
         if input["kind"].is_null() {
             input["kind"] = json!(if flag(a, "technical")? {
                 "technical"
@@ -512,9 +512,9 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             }
             "reopen" => {
                 input["meeting_revision"] = m["meeting_revision"].clone();
-                for k in ["topic", "question", "impact"] {
-                    if a.get(k).is_some_and(|v| !v.is_null()) {
-                        input[k] = json!(field(a, k)?);
+                for (key, limit) in [("topic", 512), ("question", 2048), ("impact", 1536)] {
+                    if a.get(key).is_some_and(|v| !v.is_null()) {
+                        input[key] = json!(meetings::label(a, key, limit)?);
                     }
                 }
                 if let Some(opts) = a.get("options").filter(|v| !v.is_null()) {
@@ -559,29 +559,13 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             "takeover" => {
                 input["meeting_revision"] = m["meeting_revision"].clone();
                 for k in ["conclusion", "basis", "conditions"] {
-                    let s = field(a, k)?.trim();
-                    if s.is_empty()
-                        || s.len() > 2048
-                        || s.chars()
-                            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-                    {
-                        return invalid("invalid_meeting_text");
-                    }
-                    input[k] = json!(s);
+                    input[k] = json!(meetings::label(a, k, 2048)?.trim());
                 }
             }
             "speak" => {
                 input["question_id"] = q["question_id"].clone();
                 input["revision"] = q["revision"].clone();
-                let s = field(a, "text")?.trim();
-                if s.is_empty()
-                    || s.len() > 2048
-                    || s.chars()
-                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-                {
-                    return invalid("invalid_meeting_text");
-                }
-                input["text"] = json!(s);
+                input["text"] = json!(meetings::label(a, "text", 2048)?.trim());
                 if let Some(sk) = a.get("speak_kind").filter(|v| !v.is_null()) {
                     let kind = sk
                         .as_str()
@@ -609,7 +593,7 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
                     input["choice"] = json!(((b'A' + n as u8 - 1) as char).to_string());
                 } else {
                     input["choice"] = json!("custom");
-                    input["text"] = json!(field(a, "answer")?);
+                    input["text"] = json!(meetings::label(a, "answer", 2048)?);
                 }
             }
             _ => return invalid("invalid_meeting_action"),

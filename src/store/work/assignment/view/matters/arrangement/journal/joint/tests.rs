@@ -2,6 +2,8 @@
 //! issuance, proposal and digest grant writers on an isolated mailbox.
 use super::*;
 use crate::store::test_clock;
+use personal::manager_queue::verification::test_enabled;
+use relation::evidence::joint::access::approve;
 
 const TEAMS: [(&str, &str, &str); 3] = [
     ("first", "8521", "8522"),
@@ -13,7 +15,7 @@ fn key() -> String {
     mint_random_hex(16).unwrap()
 }
 
-pub(in crate::store::work) fn issue(s: &mut Store) -> Result<Value> {
+fn intake(s: &mut Store) -> Result<(Value, Vec<Value>)> {
     s.secretary(&json!({"action":"profile","role":"secretary","version":0,
         "profile":{"harness":"pi","model":"fixture/bench"}}))?;
     s.secretary(&json!({"action":"profile","role":"manager","version":1,
@@ -64,14 +66,25 @@ pub(in crate::store::work) fn issue(s: &mut Store) -> Result<Value> {
     let t = s
         .secretary(&json!({"action":"personal.acquire","request_id":turn}))?
         .value;
-    let mut members = Vec::new();
+    let mut items = Vec::new();
     for (i, (name, _, _)) in TEAMS.iter().enumerate() {
         let uid = knowledge::uid(&s.db, name)?;
+        items.push(
+            json!({"item":i+1,"goal":key(),"project_ref":uid,"intent":"execute",
+            "constraints":{"work_kind":"read_only"}}),
+        );
+    }
+    Ok((t, items))
+}
+
+pub(in crate::store::work) fn issue(s: &mut Store) -> Result<Value> {
+    let (t, items) = intake(s)?;
+    let mut members = Vec::new();
+    for item in items {
         let a = s
             .secretary(&json!({"action":"personal.tool","tool":"assignment_create",
-            "request_id":turn,"attempt":t["starts"],"actor":t["to"]["id"],
-            "args":{"item":i+1,"goal":key(),"project_ref":uid,"intent":"execute",
-                "constraints":{"work_kind":"read_only"}}}))?
+            "request_id":t["request_id"],"attempt":t["starts"],"actor":t["to"]["id"],
+            "args":item}))?
             .value;
         members.push(
             json!({"assignment_ref":a["assignment_ref"],"operation_id":a["operation_id"],
@@ -259,6 +272,10 @@ pub(in crate::store::work) fn fixture(
 ) -> Result<Context> {
     let who = address::role(tx, "0", "secretary", None)?.address.identity;
     super::super::request(tx, &who, request, true)?;
+    candidates(tx, request, expires)
+}
+
+fn candidates(tx: &Transaction<'_>, request: &Value, expires: i64) -> Result<Context> {
     for (name, leader, member) in TEAMS {
         prepare(tx, name, leader, member)?;
     }
@@ -275,17 +292,28 @@ pub(in crate::store::work) fn fixture(
     )
 }
 
-#[test]
-fn joint_context_caps_material_approval_at_the_manager_deadline() -> Result<()> {
-    use relation::evidence::joint::access::approve;
-    let mut s = Store::open(std::path::Path::new(":memory:"), 32, Default::default())?;
-    let anchor = issue(&mut s)?;
+// Keep the returned guard alive while checking the same manager selection.
+// Both grants bind the unclaimed member step. No member Run is fabricated.
+pub(in crate::store::work) fn managed_fixture(
+    s: &mut Store,
+) -> Result<(Value, Context, impl Drop)> {
+    let guard = test_enabled(true);
+    let (turn, items) = intake(s)?;
+    let members: Vec<_> = items
+        .iter()
+        .map(|item| json!({"item":item["item"],"required":true,"deliverable":key()}))
+        .collect();
+    let args = json!({"items":items,"arrangement":{"anchor_item":1,"purpose":key(),
+        "members":members,"joint_checks":[{"inputs":[2,1],"verifier_item":3}]}});
+    let (anchor, pin) = s.test_issue_joint_batch(turn, &args)?;
     let tx = s.db.transaction()?;
-    let now = now_ms();
-    let term = now + 10_000;
-    let grants = now + 60_000;
-    let context = fixture(&tx, &anchor, grants)?;
-    assert_eq!(context.expires_ms, grants);
+    let context = candidates(&tx, &anchor, now_ms() + 10 * 60_000)?;
+    assert_eq!(context.manager_selection.as_deref(), Some(pin.as_str()));
+    tx.commit()?;
+    Ok((anchor, context, guard))
+}
+
+fn preview_request(anchor: &Value, context: &Context, expires: i64) -> Value {
     let inputs: Vec<_> = context
         .providers
         .iter()
@@ -297,17 +325,54 @@ fn joint_context_caps_material_approval_at_the_manager_deadline() -> Result<()> 
             })
         })
         .collect();
-    let preview = |expires: i64| {
-        approve(
-            &tx,
-            "review",
-            &json!({
-                "action":"relation.joint.preview","assignment_ref":anchor["assignment_ref"],
-                "revision":1,"operation_id":anchor["operation_id"],"arrangement_revision":1,
-                "check_index":0,"expected_instance":context.uid,"inputs":inputs,"expires_ms":expires
-            }),
-        )
-    };
+    json!({
+        "action":"relation.joint.preview","assignment_ref":anchor["assignment_ref"],
+        "revision":1,"operation_id":anchor["operation_id"],"arrangement_revision":1,
+        "check_index":0,"expected_instance":context.uid,"inputs":inputs,"expires_ms":expires
+    })
+}
+
+#[test]
+fn joint_preview_recognizes_the_original_manager_selection_before_claim() -> Result<()> {
+    let mut s = Store::open(std::path::Path::new(":memory:"), 32, Default::default())?;
+    let (anchor, context, _manager) = managed_fixture(&mut s)?;
+    let tx = s.db.transaction()?;
+    let project = Store::query_project(&tx, "review")?.unwrap();
+    let board = Board::load(&tx, &project)?;
+    let member = &board.orders[board.index(&context.step_id)?];
+    assert!(member.read_only && member.write_paths.is_empty());
+    assert_eq!(member.state, "READY");
+    assert!(member.run.is_none() && member.delivery_run.is_none());
+    let request = preview_request(&anchor, &context, context.expires_ms);
+    let before = tx.total_changes();
+    let preview = approve(&tx, "review", &request)?;
+    assert_eq!(preview["state"], "preview");
+    assert_eq!(preview["manager_recommended"], true);
+    assert_eq!(preview["providers"].as_array().unwrap().len(), 2);
+    assert_eq!(preview["recipient"]["step_id"], context.step_id);
+    assert!(preview.get("plans").is_none());
+    let _off = test_enabled(false);
+    assert!(approve(&tx, "review", &request)?
+        .get("manager_recommended")
+        .is_none());
+    assert_eq!(tx.total_changes(), before);
+    Ok(())
+}
+
+#[test]
+fn joint_context_caps_material_approval_at_the_manager_deadline() -> Result<()> {
+    let _manager = test_enabled(true);
+    let mut s = Store::open(std::path::Path::new(":memory:"), 32, Default::default())?;
+    let anchor = issue(&mut s)?;
+    let tx = s.db.transaction()?;
+    let now = now_ms();
+    let term = now + 10_000;
+    let grants = now + 60_000;
+    let context = fixture(&tx, &anchor, grants)?;
+    assert_eq!(context.expires_ms, grants);
+    assert!(context.manager_selection.is_none());
+    let preview =
+        |expires: i64| approve(&tx, "review", &preview_request(&anchor, &context, expires));
     let appoint = |expires: Option<i64>| {
         tx.execute(
             "UPDATE director_manager SET policy=json_set(policy,'$.expires_ms',?) WHERE slot=1",
@@ -315,7 +380,7 @@ fn joint_context_caps_material_approval_at_the_manager_deadline() -> Result<()> 
         )
     };
     test_clock::at(now, || -> Result<()> {
-        assert!(preview(grants).is_ok());
+        assert_eq!(preview(grants)?["manager_recommended"], false);
         appoint(Some(grants + 1000))?;
         assert!(preview(grants).is_ok());
         assert!(preview(grants + 1).is_err());

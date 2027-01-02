@@ -18,6 +18,52 @@ struct Input {
     expected_digest: String,
 }
 
+// An optional restriction on a local comparison. These references can only
+// narrow the unique recipient already resolved from the original arrangement.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RequiredVerifier {
+    step_id: String,
+    step_version: u64,
+    member: String,
+    leader: String,
+}
+
+impl RequiredVerifier {
+    fn scope(&self, db: &Connection, c: &assignment::joint::Context) -> Result<Value> {
+        // Only the live, enabled manager resolver can supply this selection.
+        // The regular resolver already checks both read-only orders, the two
+        // appointments and independence from all contributing people.
+        let selection = c.manager_selection.as_ref().ok_or_else(unavailable)?;
+        if self.step_id != c.step_id
+            || self.step_version != c.step_version
+            || self.member != c.member.id
+            || self.leader != c.leader.id
+        {
+            return Err(unavailable());
+        }
+        // Local observations can ordinarily cover running or waiting steps.
+        // This narrower check is only for a ready step before its claim.
+        let (project, board) = active(db, &c.uid)?;
+        let step = &board.orders[board.index(&c.step_id)?];
+        if step.state != "READY"
+            || step.run.is_some()
+            || step.delivery_run.is_some()
+            || db
+                .prepare_cached(
+                    "SELECT 1 FROM work_runs WHERE project=? AND order_id=? AND ended_ms IS NULL",
+                )?
+                .exists(params![project.name, step.id])?
+        {
+            return Err(unavailable());
+        }
+        // The step digest pins the member's runtime. Also invalidate this
+        // preview if the named reviewer's configured runtime changes.
+        let reviewer = board.seats.get(&c.leader.id).ok_or_else(unavailable)?;
+        Ok(json!(["joint-verifier-v1", c.digest, selection, reviewer]))
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Effect {
@@ -29,6 +75,8 @@ struct Effect {
     expected_instance: String,
     expires_ms: i64,
     inputs: Vec<Input>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    required_verifier: Option<RequiredVerifier>,
 }
 
 fn malformed() -> Error {
@@ -107,6 +155,11 @@ pub(in crate::store::work) fn approve(
     // Both phases independently derive the complete check and review scope.
     // No preview data or plan supplied by the client is trusted on replay.
     let purpose = "local_digest_comparison";
+    let scope = match &effect.required_verifier {
+        Some(required) => required.scope(db, &c).map_err(hidden)?,
+        // Preserve the original digest and request shape for existing clients.
+        None => json!(c.digest),
+    };
     let authorization_digest = sha256_hex(
         &json!([
             "joint-compare-v1",
@@ -115,7 +168,7 @@ pub(in crate::store::work) fn approve(
             purpose,
             projection::FORMAT,
             project,
-            c.digest,
+            scope,
             effect
         ])
         .to_string(),
@@ -201,6 +254,9 @@ pub(in crate::store::work) fn approve(
     let mut preview = json!(effect);
     preview["state"] = json!("preview");
     preview["purpose"] = json!(purpose);
+    if personal::manager_queue::verification::enabled() {
+        preview["manager_recommended"] = json!(c.manager_selection.is_some());
+    }
     preview["format"] = json!(projection::FORMAT);
     preview["environment"] = json!(c.environment);
     preview["providers"] = Value::Array(providers);

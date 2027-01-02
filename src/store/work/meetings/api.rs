@@ -43,7 +43,14 @@ fn list(db: &Connection, uid: &str, r: &Value, b: &Board, p: &ProjectRecord) -> 
     let filter = |key| r.get(key).map(|_| field(r, key)).transpose();
     let search = r
         .get("search")
-        .map(|_| label(r, "search", 256))
+        .map(|_| {
+            // Search keys have an explicit byte budget in the public API.
+            let key = label(r, "search", 256)?;
+            if key.len() > 256 {
+                return invalid("invalid_meeting_text");
+            }
+            Ok(key)
+        })
         .transpose()?;
     // Filter before pagination. Search only the readable, instance-scoped
     // projection and minute values. Never treat user text as a LIKE pattern.

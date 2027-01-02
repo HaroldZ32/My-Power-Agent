@@ -29,7 +29,7 @@ RELEASE="$PWD/target/release"
 
 核对预检结果后安装。在执行[首次配置](../scripts/trial/setup.py)前不要单独启动试用服务。逐条检查输出，失败就停在该步。
 
-默认由 Pi 担任负责人和成员。要让全部角色都用 DSH，把下面的 `TEAM=pi` 改为 `TEAM=dsh`。这个版本即使选择 `--team dsh`，安装和启动仍要求两套宿主、登录文件、Node.js 和 Pi SDK 通过检查。
+默认由 Pi 担任负责人和成员。要让全部角色都用 DSH，把下面的 `TEAM=pi` 改为 `TEAM=dsh`。两种配置均关闭加速试验。只有在全新安装中明确选择 `TEAM=dsh-fast`，才会同时试用 [DSH 成员单次提交](snapshots.zh-CN.md#dsh-成员单次提交试验)和[单成员候选复核](snapshots.zh-CN.md#单成员候选复核试验)。三个选项均要求两套宿主、登录文件、Node.js 和 Pi SDK 通过检查。
 
 ```bash
 /usr/bin/python3 -I -B scripts/trial/trial-stage.py --release "$RELEASE" --install
@@ -39,17 +39,19 @@ TEAM=pi
 /usr/bin/python3 -I -B scripts/trial/setup.py --home "$HOME" --team "$TEAM"
 ```
 
-安装结果应显示 `installed` 为真。后三条依次返回 `pristine`、`configured`、`verified`，每次核对 `team` 是否符合选择。第二条配置命令会启动试用服务，导入一个经摘要确认的空目录，通过管理入口组队并保存中文偏好。核对结果只说明角色、范围和配置相符。
+安装结果应显示 `installed` 为真。后三条依次返回 `pristine`、`configured`、`verified`。每次核对 `team` 和 `fast_path`。选择 `dsh-fast` 时应为 `dsh` 和 `true`。第二条配置命令会启动试用服务，导入一个经摘要确认的空目录，通过管理入口组队并保存中文偏好。
+
+配置和复核还会检查当前试用服务的启动环境。核对 `runtime_fast_path` 与 `fast_path` 一致。如果系统限制读取进程环境，前者为 `null`，只能确认保存的配置，不能据此记录试验已生效。发现运行设置不符时复核会停止，不会切换或重启服务。两个开关只让符合条件的工单有机会选用相应流程。实际采用须查提交和复核回执，仍要实测候选、由负责人审查并由用户验收。两项试验没有承诺提速。
 
 | 角色 | 宿主和模型 | 授权范围 |
 | --- | --- | --- |
 | 秘书 | DSH，`deepseek-official/deepseek-v4-flash`，high | 首页个人对话 |
 | 总经理 | DSH，同上 | L2，仅限本次 `studio` 实例，可组织派工、调序和要求返工。未设到期时间，未启用主动观察 |
-| 负责人和一位成员 | `--team pi` 用 Pi，`zai-coding-cn/glm-5.3-flash`，low。 `--team dsh` 与秘书共用 DSH 模型档案，high | 该项目两个独立席位，默认配置仅用于本项目 |
+| 负责人和一位成员 | `--team pi` 用 Pi，`zai-coding-cn/glm-5.3-flash`，low。`--team dsh` 和 `--team dsh-fast` 与秘书共用 DSH 模型档案，high | 该项目两个独立席位，默认配置仅用于本项目 |
 
 三人的私聊分别绑定本人模型。新项目不会继承经理委托。配置不打开项目自动执行总开关，不授予跨项目共享、设备配对或 Git 发布权限。已授权的交办仍会调用模型。
 
-日常启动直接运行 `mpa-try`。复核时给 `setup.py` 传入首次配置的 `--team` 选项。省略时默认 `pi`，没有 `team` 字段的旧回执也按 Pi 复核。已配置的试用环境不支持原地更换团队，传入另一种配置时即使带 `--apply` 也会拒绝。
+日常启动直接运行 `mpa-try`。复核时给 `setup.py` 传入首次配置的 `--team` 选项。省略时默认 `pi`，没有 `team` 字段的旧回执也按 Pi 复核。启动器以私有回执 `~/.mpa-try/faststart.json` 恢复首配选择，旧回执按关闭处理。只有 `dsh-fast` 会在冷启动时传入 `MPA_MEMBER_SUBMIT_ONCE=on` 和 `MPA_SINGLE_REVIEW=on`，终端设置的这两个变量均被忽略。更换团队、开启或退出试验都要另建全新隔离环境，带 `--apply` 也不能原地切换。需要停用现有试验时，先按下节核对工作、停写和备份，保留原安装及回执。
 
 ## 隔离边界和故障处理
 

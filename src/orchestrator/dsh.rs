@@ -1,4 +1,5 @@
 mod activity;
+mod outcomes;
 mod permissions;
 
 use crate::memory::config::ensure_private_dir;
@@ -51,6 +52,7 @@ struct DshSessionState {
     meta: DshSessionMeta,
     turn_buffer: String,
     permissions: Permissions,
+    outcomes: outcomes::Calls,
     turn_active: bool,
     cancelled_by_host: bool,
     prompt_task: Option<Arc<tokio::task::AbortHandle>>,
@@ -1534,8 +1536,25 @@ impl DshHost {
                             );
                         }
                     }
+                    let mut result_name = None;
                     if matches!(kind, "tool_call" | "tool_call_update") {
-                        if let Some(st) = sessions_ref.lock().await.get_mut(&sid) {
+                        // The response reader may already have settled the request
+                        // before the task waiting on its result clears turn_active.
+                        let pending = pending_reader.lock().await;
+                        let mut sessions = sessions_ref.lock().await;
+                        if let Some(st) = sessions.get_mut(&sid) {
+                            if work_run {
+                                let request = &st.permissions.request;
+                                if stopping.load(Ordering::SeqCst)
+                                    || st.meta.session_id != sid
+                                    || !st.active_for(ext_sid, role)
+                                    || request.is_empty()
+                                    || !pending.contains_key(request)
+                                {
+                                    continue;
+                                }
+                                result_name = Some(st.outcomes.observe(request, &val));
+                            }
                             if st.active_for(ext_sid, role) {
                                 if st.permissions.observe(update) {
                                     if let Some(call) = update["toolCallId"].as_str() {
@@ -1547,6 +1566,8 @@ impl DshHost {
                                     st.turn_buffer.clear();
                                 }
                             }
+                        } else if work_run {
+                            continue;
                         }
                     }
                     match kind {
@@ -1567,7 +1588,8 @@ impl DshHost {
                             }
                         }
                         "tool_call_update" => {
-                            if let Some(step) = super::turn_memory::tool_update(&sid, update, None)
+                            if let Some(step) =
+                                super::turn_memory::tool_update(&sid, update, result_name)
                             {
                                 let _ = events.send(step);
                             }
@@ -1602,7 +1624,7 @@ impl DshHost {
                                 Some("completed" | "failed" | "cancelled")
                             ) {
                                 if let Some(step) =
-                                    super::turn_memory::tool_update(&sid, update, None)
+                                    super::turn_memory::tool_update(&sid, update, result_name)
                                 {
                                     let _ = events.send(step);
                                 }
@@ -2202,6 +2224,7 @@ impl HarnessHost for DshHost {
                         meta: meta.clone(),
                         turn_buffer: String::new(),
                         permissions: Permissions::default(),
+                        outcomes: outcomes::Calls::default(),
                         turn_active: false,
                         cancelled_by_host: false,
                         prompt_task: None,
@@ -2301,6 +2324,7 @@ impl HarnessHost for DshHost {
                     meta,
                     turn_buffer: String::new(),
                     permissions: Permissions::default(),
+                    outcomes: outcomes::Calls::default(),
                     turn_active: true,
                     cancelled_by_host: false,
                     prompt_task: None,
@@ -2517,6 +2541,7 @@ impl HarnessHost for DshHost {
                                 meta: meta.clone(),
                                 turn_buffer: String::new(),
                                 permissions: Permissions::default(),
+                                outcomes: outcomes::Calls::default(),
                                 turn_active: false,
                                 cancelled_by_host: false,
                                 prompt_task: None,
@@ -2633,6 +2658,7 @@ impl HarnessHost for DshHost {
                         meta: meta.clone(),
                         turn_buffer: String::new(),
                         permissions: Permissions::default(),
+                        outcomes: outcomes::Calls::default(),
                         turn_active: true,
                         cancelled_by_host: false,
                         prompt_task: None,
