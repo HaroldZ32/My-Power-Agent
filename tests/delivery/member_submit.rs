@@ -107,6 +107,17 @@ for line in sys.stdin:
     if method=="initialize": answer=dict(protocolVersion=1,agentInfo=dict(version="0.2.2-rc.5"))
     if method=="session/new": answer=dict(sessionId="trial")
     if method=="session/prompt":
+        # DSH 0.3.0-rc.5 sends the exact tool title only on the first frame.
+        # Emit the same visible result twice with new IDs, before the first
+        # authenticated work call. Both must refer to one durable checkpoint.
+        if os.environ["TRIAL"] == "off":
+            for index in ["a","b"]:
+                begin=dict(sessionUpdate="tool_call",toolCallId=index,title="bash",
+                           kind="other",status="in_progress",rawInput={})
+                end=dict(sessionUpdate="tool_call_update",toolCallId=index,status="completed",
+                         content=[dict(type="content",content=dict(type="text",text="491"))])
+                for step in (begin,end):
+                    emit(method="session/update",params=dict(sessionId="trial",update=step))
         try: reply=assignment()
         except Exception: reply=dict(error=traceback.format_exc())
         update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text=json.dumps(reply)))
@@ -179,6 +190,26 @@ async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
         for child in &board["orders"].as_array().unwrap()[2..] {
             let history = p.work(json!({"action":"run.history","order_id":child["id"]}));
             assert_eq!(history["items"][0]["mcp_protocol"], "2025-03-26");
+            if mode == "off" {
+                use agent_channel::store::{sha256_bytes, sha256_hex};
+                let db = rusqlite::Connection::open_with_flags(
+                    ws.state_dir().join("mailbox.sqlite3"),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap();
+                let key = format!("tool:{}", sha256_hex(&sha256_hex("491")));
+                let count: i64 = db
+                    .query_row(
+                        "SELECT count(*) FROM order_checkpoints WHERE run=? AND digest=?",
+                        rusqlite::params![
+                            child["delivery_run"].as_str().unwrap(),
+                            sha256_bytes(&key)
+                        ],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 1);
+            }
             let ticket = fs::read_to_string(home.join(child["id"].as_str().unwrap())).unwrap();
             let receipt = p.work(json!({"action":"run.receipt","ticket":ticket}));
             assert_eq!(receipt["order_id"], child["id"]);
