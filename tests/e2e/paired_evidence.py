@@ -133,10 +133,8 @@ def goals(pair, rows, elapsed):
                 require(number(row[k]) and row[k] <= elapsed)
         if state == "accepted":
             require("revision" in row)
-            if row.get("progress_ms") is not None and row.get("usable_ms") is not None:
-                require(row["progress_ms"] <= row["usable_ms"])
-            if row.get("usable_ms") is not None and row.get("accepted_ms") is not None:
-                require(row["usable_ms"] <= row["accepted_ms"])
+            times = [row[k] for k in ("progress_ms", "usable_ms", "accepted_ms") if row.get(k) is not None]
+            require(times == sorted(times))
         else:
             require(row.get("accepted_ms") is None and row.get("usable_ms") is None)
             require(row.get("first_pass") is not True)
@@ -192,11 +190,16 @@ def measure(plan, pair, run, reasons):
     require(number(elapsed) and elapsed <= pair["window_ms"])
     observed = goals(pair, run["goals"], elapsed)
     accepted = sum(g["state"] == "accepted" for g in observed)
-    if accepted != len(observed):
+    # D measures ordinary progress at the cutoff. Only those pending goals
+    # can lack a final outcome. Keep them in the observations and denominators.
+    required = observed
+    if group == "D":
+        required = observed[:1] + [g for g in observed[1:] if g["state"] != "pending"]
+    if accepted != len(required):
         reasons.add("unfinished")
     if any(g["state"] == "missing" for g in observed):
         reasons.add("missing_goal")
-    if any(g.get("first_pass") is None for g in observed):
+    if any(g.get("first_pass") is None for g in required):
         reasons.add("first_pass_unknown")
 
     def finish(rows, field):
@@ -207,7 +210,9 @@ def measure(plan, pair, run, reasons):
 
     # D's first goal is the predeclared urgent one. The others progress independently.
     usable = finish(observed[:1] if group == "D" else observed, "usable_ms")
-    final = finish(observed, "accepted_ms")
+    final = finish(required, "accepted_ms")
+    if len(required) != len(observed):
+        final = None  # The last acceptance so far is not a whole-run finish time.
     if usable is not None and pair["deadline_ms"] is not None and usable > pair["deadline_ms"]:
         reasons.add("deadline_missed")
     waits = run.get("waits")
@@ -246,16 +251,17 @@ def measure(plan, pair, run, reasons):
     if group == "D":
         if elapsed != pair["window_ms"]:
             reasons.add("short_window")
-        remaining = [g.get("progress_ms") for g in observed[1:]]
+        remaining = [g.get("progress_ms") if g["state"] in ("accepted", "pending") else None
+                     for g in observed[1:]]
         result["ordinary_max_wait_ms"] = max(remaining) if None not in remaining else None
+        if None in remaining:
+            reasons.add("ordinary_progress_unverified")
         if run["side"] == "candidate":
             if run.get("adoption") is None:
                 reasons.add("adoption_unverified")
             else:
                 require(number(run["adoption"], 1))
                 result["adoption"] = run["adoption"]
-            if None in remaining:
-                reasons.add("ordinary_progress_unverified")
     return result
 
 

@@ -272,6 +272,73 @@ class Paired(unittest.TestCase):
                        "adoption_unverified"):
             self.assertIn(reason, result["overall"]["reasons"])
 
+    def test_d_pending_ordinary_work_can_progress_without_finishing(self):
+        plan, runs = sample("D")
+        plan["scope"] = "observed"
+        for run in runs:
+            run["goals"][1] = dict(id=run["pair"] + 10, state="pending", progress_ms=140)
+        result = replay(plan, runs)
+        overall = result["overall"]
+        self.assertEqual(overall["decision"], "continue_trial")
+        self.assertEqual((overall["pairs"], overall["timed"], overall["faster"]), (3, 3, 3))
+        for side in SIDES:
+            totals = overall[side]
+            self.assertEqual(totals["states"], {"accepted": 3, "pending": 3})
+            self.assertEqual((totals["goals"], totals["attempted"], totals["accepted"]), (6, 6, 3))
+            self.assertEqual((totals["first_pass"], totals["first_unknown"]), (3, 3))
+            self.assertIsNone(totals["first_fraction"])
+            self.assertEqual(totals["accepted_ms"]["n"], 0)
+            first = result["pairs"][0][side]
+            self.assertEqual(first["goals"][1]["waited_ms"], 500)
+            self.assertEqual(first["ordinary_max_wait_ms"], 140)
+            self.assertIsNone(first["accepted_ms"])
+        delta = result["pairs"][0]["delta"]
+        self.assertEqual((delta["usable_ms"], delta["accepted"]), (-10, 0))
+        self.assertIsNone(delta["accepted_ms"])
+
+    def test_d_checks_each_ordinary_goal_on_both_sides(self):
+        for index in (0, 1):
+            for state in ("pending", "failed", "abandoned", "timeout", "unknown", "observer_error"):
+                with self.subTest(side=SIDES[index], state=state):
+                    plan, runs = sample("D")
+                    plan["scope"] = "observed"
+                    plan["pairs"][0]["goals"].append(21)
+                    for run in runs[:2]:
+                        run["goals"].append(dict(id=21, state="pending", progress_ms=50))
+                    ordinary = runs[index]["goals"][2]
+                    if state == "pending":
+                        del ordinary["progress_ms"]
+                    else:
+                        ordinary["state"] = state  # Prior progress cannot erase a failure.
+                    overall = replay(plan, runs)["overall"]
+                    self.assertEqual(overall["decision"], "on_demand")
+                    self.assertIn("ordinary_progress_unverified", overall["reasons"])
+                    self.assertEqual(overall[SIDES[index]]["states"][state], 1)
+                    if state != "pending":
+                        self.assertIn("unfinished", overall["reasons"])
+
+    def test_d_pending_exception_preserves_urgent_timing_and_throughput_checks(self):
+        plan, runs = sample("D")
+        runs[1]["goals"][1] = dict(id=11, state="pending", progress_ms=50, first_pass=False)
+        self.assertIn("fewer_accepted", replay(plan, runs)["overall"]["reasons"])
+        del runs[1]["goals"][0]["accepted_ms"]
+        self.assertIn("missing_time", replay(plan, runs)["pairs"][0]["reasons"])
+        runs[1]["goals"][0] = dict(id=1, state="pending", progress_ms=40)
+        first = replay(plan, runs)["pairs"][0]
+        self.assertIn("unfinished", first["reasons"])
+        self.assertIsNone(first["delta"]["usable_ms"])
+        runs[0]["goals"][1].update(progress_ms=301, usable_ms=None)
+        with self.assertRaises(ValueError):
+            replay(plan, runs)
+
+    def test_pending_progress_still_requires_delivery_outside_d(self):
+        for group in ("A", "B", "C"):
+            plan, runs = sample(group)
+            runs[1]["goals"][0] = dict(id=1, state="pending", progress_ms=50)
+            first = replay(plan, runs)["pairs"][0]
+            self.assertTrue({"unfinished", "missing_time", "first_pass_unknown"} <= set(first["reasons"]))
+            self.assertIsNone(first["delta"]["usable_ms"])
+
 
 if __name__ == "__main__":
     unittest.main()
