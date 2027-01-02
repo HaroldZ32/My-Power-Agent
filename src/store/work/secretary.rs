@@ -163,7 +163,8 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "arrangements":{"version":1,"can_save":personal::arrangements_enabled()},
+               "arrangements":{"version":1,"can_save":personal::arrangements_enabled(),
+                   "manager_batch_version":1},
                "capabilities":["secretary.v1","secretary.delegate.v1","personal.chat.v1","personal.dispatch.v2","personal.contacts.v1","direct.reply_scope.v1","personal.reply.v1","personal.requests.v1","personal.evidence.v1","personal.matters.v1","personal.plans.v1","director.proposals","manager.coordination.v1","manager.decisions.v1","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.drafts.multiple.v1","secretary.drafts.controls.v2","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","briefing.sources.v1","briefing.presence.v1","briefing.followups.v1","people.workspace.v1","work.groups.v1"]})
     }
 
@@ -840,6 +841,13 @@ impl Store {
         }
         if action.starts_with("briefing.") {
             return briefing::request(tx, req);
+        }
+        if action == "personal.answer_order" {
+            return personal::reports::answers::answer(
+                tx,
+                req,
+                personal::reports::answers::enabled(),
+            );
         }
         if action.starts_with("personal.") {
             return personal::handle(tx, req).map(ControlOutcome::plain);

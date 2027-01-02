@@ -16,7 +16,7 @@ use ratatui::{
     Frame,
 };
 use std::collections::BTreeSet;
-pub(super) use workplace::Subject;
+pub(super) use workplace::{QuestionDraft, Subject};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Transfer {
@@ -58,6 +58,14 @@ pub(super) fn order_update(o: &Value) -> String {
         "unavailable" => return tr("Report unavailable", "报告已不可用").into(),
         "accepted" => tr("Accepted", "已验收"),
         "cancelled" => tr("Cancelled", "已撤销"),
+        "superseded"
+            if o["kind"] == "root_question"
+                && o["answer_receipt"]["status"] == "answered"
+                && o["answer_receipt"]["question_id"] == o["object"]
+                && o["answer_receipt"]["revision"] == o["revision"] =>
+        {
+            tr("Answer recorded", "答复已登记")
+        }
         "superseded" => tr("Replaced by a newer revision", "已有新修订"),
         "current" => match text(&o["kind"]) {
             "root_submitted" => tr("Submitted · awaiting acceptance", "已提交 · 待验收"),
@@ -729,6 +737,10 @@ impl Panel {
             }
         }
         if let Some(subject) = self.subject {
+            if subject == Subject::ReviewedOrder {
+                req["review"] = self.request["review"].clone();
+                req["recipient"] = self.request["recipient"].clone();
+            }
             return (Op::Respond(subject), req.to_string());
         }
         (Op::Personal(personal::Operation::Decide), req.to_string())

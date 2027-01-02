@@ -20,6 +20,9 @@ fn advance(db: &Connection, id: &str) -> Result<Value> {
         if dispatch_capable(&current.ceiling["capability"])
             && issuance::advance(db, &current, &facts)?
         {
+            if current.revision == 1 {
+                coordinated::reserve_siblings(db, id)?;
+            }
             return Ok(json!({"revision":current.revision,"checked":true,"manager_queue":true}));
         }
         planning::advance(db, &current, &facts)?;

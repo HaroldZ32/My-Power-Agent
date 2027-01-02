@@ -8,6 +8,49 @@ pub fn is_assignment_tool(name: &str) -> bool {
     )
 }
 
+/// Refine the existing role's tools only for a server-selected scope.
+/// Discovery never adds a tool or permits a registration by itself.
+pub fn configure_coordinated_tools(role: &str, tools: &mut [Value]) {
+    for tool in tools {
+        match (role, tool["name"].as_str()) {
+            ("personal_secretary", Some("assignment_create")) => {
+                let schema = &mut tool["inputSchema"];
+                let item = json!({"type":"integer","minimum":1});
+                let text = json!({"type":"string","minLength":1,"maxLength":1024});
+                schema["properties"]["arrangement"] = json!({
+                "type":"object","additionalProperties":false,
+                "description":"Only for separately executable parts of one shared objective, delegated in this human turn to existing teams through the appointed manager. Use the first items batch and include all new outcomes there. Select only related item numbers. Leave unrelated outcomes outside members. No attachments, reviewed external material, overrides or new projects. This records a proposal, never grants access, enforces dependencies or jointly accepts results.",
+                "required":["anchor_item","purpose","members"],
+                "properties":{
+                    "anchor_item":item,"purpose":text,
+                    "members":{"type":"array","minItems":2,"maxItems":16,"items":{
+                        "type":"object","additionalProperties":false,"required":["item","required","deliverable"],
+                        "properties":{"item":item,"required":{"type":"boolean","description":"True for the anchor and every necessary part."},"deliverable":text}}},
+                    "joint_checks":{"type":"array","maxItems":16,"items":{
+                        "type":"object","additionalProperties":false,"required":["inputs","verifier_item"],
+                        "properties":{"inputs":{"type":"array","minItems":2,"maxItems":16,"uniqueItems":true,"items":item},
+                        "verifier_item":item}}},
+                    "deadline_ms":{"type":"integer","minimum":1,"description":"Only a known hard deadline, in Unix milliseconds."}
+                }});
+                schema["oneOf"][0]["not"] =
+                    json!({"anyOf":[{"required":["items"]},{"required":["arrangement"]}]});
+                schema["oneOf"][1]["properties"]["arrangement"] = json!({});
+            }
+            ("delegated_manager", Some("manager_submit")) => {
+                let single = tool["inputSchema"].take();
+                tool["description"]=json!("Submit one decision covering every listed operation exactly once. Use its supplied assignee_ref. Each recommendation is checked independently and grants no authority.");
+                tool["inputSchema"] = json!({"type":"object","additionalProperties":false,
+                    "required":["items"],"properties":{"items":{"type":"array","minItems":2,"maxItems":16,"items":single}}});
+            }
+            ("delegated_manager", Some("chat_lookup")) => {
+                tool["description"] =
+                    json!("Read one listed item or recipient by its exact operation_id.");
+            }
+            _ => (),
+        }
+    }
+}
+
 pub fn assignment_tools() -> Vec<Value> {
     let reference = json!({"type":"string","minLength":1,"maxLength":256});
     let number = json!({"type":"integer","minimum":1});

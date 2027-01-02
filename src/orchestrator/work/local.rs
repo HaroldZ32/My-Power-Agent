@@ -426,7 +426,12 @@ impl ControlPlaneHandle {
             context["branch_name"] = json!(ManagedPaths::agent_branch_name(owner));
         }
         context["memory"] = json!(self.work_memory(job, None).await.unwrap_or_default());
-        let lease = WorkLease::new(context.clone());
+        let mut lease = WorkLease::new(context.clone());
+        lease.member_submit_once = brief::member_submit_once(
+            job,
+            std::env::var("MPA_MEMBER_SUBMIT_ONCE").as_deref() == Ok("on"),
+            resumed,
+        );
         self.run_tokens
             .write()
             .await
@@ -630,7 +635,8 @@ impl ControlPlaneHandle {
                 };
                 if let Some(focus) = brief::snapshot(job) {
                     format!(
-                        "{SNAPSHOT_RULES} {SNAPSHOT_FILES}\n{focus}{delivery}{checkpoint}{recovery}\n{}",
+                        "{SNAPSHOT_RULES} {SNAPSHOT_FILES}\n{focus}{delivery}{checkpoint}{recovery}\n{}{}",
+                        if lease.member_submit_once { brief::SUBMIT_ONCE } else { "" },
                         brief::SUBMISSION
                     )
                 } else {

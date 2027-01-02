@@ -109,7 +109,12 @@ fn v20_many_distinct_checkpoints_and_no_stale_tool_or_heartbeat_after_completion
     );
     assert_eq!(state(&f, &job), "completed");
     assert!(progress(&mut s, &job, 261, "late").is_err());
-    for signal in [U::Probe(false), U::Authorize, U::Connected(None)] {
+    for signal in [
+        U::Probe(false),
+        U::Authorize,
+        U::Discover("2025-06-18".into()),
+        U::Connected(None),
+    ] {
         assert!(s
             .execute_control(ControlCommand::Work(observation(&job, signal)))
             .is_err());

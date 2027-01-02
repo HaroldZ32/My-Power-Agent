@@ -72,6 +72,7 @@ pub(super) struct Thread {
     handoff: Option<handoff::Review>,
     pub other_pending: Vec<Value>,
     pub panel: Option<requests::Panel>,
+    question_draft: Option<requests::QuestionDraft>,
     session: Value,
     shown: BTreeSet<String>,
     drafts: BTreeMap<String, Draft>,
@@ -267,6 +268,7 @@ impl Thread {
         self.revision += 1;
         self.outbox.switched();
         self.panel = None;
+        self.question_draft = None;
         self.transfer_review = None;
         self.control_id = None;
     }
@@ -543,7 +545,11 @@ impl App {
     }
 
     fn sync_personal_panel(&mut self, keep_focus: bool) {
+        let draft = self.personal.question_draft.take();
         if self.personal.panel.as_ref().is_some_and(|panel| {
+            if let Some(current) = panel.reviewed_current(&self.personal) {
+                return !current;
+            }
             !self.personal.pending.iter().any(|item| {
                 item["id"] == panel.request["id"]
                     && item["revision"] == panel.request["revision"]
@@ -563,6 +569,12 @@ impl App {
             && self.personal.tray.is_none()
             && !keep_focus
         {
+            // A reset never transfers focus or input to a different
+            // question. Only restore from the newly authorized page.
+            if let Some(draft) = draft {
+                self.personal.panel = draft.restore(&self.personal, &self.personal.session);
+                return;
+            }
             if let Some(r) =
                 self.personal.pending.iter().find(|r| {
                     r["state"] == "pending" && !self.personal.shown.contains(text(&r["id"]))

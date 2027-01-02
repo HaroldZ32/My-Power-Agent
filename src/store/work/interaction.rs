@@ -204,6 +204,26 @@ pub(super) fn assignment(
     Ok((p, b, id, claim))
 }
 
+// The one-call form is deliberately smaller than an ordinary confirmation.
+// No batch, approval, question, handoff, or caller-supplied preview is valid.
+fn plain_submission(r: &Value, verification: bool) -> Result<()> {
+    let result = &r["result"];
+    if r.as_object().is_none_or(|m| m.len() != 3)
+        || r["action"] != "submit_once"
+        || !r["request_id"].is_string()
+        || result["action"] != "submit"
+        || !result["evidence"].is_string()
+        || result
+            .as_object()
+            .is_none_or(|m| m.len() != if verification { 3 } else { 2 })
+        || (verification && !result["passed"].is_boolean())
+    {
+        return invalid("invalid_member_submission");
+    }
+    field(result, "evidence")?;
+    Ok(())
+}
+
 pub(super) fn handle(
     db: &mut Connection,
     run: &str,
@@ -228,7 +248,32 @@ pub(super) fn handle(
     }
     let project = p.name.clone();
     let o = &b.orders[b.index(&id)?];
-    let action = field(r, "action")?;
+    let once = r["action"] == "submit_once";
+    let action = if once {
+        if p.snapshot_id.is_none()
+            || claim["harness"] != "dsh"
+            || b.leader(actor)
+            || o.parent.is_none()
+            || o.dispatch_scope.is_none()
+            || o.git_check.is_some()
+            || o.resolution.is_some()
+            || o.write_paths.is_empty() != o.integration_check.is_some()
+            || o.integration_check.as_ref().is_some_and(|check| {
+                check["independent"] != false
+                    || check["verifier"] != actor
+                    || check["snapshot_id"] != claim["input"]
+                    || check["revision"] != claim["revision"]
+            })
+        {
+            return invalid("invalid_work_tool_action");
+        }
+        plain_submission(r, o.integration_check.is_some())?;
+        // Keep the caller's original digest and the single confirmation
+        // ledger. A retry must not need a new preview of a changing tree.
+        "confirm"
+    } else {
+        field(r, "action")?
+    };
     match action {
         "assistant.reserve" | "assistant.finish" => {
             let result = continuation::assistant(&tx, &p, &b, o, run, r, &claim)?;
@@ -280,6 +325,11 @@ pub(super) fn handle(
     if action == "confirm" && observed["retry_only"] == true {
         return Ok(ControlOutcome::plain(Value::Null));
     }
+    let (observed, review_id) = if once {
+        (&observed["snapshot"], &observed["review_id"])
+    } else {
+        (observed, &r["review_id"])
+    };
     if decision(&tx, run)?["confirmed"] == true {
         return conflict("run_submission_locked");
     }
@@ -364,10 +414,13 @@ pub(super) fn handle(
             }
             return Ok(ControlOutcome::plain(out));
         }
-        if r["review_id"] != review {
+        if review_id.as_str() != Some(review.as_str()) {
             return conflict("work_preview_changed");
         }
         receipt["status"] = json!("accepted");
+        if once {
+            receipt["submission_mode"] = json!("submit_once");
+        }
         let base: Option<String> = tx.query_row(
             "SELECT host->>'workspace_commit' FROM run_environments WHERE run=?",
             [run],
@@ -390,4 +443,46 @@ pub(super) fn handle(
     )?;
     tx.commit()?;
     Ok(changed(&project, receipt))
+}
+
+#[test]
+fn member_submit_once_is_an_exact_result_not_a_batch_or_an_approval() {
+    let request = json!({"action":"submit_once","request_id":"r",
+        "result":{"action":"submit","evidence":mint_random_hex(12).unwrap()}});
+    assert!(plain_submission(&request, false).is_ok());
+    assert!(plain_submission(&request, true).is_err());
+    for passed in [json!(true), json!(false), json!(1), Value::Null] {
+        let mut check = request.clone();
+        check["result"]["passed"] = passed.clone();
+        assert_eq!(plain_submission(&check, true).is_ok(), passed.is_boolean());
+        assert!(plain_submission(&check, false).is_err());
+    }
+    for key in [
+        "actions",
+        "approval",
+        "handoff",
+        "review_id",
+        "scope",
+        "snapshot_id",
+        "knowledge",
+        "_changed_paths",
+    ] {
+        let mut tampered = request.clone();
+        tampered["result"][key] = Value::Null;
+        assert!(plain_submission(&tampered, false).is_err(), "{key}");
+        let mut outer = request.clone();
+        outer[key] = Value::Null;
+        assert!(plain_submission(&outer, false).is_err(), "{key}");
+    }
+    for action in [
+        "wait",
+        "scope.request",
+        "meeting.propose",
+        "confirm",
+        "accept",
+    ] {
+        let mut other = request.clone();
+        other["result"]["action"] = json!(action);
+        assert!(plain_submission(&other, false).is_err(), "{action}");
+    }
 }

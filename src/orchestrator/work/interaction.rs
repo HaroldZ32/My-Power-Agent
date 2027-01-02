@@ -49,6 +49,48 @@ pub(super) fn question(req: &Value) -> Result<Value, &'static str> {
 }
 
 impl ControlPlaneHandle {
+    // The caller explicitly chose one exact submission. Keep the original
+    // request stable for replay, even when a lost reply is followed by edits.
+    // Only the daemon supplies the preview reference and second observation.
+    pub(super) async fn member_submit_once(
+        &self,
+        lease: &WorkLease,
+        request: &Value,
+    ) -> Result<Value, String> {
+        let job = &lease.job;
+        let invoke = |observed| W::Interact {
+            run: job["run"].as_str().unwrap_or_default().into(),
+            actor: job["owner"].as_str().unwrap_or_default().into(),
+            request: request.clone(),
+            observed,
+        };
+        let saved = self
+            .work(invoke(json!({"retry_only":true})))
+            .await
+            .map_err(|e| e.code().to_string())?;
+        if !saved.is_null() {
+            return Ok(saved);
+        }
+        let preview = self
+            .interact(job, &json!({"action":"preview","result":request["result"]}))
+            .await?;
+        if preview["status"] != "preflight" || !preview["review_id"].is_string() {
+            return Err("missing_workspace_preview".into());
+        }
+        let snapshot = self
+            .preview_snapshot_run(job, &request["result"])
+            .await
+            .map_err(|e| e.code().to_string())?;
+        if !lease.live() {
+            return Err("stale_run".into());
+        }
+        self.work(invoke(
+            json!({"snapshot":snapshot,"review_id":preview["review_id"]}),
+        ))
+        .await
+        .map_err(|e| e.code().to_string())
+    }
+
     pub(super) async fn interact(&self, job: &Value, r: &Value) -> Result<Value, String> {
         let action = r["action"].as_str().ok_or("missing_action")?;
         let invoke = |observed| W::Interact {
