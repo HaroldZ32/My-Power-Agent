@@ -8,15 +8,21 @@ fn opaque() -> String {
     mint_random_hex(12).unwrap()
 }
 
-fn issued() -> (Store, Value, Value) {
+fn issue_order() -> (Store, Value, Value) {
     let (mut s, t) = lab(true, false);
     let rec = create(&mut s, &t, 1, false);
     assert!(advance(&mut s));
     let job = ticket(&mut s);
     tool(&mut s, &job, "manager_submit", &submit(&job)).unwrap();
     let order = phase(&mut s, "finish", &job).unwrap()["update"]["goal"].clone();
+    assert_eq!(view(&mut s, &rec)["order_id"], order);
+    (s, t, rec)
+}
+
+fn issued() -> (Store, Value, Value) {
+    let (mut s, _, rec) = issue_order();
     let work = s.next_work(None).unwrap().value;
-    assert_eq!(work["order_id"], order);
+    assert_eq!(work["order_id"], view(&mut s, &rec)["order_id"]);
     (s, rec, work)
 }
 
@@ -357,6 +363,139 @@ fn unknown(s: &mut Store, run: &str) -> Value {
     let reply = s.finish_work(run, false).unwrap().value;
     assert_eq!(reply["state"], "WAITING", "{reply}");
     reply["version"].clone()
+}
+
+fn read(s: &mut Store, turn: &Value, name: &str, args: Value) -> Value {
+    let mut req = dispatch_v2::tool(turn, &args);
+    req["tool"] = json!(name);
+    let result = s.secretary(&req).unwrap().value;
+    assert_eq!(result["state"], "verified", "{result}");
+    result
+}
+
+#[test]
+fn assignment_progress_distinguishes_issuance_and_an_unknown_launch_outcome() {
+    let (mut s, t, rec) = issue_order();
+    let turn = next(&mut s, &t);
+    let issued = &turn["assignments"]["items"][0];
+    assert_eq!(issued["state"], "issued");
+    assert_eq!(issued["issued_via"], "manager");
+    assert_eq!(issued["assigned_to"], "8381");
+    assert_eq!(issued["assigned_role_at_issue"], "project_leader");
+    assert_eq!(issued["claimed"], false);
+    assert!(issued["leader"].is_null() && issued["progress"].is_null());
+    let work = s.next_work(None).unwrap().value;
+    let run = field(&work, "run").unwrap();
+    unknown(&mut s, run);
+    let detail = read(
+        &mut s,
+        &turn,
+        "assignment_read",
+        json!({"assignment_ref":rec["assignment_ref"]}),
+    );
+    let a = &detail["assignment"];
+    assert_eq!(a["state"], "issued");
+    assert_eq!(a["claimed"], true);
+    assert_eq!(
+        a["assigned_role_at_issue"],
+        issued["assigned_role_at_issue"]
+    );
+    assert!(a["leader"].is_null() && a["progress"].is_null());
+    assert!(a.get("local_status").is_none());
+
+    let page = read(
+        &mut s,
+        &turn,
+        "chat_lookup",
+        json!({"view":"progress","project":"delta"}),
+    );
+    let one = read(
+        &mut s,
+        &turn,
+        "chat_lookup",
+        json!({"view":"attention","project":"delta","order_id":a["order_id"]}),
+    );
+    for row in [
+        &page["orders"][0],
+        &page["lines"][1],
+        &one["order"],
+        &one["lines"][1],
+    ] {
+        assert_eq!(row["order_id"], a["order_id"]);
+        assert_eq!(row["owner"], a["assigned_to"]);
+        assert!(row["owner_name"].is_string());
+        assert_eq!(row["owner_role"], "project_leader");
+        assert_eq!(row["state"], "WAITING");
+        assert_eq!(row["next"], "reconcile");
+        assert_eq!(row["actor"], "user");
+        assert_eq!(row["execution_attempt"], "outcome_unknown");
+        assert!(!row.to_string().contains(run));
+    }
+    assert!(page["orders"][0].get("title").is_none());
+    assert_eq!(orders(&s), 1);
+    assert_eq!(count(&s, "SELECT count(*) FROM order_attempts"), 1);
+    assert!(!liveness::can_resume(
+        &s.db,
+        field(a, "project_ref").unwrap(),
+        field(a, "order_id").unwrap()
+    )
+    .unwrap());
+
+    // Keep the same board lock but remove its matching unknown receipt.
+    s.db.execute(
+        "UPDATE order_attempts SET waiting_for='checked_no_effect' WHERE run=?",
+        [run],
+    )
+    .unwrap();
+    let stale = read(
+        &mut s,
+        &turn,
+        "chat_lookup",
+        json!({"view":"progress","project":"delta"}),
+    );
+    assert_ne!(stale["reused"], true);
+    assert_eq!(stale["orders"][0]["next"], "reconcile");
+    assert!(stale["orders"][0].get("execution_attempt").is_none());
+}
+
+#[test]
+fn assignment_progress_distinguishes_member_work_and_historical_ownership() {
+    let (mut s, t, _) = issue_order();
+    let turn = next(&mut s, &t);
+    let root = s.next_work(None).unwrap().value;
+    let child = delegate(&mut s, &root);
+    let query = json!({"view":"progress","project":"delta","order_id":child["order_id"]});
+    let active = read(&mut s, &turn, "chat_lookup", query.clone());
+    assert_eq!(active["order"]["owner_role"], "project_member");
+    assert!(active["order"].get("execution_attempt").is_none());
+    complete(
+        &mut s,
+        &child,
+        json!({"action":"submit","evidence":opaque()}),
+    );
+    let follow = s.next_work(None).unwrap().value;
+    complete(
+        &mut s,
+        &follow,
+        json!({"action":"submit","evidence":opaque(),"actions":[
+        {"action":"accept","id":child["order_id"],"note":opaque(),"delivery_run":child["run"],"version":2}]}),
+    );
+    let closed = read(&mut s, &turn, "chat_lookup", query.clone());
+    assert_eq!(closed["order"]["phase"], "accepted");
+    assert_eq!(closed["order"]["owner"], "8382");
+    assert_eq!(closed["order"]["owner_role"], "historical_owner");
+    assert!(closed["order"].get("execution_attempt").is_none());
+    assert_eq!(closed["lines"][1]["owner_role"], "historical_owner");
+    s.db.execute(
+        "UPDATE person_profiles SET identity=? WHERE agent='8382'",
+        [opaque()],
+    )
+    .unwrap();
+    let replaced = read(&mut s, &turn, "chat_lookup", query);
+    assert_ne!(replaced["reused"], true);
+    assert_eq!(replaced["order"]["owner"], "");
+    assert!(replaced["order"]["owner_name"].is_null());
+    assert!(replaced["order"].get("owner_role").is_none());
 }
 
 #[test]

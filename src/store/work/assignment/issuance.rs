@@ -403,17 +403,34 @@ pub(super) fn project(
         return Ok(());
     }
     if let Some(order) = r.order.as_ref() {
-        let owner=db.query_row("SELECT coalesce(o.constraints_json->>'$.resolved_assignee.agent',o.constraints_json->>'leader')
+        // This is the recipient and route at issuance. A later appointment
+        // cannot change either, even when the live roster is unavailable.
+        let (member, leader, route) = db.query_row(
+            "SELECT o.constraints_json->>'$.resolved_assignee.agent',o.constraints_json->>'leader',
+             CASE WHEN json_type(o.constraints_json,'$.manager')='text'
+                       AND o.constraints_json->>'direct_approval' IS NULL THEN 'manager'
+                  WHEN o.constraints_json->>'manager' IS NULL
+                       AND o.constraints_json->>'reviewed'=1
+                       AND json_type(o.constraints_json,'$.direct_approval.id')='text' THEN 'secretary_direct' END
             FROM order_dispatch o JOIN assignments a ON o.source=a.source_id AND o.slot=a.item-1
             WHERE a.id=? AND o.uid=a.bound_uid AND o.order_id=? AND o.constraints_json->>'assignment_ref'=a.id
              AND o.constraints_json->>'assignment_revision'=a.revision",
-             params![r.id,order],|row|row.get::<_,Option<String>>(0)).optional()?.flatten();
+            params![r.id,order], |row| Ok((row.get::<_,Option<String>>(0)?,
+                row.get::<_,Option<String>>(1)?,row.get::<_,Option<String>>(2)?)))
+            .optional()?.unwrap_or_default();
+        let owner = member.as_ref().or(leader.as_ref());
         // The local matters page uses its own cached, verified board.
         if include_progress
             && owner.is_some()
             && f.authorized
             && f.project == decide::Binding::Bound
         {
+            out["issued_via"] = json!(route);
+            out["assigned_role_at_issue"] = json!(if member.is_some() {
+                "project_member"
+            } else {
+                "project_leader"
+            });
             out["claimed"] = json!(db
                 .prepare(
                     "SELECT 1 FROM order_attempts a JOIN work_runs w

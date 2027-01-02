@@ -2964,6 +2964,9 @@ impl Call<'_> {
                 "cancellable": cancel_blocker.is_none(),
                 "cancel_blocker": cancel_blocker,
             });
+            if self.secretary() {
+                describe_progress(self.db, uid, board, o, &mut detail)?;
+            }
             if self.secretary()
                 && owner_verified
                 && o.run.is_none()
@@ -2993,6 +2996,11 @@ impl Call<'_> {
                 "cancellable": cancel_blocker.is_none(),
                 "cancel_blocker": cancel_blocker,
             });
+            for key in ["owner_role", "execution_attempt"] {
+                if let Some(value) = detail.get(key) {
+                    brief_line[key] = value.clone();
+                }
+            }
             // This exact order read has already recorded its disclosure.
             // Keep authored questions out of the progress list and brief rows.
             // The suggested next action may concern a separate parent hold.
@@ -3122,6 +3130,9 @@ impl Call<'_> {
                 "cancellable": cancel_blocker.is_none(),
                 "cancel_blocker": cancel_blocker,
             });
+            if self.secretary() {
+                describe_progress(self.db, uid, board, o, &mut row)?;
+            }
             // A pre-v2, explicitly granted read includes the title the
             // operator authorized. Direct reads and v2 pages stay metadata
             // only. record_disclosure classifies legacy titles as bodies.
@@ -3224,6 +3235,38 @@ impl Call<'_> {
         }
         Ok(result)
     }
+}
+
+// Use the same hydrated owner check on fresh reads and cached evidence.
+fn describe_progress(
+    db: &Connection,
+    uid: &str,
+    board: &Board,
+    o: &Order,
+    row: &mut Value,
+) -> Result<()> {
+    if o.owner_verified {
+        if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED") || o.merged_into.is_some() {
+            row["owner_role"] = json!("historical_owner");
+        } else if board.seats.contains_key(&o.owner) {
+            row["owner_role"] = json!(if board.leader(&o.owner) {
+                "project_leader"
+            } else {
+                "project_member"
+            });
+        }
+    }
+    // A migration hold can also say pending_reconciliation. Only the
+    // board's exact unresolved Run establishes a launch attempt.
+    if let Some(run) = &o.reconciliation {
+        if o.run.is_none()
+            && matches!(o.state.as_str(), "WAITING" | "CANCELLED")
+            && assignment::unknown_attempt(db, uid, o, run)?
+        {
+            row["execution_attempt"] = json!("outcome_unknown");
+        }
+    }
+    Ok(())
 }
 
 fn order_question(o: &Order) -> Option<Value> {
@@ -4271,6 +4314,29 @@ pub(super) fn fresh_for_turn(
                 return Ok(true);
             }
             if matches!(view, "progress" | "attention") {
+                // A profile or original receipt can change separately from
+                // the board. Recheck just the facts this page disclosed.
+                for row in result["orders"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .chain(result.get("order"))
+                {
+                    if row["owner_role"].is_null() && row["execution_attempt"].is_null() {
+                        continue;
+                    }
+                    let Some(o) = board.orders.iter().find(|o| row["order_id"] == o.id) else {
+                        return Ok(false);
+                    };
+                    let mut facts = json!({});
+                    describe_progress(db, uid, &board, o, &mut facts)?;
+                    if row["owner_role"] != facts["owner_role"]
+                        || row["execution_attempt"] != facts["execution_attempt"]
+                        || row["owner_role"].is_string() && row["owner"] != o.owner
+                    {
+                        return Ok(false);
+                    }
+                }
                 return Ok(
                     result["activity_version"] == project_activity_fingerprint(db, name, uid)?
                 );

@@ -853,7 +853,10 @@ fn assignment_direct_office_vacant_and_explicit_bypass_issue_only_after_exact_re
         assert_eq!(count(&s, "SELECT count(*) FROM dispatch_actions"), 1);
         assert_eq!(count(&s, "SELECT count(*) FROM order_dispatch"), 1);
         assert_eq!(count(&s, "SELECT count(*) FROM chat_requests"), 1);
-        assert_eq!(view(&mut s, &rec)["state"], "issued");
+        let issued = view(&mut s, &rec);
+        assert_eq!(issued["state"], "issued");
+        assert_eq!(issued["issued_via"], "secretary_direct");
+        assert_eq!(issued["assigned_role_at_issue"], "project_leader");
         let page = list(&s.db, &json!({})).unwrap();
         let handoff = &page["items"].as_array().unwrap().last().unwrap()["assignment_handoffs"][0];
         assert_eq!(handoff["order_id"], out["goal"]);
