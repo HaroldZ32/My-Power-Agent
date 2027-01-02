@@ -37,6 +37,7 @@ mod promotion;
 mod protocol;
 mod questions;
 mod resident;
+mod retries;
 pub(super) use resident::initialize_resident_inbox;
 mod resolution;
 pub(super) use composition::initialize_compositions;
@@ -1303,6 +1304,7 @@ impl Board {
                 // Revoke this attempt now. The worker retains the resource
                 // slot until its host has actually stopped and sealed.
                 dispatch::end(db, run, "cancelled")?;
+                retries::settle(db, run, retries::Outcome::Unknown)?;
             }
         }
         if r["action"] == "accept" {
@@ -2319,6 +2321,8 @@ impl Store {
             composition::retry(tx, &p, &mut b, field(req, "id")?)?
         } else if action == "run.reconcile" && actor == "0" {
             liveness::reconcile(tx, &p, &mut b, req)?
+        } else if action == "run.retry_limit" && actor == "0" && req.get("_device").is_none() {
+            retries::limit(tx, &p, &b, req)?
         } else if action.starts_with("knowledge.") {
             knowledge::edit(tx, &p, &b, actor, req)?
         } else if action.starts_with("relation.") {
@@ -2549,6 +2553,9 @@ impl Store {
             tx.commit()?;
             return Ok(changed(&p.name, json!({"stale":true})));
         }
+        // The verified input and runtime become known during claim. On
+        // exhaustion discard every provisional effect, including any pins.
+        tx.execute_batch("SAVEPOINT prepare_attempt")?;
         let o = &mut b.orders[idx];
         if resuming {
             o.scope_request["resumed"] = json!(run);
@@ -2621,6 +2628,24 @@ impl Store {
         result["continuation"] = continuation::context(&tx, &p, &b, o)?;
         environment::claim(&tx, &p, &result)?;
         admission::begin(&tx, &p, o, &run)?;
+        if let Some(reason) = retries::reserve(&tx, &p, o, &result)? {
+            tx.execute_batch("ROLLBACK TO prepare_attempt; RELEASE prepare_attempt;")?;
+            let mut board = Board::load(&tx, &p)?;
+            let i = board.index(&o.id)?;
+            let paused = &mut board.orders[i];
+            paused.state = "WAITING".into();
+            paused.note = reason.into();
+            paused.version += 1;
+            paused.attach_options(&json!({"options":[]}))?;
+            if let Some(parent) = paused.parent.clone() {
+                board.wake_parent(&parent);
+            }
+            board.version += 1;
+            board.save(&tx, &p.name)?;
+            tx.commit()?;
+            return Ok(changed(&p.name, json!({"stale":true,"reason":reason})));
+        }
+        tx.execute_batch("RELEASE prepare_attempt")?;
         result.as_object_mut().unwrap().remove("reviews");
         result.as_object_mut().unwrap().remove("questions");
         log(
