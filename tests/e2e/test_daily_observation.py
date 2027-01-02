@@ -109,7 +109,7 @@ class Usage(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "provider"):
             pi_usage(pi_sessions(hosts))
 
-    def test_unissued_turns_and_item_bound_routes_are_preserved(self):
+    def observation_fixture(self):
         state = self.lab / "state"
         state.mkdir()
         mailbox = state / "mailbox.sqlite3"
@@ -181,6 +181,10 @@ class Usage(unittest.TestCase):
             """)
         finally:
             db.close()
+        return mailbox
+
+    def test_unissued_turns_and_item_bound_routes_are_preserved(self):
+        mailbox = self.observation_fixture()
         before = mailbox.read_bytes()
         result = sample(self.lab)
         self.assertEqual(mailbox.read_bytes(), before)
@@ -199,6 +203,98 @@ class Usage(unittest.TestCase):
         self.assertEqual([r["assignment"] for r in result["attempts"]], [3])
         self.assertEqual([(r["turn"], r["order_id"], r["route"]) for r in result["assignments"]],
                          [(1, "o1", "manager"), (1, "o2", "secretary_direct"), (1, None, None)])
+        [run] = result["runs"]
+        self.assertEqual((run["receipt_status"], run["stage"], run["duration_ms"]),
+                         ("unsupported", None, 6))
+
+    def test_only_bound_confirmations_count_and_elapsed_times_use_run_boundaries(self):
+        db = sqlite3.connect(self.observation_fixture())
+        self.addCleanup(db.close)
+        db.executescript("""
+            CREATE TABLE work_interactions(run,kind,receipt,created_ms);
+            INSERT INTO work_interactions VALUES ('r','progress','{"text":"private"}',11);
+        """)
+        for start, end, at, order, status, mode in [
+                (20, 28, 25, "o2", "completed", None), (30, None, 30, "o2", "accepted", "submit_once"),
+                (40, 49, 42, "o2", "failed", "submit_once"), (50, 59, 60, "o2", "completed", None),
+                (60, 61, 60, "o2", "completed", "private"), (70, 69, 70, "o1", "completed", "submit_once")]:
+            run = f"private-{start}"
+            db.execute("INSERT INTO work_runs VALUES(?,'o2',?,?,'w')", (run, start, end))
+            receipt = dict(run=run, order_id=order, created_ms=at,
+                           ticket="private", outcome={"reason": "private"}, status=status)
+            if mode:
+                receipt["submission_mode"] = mode
+            db.execute("INSERT INTO work_interactions VALUES(?,'confirm',?,?)",
+                       (run, json.dumps(receipt), at))
+        db.commit()
+        runs = sample(self.lab)["runs"]
+        self.assertNotIn("private", json.dumps(runs))
+        self.assertEqual([(r["submission_mode"], r["receipt_status"], r["duration_ms"],
+                           r["to_confirm_ms"], r["after_confirm_ms"]) for r in runs], [
+            (None, "unconfirmed", 6, None, None),
+            ("confirm", "completed", 8, 5, 3),
+            ("submit_once", "accepted", None, 0, None),
+            ("submit_once", "failed", 9, 2, 7),
+            ("confirm", "completed", 9, None, None),
+            (None, "invalid", 1, None, None),
+            (None, "invalid", None, None, None)])
+
+    def test_review_path_uses_the_exact_inputs_and_successful_finish(self):
+        db = sqlite3.connect(self.observation_fixture())
+        self.addCleanup(db.close)
+        db.executescript("""
+            ALTER TABLE work_runs ADD COLUMN project;
+            ALTER TABLE work_log ADD COLUMN project;
+            ALTER TABLE work_log ADD COLUMN request_id;
+            ALTER TABLE work_log ADD COLUMN response;
+            CREATE TABLE snapshot_compositions(uid,id,plan,detail,output);
+            INSERT INTO snapshot_compositions VALUES ('u','c',
+              '{"target":"o1","leader":"l","verifier":"w","members":[{"order_id":"o2","run":"m"}]}',
+              '{"check_id":"o3"}','snapshot');
+        """)
+
+        def record(start, run, order, claim, request=None, state="SUBMITTED"):
+            owner = "l" if order == "o1" else "w"
+            db.execute("INSERT INTO work_runs VALUES(?,?,?,?,?,'p')",
+                       (run, order, start, start + 7, owner))
+            claim = dict(instance="u", input="snapshot", **claim)
+            db.execute("INSERT INTO run_environments VALUES(?,?,'{}')", (run, json.dumps(claim)))
+            if request:
+                db.execute("INSERT INTO work_log VALUES(?,?,?,?, 'p',?,?)",
+                           (start, owner, json.dumps(request), start + 7, "internal:finish-" + run,
+                            json.dumps(dict(id=order, state=state))))
+
+        record(20, "plan", "o1", dict(reviews={}),
+               dict(action="wait", actions=[dict(action="create")],
+                    single_review=dict(checks="private", verifier="w")), "WAITING")
+        record(30, "m", "o2", dict(write_paths=["private"]))
+        record(40, "integrate", "o1", dict(reviews={}), dict(action="wait", integrate={}), "WAITING")
+        record(50, "v", "o3", {})
+        actions = [dict(action="accept", id=order, review_ref="private-" + order)
+                   for order in ("o2", "o3")]
+        submit = dict(action="submit", actions=actions, integration_id="c")
+        inputs = dict(reviews=dict(o2=dict(run="m", state="ACCEPTED"),
+                                   o3=dict(run="v", state="SUBMITTED")))
+        record(60, "standard", "o1", inputs, dict(submit, actions=actions[1:]))
+        inputs["reviews"]["o2"]["state"] = "SUBMITTED"
+        record(70, "joint", "o1", inputs, submit)
+        record(80, "failed", "o1", inputs, submit, "FAILED")
+        record(90, "duplicate", "o1", inputs, dict(submit, actions=[actions[0]] * 2))
+        copied = [actions[0], dict(actions[1], review_ref=actions[0]["review_ref"])]
+        record(100, "copied", "o1", inputs, dict(submit, actions=copied))
+        inputs["reviews"]["o3"]["run"] = "other"
+        record(110, "unbound", "o1", inputs, submit)
+        inputs["reviews"]["o3"]["run"] = "v"
+        inputs["reviews"]["o2"]["run"] = "old"
+        record(120, "stale", "o1", inputs, submit)
+        db.commit()
+        runs = sample(self.lab)["runs"]
+        self.assertNotIn("private", json.dumps(runs))
+        self.assertEqual([(r["stage"], r["review_path"]) for r in runs], [
+            (None, None), ("leader_plan", "requested"), ("member_implement", None),
+            ("leader_integrate", None), ("member_verify", None),
+            ("leader_submit", "standard"), ("leader_submit", "single_review"),
+        ] + [("leader_submit", None)] * 5)
 
 
 if __name__ == "__main__":

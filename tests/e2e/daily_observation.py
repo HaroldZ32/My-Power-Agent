@@ -21,6 +21,127 @@ from lab_session import session_file, session_lines, session_paths
 UNSET = object()
 
 
+def _columns(db, table, *names):
+    return set(names) <= {row[0] for row in db.execute("SELECT name FROM pragma_table_info(?)", (table,))}
+
+
+def _confirmations(db):
+    """A missing confirmation says nothing about tool availability or host effects."""
+    if not _columns(db, "work_interactions", "run", "kind", "receipt", "created_ms"):
+        return None
+    result = {}
+    for run, mode, status, at in db.execute("""
+            WITH entries AS (
+                SELECT i.run,r.order_id,i.created_ms,
+                       CASE WHEN json_valid(i.receipt) THEN i.receipt END AS receipt
+                FROM work_interactions i JOIN work_runs r ON r.id=i.run WHERE i.kind='confirm')
+            SELECT run,
+                   CASE WHEN json_type(receipt,'$.submission_mode') IS NULL THEN 'confirm'
+                        WHEN receipt->>'submission_mode'='submit_once' THEN 'submit_once' END,
+                   CASE WHEN receipt->>'run'=run AND receipt->>'order_id'=order_id
+                          AND json_type(receipt,'$.created_ms')='integer'
+                          AND receipt->>'created_ms'=created_ms
+                          AND receipt->>'status' IN ('accepted','completed','failed')
+                        THEN receipt->>'status' END,created_ms
+            FROM entries"""):
+        if run in result or mode is None or status is None:
+            result[run] = (None, "invalid", None)
+        else:
+            result[run] = (mode, status, at)
+    return result
+
+
+def _stages(db):
+    """Attribute snapshot work only from recorded claims, compositions and finish logs.
+
+    Settlement clears the provisional single_review markers. A successful joint
+    review still has two submitted inputs at claim and two exact accept actions.
+    """
+    if not (_columns(db, "work_runs", "project")
+            and _columns(db, "work_log", "project", "request_id", "response")
+            and _columns(db, "snapshot_compositions", "uid", "id", "plan", "detail", "output")):
+        return {}
+    return {run: (stage, path) for run, stage, path in db.execute("""
+        WITH checks AS (
+          SELECT c.id AS composition,r.id AS run
+          FROM snapshot_compositions c JOIN work_runs r ON r.order_id=c.detail->>'check_id'
+            AND r.owner=c.plan->>'verifier'
+          JOIN run_environments e ON e.run=r.id AND c.uid=e.claim->>'instance'
+            AND c.output=e.claim->>'input')
+        SELECT r.id,
+          CASE WHEN json_type(e.claim,'$.reviews')='object' THEN
+            CASE WHEN l.request->>'action'='submit' THEN 'leader_submit'
+                 WHEN l.request->>'action'='wait' AND json_type(l.request,'$.integrate')='object'
+                   THEN 'leader_integrate'
+                 WHEN l.request->>'action'='wait' AND EXISTS (
+                    SELECT 1 FROM json_each(l.request,'$.actions') a
+                    WHERE a.type='object' AND a.value->>'action'='create') THEN 'leader_plan'
+            END
+            WHEN EXISTS (SELECT 1 FROM checks WHERE run=r.id) THEN 'member_verify'
+            WHEN json_array_length(e.claim,'$.write_paths')>0 THEN 'member_implement'
+          END,
+          CASE WHEN l.request->>'action'='wait' AND json_type(e.claim,'$.reviews')='object'
+                 AND json_type(l.request,'$.single_review')='object'
+                 THEN 'requested'
+               WHEN l.request->>'action'='submit' AND l.response->>'state'='SUBMITTED'
+                 AND l.response->>'error' IS NULL AND r.ended_ms IS NOT NULL
+                 AND json_array_length(c.plan,'$.members')=1
+                 AND m.value->>'run'=c.plan->>'$.members[0].run'
+                 AND v.value->>'state'='SUBMITTED'
+                 AND EXISTS (SELECT 1 FROM checks WHERE composition=c.id AND run=v.value->>'run') THEN
+            CASE WHEN m.value->>'state'='ACCEPTED' THEN 'standard'
+                 WHEN m.value->>'state'='SUBMITTED' AND json_array_length(l.request,'$.actions')=2
+                   AND (SELECT count(DISTINCT a.value->>'id')=2 AND count(DISTINCT a.value->>'review_ref')=2
+                        FROM json_each(l.request,'$.actions') a
+                        WHERE a.type='object' AND a.value->>'action'='accept'
+                          AND a.value->>'id' IN (m.key,v.key)
+                          AND json_type(a.value,'$.review_ref')='text') THEN 'single_review'
+            END
+          END
+        FROM work_runs r JOIN run_environments e ON e.run=r.id
+        LEFT JOIN work_log l ON l.project=r.project AND l.actor=r.owner
+          AND l.request_id='internal:finish-'||r.id AND l.response->>'id'=r.order_id
+        LEFT JOIN snapshot_compositions c ON c.uid=e.claim->>'instance'
+          AND c.id=l.request->>'integration_id' AND c.plan->>'target'=r.order_id
+          AND c.plan->>'leader'=r.owner AND c.output=e.claim->>'input'
+        LEFT JOIN json_each(e.claim,'$.reviews') m ON m.key=c.plan->>'$.members[0].order_id'
+        LEFT JOIN json_each(e.claim,'$.reviews') v ON v.key=c.detail->>'check_id'
+        WHERE e.claim->>'input' IS NOT NULL AND e.claim->>'meeting' IS NULL""")}
+
+
+def _run_rows(db):
+    """Keep the original Run denominator. Unsupported refers to the receipt schema.
+
+    Split at confirmation creation and stop at work_runs.ended_ms. A missing
+    endpoint leaves that interval unknown.
+    """
+    confirmations, stages = _confirmations(db), _stages(db)
+    rows = []
+    for record in db.execute("""
+            SELECT r.id,r.order_id,a.round,r.started_ms,r.ended_ms,a.state,a.progress_ms,
+                   a.retry_ms,a.waiting_for,e.claim->>'harness' AS harness,
+                   e.host->>'version' AS host_version,e.claim->>'requested_model' AS requested_model,
+                   e.claim->>'requested_effort' AS requested_effort
+            FROM work_runs r LEFT JOIN order_attempts a ON a.run=r.id AND a.order_id=r.order_id
+              AND a.owner=r.owner
+            LEFT JOIN run_environments e ON e.run=r.id ORDER BY r.started_ms,r.rowid"""):
+        row = dict(record)
+        run = row.pop("id")
+        row["stage"], row["review_path"] = stages.get(run, (None, None))
+        mode, status, at = ((None, "unsupported", None) if confirmations is None else
+                            confirmations.get(run, (None, "unconfirmed", None)))
+        start, end = row["started_ms"], row["ended_ms"]
+        complete = type(start) is int and type(end) is int and 0 <= start <= end
+        timed = (type(at) is int and type(start) is int and 0 <= start <= at
+                 and (end is None or (complete and at <= end)))
+        row.update(submission_mode=mode, receipt_status=status,
+                   duration_ms=end - start if complete else None,
+                   to_confirm_ms=at - start if timed else None,
+                   after_confirm_ms=end - at if timed and complete else None)
+        rows.append(row)
+    return rows
+
+
 def observe(db):
     """Read one consistent snapshot. All times are recorded UTC Unix ms."""
     def rows(query):
@@ -81,14 +202,7 @@ def observe(db):
             SELECT o.value->>'id' AS order_id,o.value->>'parent' AS parent,
                    o.value->>'version' AS revision,o.value->>'state' AS state
             FROM work_boards b,json_each(b.body,'$.orders') o ORDER BY order_id"""),
-        runs=rows("""
-            SELECT r.order_id,a.round,r.started_ms,r.ended_ms,a.state,a.progress_ms,
-                   a.retry_ms,a.waiting_for,e.claim->>'harness' AS harness,
-                   e.host->>'version' AS host_version,e.claim->>'requested_model' AS requested_model,
-                   e.claim->>'requested_effort' AS requested_effort
-            FROM work_runs r LEFT JOIN order_attempts a ON a.run=r.id AND a.order_id=r.order_id
-              AND a.owner=r.owner
-            LEFT JOIN run_environments e ON e.run=r.id ORDER BY r.started_ms,r.rowid"""),
+        runs=_run_rows(db),
         reviews=rows("""
             SELECT seq,request->>'id' AS order_id,request->>'action' AS action,created_ms
             FROM work_log WHERE actor='0' AND request->>'action' IN ('accept','rework')
