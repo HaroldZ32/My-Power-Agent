@@ -1291,6 +1291,7 @@ fn discard_prepaint_input(
         if matches!(event,Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code==KeyCode::Char('c'))
         {
             app.quit = true;
+            pending.clear();
             break;
         }
     }
@@ -1341,6 +1342,9 @@ async fn session(
         app.resume_tray().await;
         if before_resume != app.focus() {
             discard_prepaint_input(app, &mut pending)?;
+        }
+        if app.quit {
+            break;
         }
         listener.prepare(app);
         terminal.draw(|f| app.draw(f))?;
@@ -1607,6 +1611,18 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) -> Option<(Op, String)> {
         app.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn tray_prepaint_exit_never_leaves_following_input_for_the_new_focus() {
+        let mut app = App::default();
+        let ctrl = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let mut pending = std::collections::VecDeque::from([
+            (app.focus(), ctrl),
+            (app.focus(), Event::Key(KeyCode::Enter.into())),
+        ]);
+        discard_prepaint_input(&mut app, &mut pending).unwrap();
+        assert!(app.quit && pending.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
