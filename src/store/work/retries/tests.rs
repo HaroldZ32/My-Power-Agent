@@ -6,6 +6,7 @@ fn attempt(step: &'static str, input: u8, method: u8) -> Attempt<'static> {
         uid: "instance",
         root: "root",
         step,
+        original_requirement: None,
         input: fingerprint(json!(input)),
         method: fingerprint(json!(method)),
     }
@@ -181,4 +182,119 @@ fn retry_reservations_hold_unknown_costs_and_settle_once() {
     settle(&tx, "last", Outcome::Unsent).unwrap();
     assert_eq!(attempt("d", 1, 2).check(&tx, Some(10)).unwrap(), None);
     assert_eq!(extras(&tx), 3);
+}
+
+#[test]
+fn retry_unsent_waiting_and_reassignment_preserve_the_same_method_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("box");
+    let db = open(&path);
+    let original = attempt("child", 1, 1);
+    assert_eq!(unsent(&db, &original), None);
+    let tx = db.unchecked_transaction().unwrap();
+    let run = mint_random_hex(16).unwrap();
+    start(&tx, "child", &run);
+    assert_eq!(original.reserve(&tx, &run, None).unwrap(), None);
+    settle(&tx, &run, Outcome::Unsent).unwrap();
+    crate::store::dispatch::end(&tx, &run, "waiting").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(unsent(&db, &original), Some("retry_method_exhausted"));
+    assert_eq!(unsent(&db, &attempt("child", 1, 2)), None);
+    drop(db);
+    let db = open(&path);
+    assert_eq!(extras(&db), 2);
+}
+
+#[test]
+fn retry_snapshot_distinguishes_both_merge_base_and_project_baseline_by_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("mailbox.sqlite3"));
+    let id = mint_random_hex(8).unwrap();
+    let order: Order = decode(
+        json!({"id":id,"issuer":"1","owner":"2","owner_verified":true,
+        "parent":"root","outcome":id,"scope":id,"acceptance":id,"depends_on":[],
+        "hold":false,"approval":false,"state":"READY","note":"",
+        "snapshot_blockers":[],"version":7,"verification_blocked":false})
+        .to_string(),
+    )
+    .unwrap();
+    let insert = |root: &str| {
+        let snapshot = crate::snapshot::Snapshot {
+            id: mint_random_hex(12).unwrap(),
+            uid: "instance".into(),
+            root: root.into(),
+            format: crate::snapshot::FORMAT.into(),
+            parents: vec![],
+            purpose: "baseline".into(),
+            source: Default::default(),
+            created_ms: 10,
+        };
+        db.execute(
+            "INSERT INTO snapshot_operations VALUES(?1,'instance',?1,'{}',?2,'available',10)",
+            params![snapshot.id, serde_json::to_string(&snapshot).unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO snapshots(id,uid,format,root,parents,purpose,source,created_ms)
+             VALUES(?1,'instance',?2,?3,'[]','baseline',json(?4),10)",
+            params![
+                snapshot.id,
+                snapshot.format,
+                root,
+                serde_json::to_string(&snapshot.source).unwrap()
+            ],
+        )
+        .unwrap();
+        snapshot.id
+    };
+    let original = mint_random_hex(32).unwrap();
+    let a = insert(&original);
+    let copy = insert(&original);
+    let b = insert(&mint_random_hex(32).unwrap());
+    let key = |base: &str, baseline: &str| {
+        Attempt::from_job(
+            &db,
+            &order,
+            "instance",
+            &json!({"snapshot":{"input":a,"base":base,"baseline":baseline}}),
+        )
+        .unwrap()
+        .input
+    };
+    assert_eq!(key(&a, &a), key(&copy, &copy));
+    assert_ne!(key(&a, &a), key(&a, &b));
+    assert_ne!(key(&a, &a), key(&b, &a));
+}
+
+#[test]
+fn retry_handover_commit_keeps_input_across_assignee_and_branch_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("mailbox.sqlite3"));
+    let id = mint_random_hex(8).unwrap();
+    let commit = mint_random_hex(20).unwrap();
+    let mut order: Order = decode(
+        json!({"id":id,"issuer":"1","owner":"2","owner_verified":true,
+        "parent":"root","outcome":id,"scope":id,"acceptance":id,"depends_on":[],
+        "hold":false,"approval":false,"state":"READY","note":"","commit":commit,
+        "snapshot_blockers":[],"version":7,"verification_blocked":false})
+        .to_string(),
+    )
+    .unwrap();
+    let key = |o: &Order| {
+        Attempt::from_job(
+            &db,
+            o,
+            "test",
+            &json!({"git_input":{"tree":mint_random_hex(20).unwrap()}}),
+        )
+        .unwrap()
+        .input
+    };
+    let first = key(&order);
+    order.handover = Some(json!({"commit":order.commit.take()}));
+    order.owner = "3".into();
+    order.version += 1;
+    assert_eq!(first, key(&order));
+    order.input_baseline = Some(mint_random_hex(16).unwrap());
+    assert_ne!(first, key(&order));
 }

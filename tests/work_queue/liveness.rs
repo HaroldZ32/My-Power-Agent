@@ -559,3 +559,185 @@ fn v22_failed_claim_leaves_no_run_and_failed_commit_replays_only_the_staged_rece
         1
     );
 }
+
+fn claim_git(s: &mut Store, tree: &str) -> Value {
+    let schedule = |git_input| W::Schedule {
+        installed: vec!["codex"],
+        deferred: vec![],
+        reserved: None,
+        git_input,
+    };
+    let first = internal(s, schedule(None));
+    let target = &first["probe_git"];
+    assert!(target["owner"].is_string(), "{first}");
+    let id = mint_random_hex(20).unwrap();
+    let input = json!({"head":id,"tree":tree,"base":id});
+    internal(s, schedule(Some(json!({"target":target, "input":input}))))
+}
+
+fn fail_before_send(f: &Fixture, s: &mut Store, job: &Value) -> Value {
+    internal(s, observation(job, U::Fault(AttemptFault::Startup)));
+    let closed = complete(s, job, json!({"error":mint_random_hex(8).unwrap()}));
+    f.db()
+        .execute(
+            "UPDATE order_attempts SET retry_ms=1 WHERE retry_ms IS NOT NULL",
+            [],
+        )
+        .unwrap();
+    closed
+}
+
+#[test]
+fn retry_git_tree_and_authorized_requirement_control_the_first_attempt() {
+    for mode in ["same", "tree", "revise", "reopen"] {
+        let (f, mut s) = setup();
+        let board = user(&mut s, "a", json!({"action":"list"}));
+        let order = &board["orders"][0];
+        write(
+            &mut s,
+            "a",
+            json!({"action":"run.retry_limit","expected_instance":board["instance"],
+            "id":order["id"],"currency":"CNY","cap_micros":1}),
+        );
+        let first_tree = mint_random_hex(20).unwrap();
+        let job = claim_git(&mut s, &first_tree);
+        assert!(job["run"].is_string(), "{job}");
+        assert_eq!(fail_before_send(&f, &mut s, &job)["state"], "READY");
+        if matches!(mode, "revise" | "reopen") {
+            let mut req = json!({"action":"revise","id":order["id"],"outcome":order["outcome"],"acceptance":order["acceptance"]});
+            if mode == "revise" {
+                req["input_baseline"] = json!(mint_random_hex(16).unwrap());
+            }
+            write(&mut s, "a", req);
+        }
+        let tree = if mode == "tree" {
+            mint_random_hex(20).unwrap()
+        } else {
+            first_tree.clone()
+        };
+        let next = claim_git(&mut s, &tree);
+        let log = user(&mut s, "a", json!({"action":"run.history"}));
+        assert_eq!(log["items"][0]["claim"]["git_input"]["tree"], first_tree);
+        if matches!(mode, "same" | "reopen") {
+            assert_eq!(next["reason"], "retry_cost_unknown", "{mode}: {next}");
+            assert_eq!(log["items"].as_array().unwrap().len(), 1);
+        } else {
+            assert!(next["run"].is_string(), "{mode}: {next}");
+            assert_eq!(log["items"][1]["attempt"]["retry"]["extra"], false);
+        }
+    }
+}
+
+#[test]
+fn retry_upgrade_preserves_legacy_interruption_and_currency_when_withdrawn() {
+    let (f, mut s) = setup();
+    let first = internal(&mut s, W::Next);
+    assert_eq!(fail_before_send(&f, &mut s, &first)["state"], "READY");
+    drop(s);
+    let db = f.db();
+    db.execute_batch(include_str!("../fixtures/remove-writer-64.sql"))
+        .unwrap();
+    db.execute("UPDATE mpa_format SET min_writer=63 WHERE slot=1", [])
+        .unwrap();
+    drop(db);
+    let mut s = f.open();
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    let mut req = json!({"action":"run.retry_limit","expected_instance":board["instance"],
+        "id":first["order_id"],"currency":"CNY","cap_micros":1});
+    write(&mut s, "a", req.clone());
+    req["cap_micros"] = Value::Null;
+    let cleared = write(&mut s, "a", req.clone());
+    assert_eq!(cleared["revision"], 2);
+    assert!(cleared["cap_micros"].is_null());
+    req["currency"] = json!("USD");
+    req["version"] = cleared["version"].clone();
+    req["request_id"] = json!(mint_random_hex(16).unwrap());
+    assert!(s
+        .execute_control(ControlCommand::Work(W::User {
+            project: "a".into(),
+            request: req
+        }))
+        .is_err());
+    let next = internal(&mut s, W::Next);
+    assert!(next["run"].is_string(), "{next}");
+    let log = user(&mut s, "a", json!({"action":"run.history"}));
+    assert_eq!(log["items"][1]["attempt"]["retry"]["extra"], true, "{log}");
+}
+
+#[test]
+fn retry_legacy_interruption_only_charges_a_revisited_requirement_after_upgrade() {
+    let (f, mut s) = setup();
+    let first = internal(&mut s, W::Next);
+    assert_eq!(fail_before_send(&f, &mut s, &first)["state"], "READY");
+    drop(s);
+    let db = f.db();
+    db.execute_batch(include_str!("../fixtures/remove-writer-64.sql"))
+        .unwrap();
+    db.execute("UPDATE mpa_format SET min_writer=63 WHERE slot=1", [])
+        .unwrap();
+    drop(db);
+    let mut s = f.open();
+    let b = user(&mut s, "a", json!({"action":"list"}));
+    let order = &b["orders"][0];
+    let id = &order["id"];
+    write(
+        &mut s,
+        "a",
+        json!({"action":"run.retry_limit","expected_instance":b["instance"],
+        "id":id,"currency":"CNY","cap_micros":1}),
+    );
+    let original = json!({"action":"revise","id":id,"outcome":order["outcome"],"acceptance":order["acceptance"]});
+    write(&mut s, "a", original.clone());
+    assert_eq!(internal(&mut s, W::Next)["reason"], "retry_cost_unknown");
+    let mut changed = original.clone();
+    changed["outcome"] = json!(mint_random_hex(8).unwrap());
+    write(&mut s, "a", changed);
+    drop(s);
+    let mut s = f.open();
+    let job = internal(&mut s, W::Next);
+    assert!(job["run"].is_string(), "{job}");
+    let history = user(&mut s, "a", json!({"action":"run.history"}));
+    assert_eq!(history["items"][1]["attempt"]["retry"]["extra"], false);
+    fail_before_send(&f, &mut s, &job);
+    write(&mut s, "a", original);
+    assert_eq!(internal(&mut s, W::Next)["reason"], "retry_cost_unknown");
+}
+
+#[test]
+fn retry_cancel_before_recovery_never_resettles_or_releases_an_active_worker() {
+    for staged in [false, true] {
+        let (f, mut s) = setup();
+        let job = internal(&mut s, W::Next);
+        sent(&mut s, &job);
+        let run = job["run"].as_str().unwrap();
+        if staged {
+            internal(
+                &mut s,
+                W::Stage {
+                    run: run.into(),
+                    result: json!({"action":"wait","note":mint_random_hex(8).unwrap()}),
+                },
+            );
+        }
+        write(&mut s, "a", json!({"action":"cancel","id":job["order_id"]}));
+        let status = || {
+            f.db().query_row(
+            "SELECT t.phase,t.closed_ms,w.ended_ms IS NULL FROM work_retry_attempts t JOIN work_runs w ON w.id=t.run WHERE t.run=?",
+            [run],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,bool>(2)?))
+        ).unwrap()
+        };
+        let closed = status();
+        assert_eq!(closed.0, "unknown");
+        assert!(closed.2);
+        drop(s);
+        let mut s = f.open();
+        let pending = internal(&mut s, W::Recover);
+        assert_eq!(pending.as_array().unwrap().len(), 1);
+        assert_eq!(status(), closed);
+        assert_eq!(finish(&mut s, &job)["state"], "CANCELLED");
+        assert_eq!(status(), (closed.0, closed.1, false));
+        assert!(internal(&mut s, W::Recover).as_array().unwrap().is_empty());
+        assert_eq!(state(&f, &job), "cancelled");
+        assert!(internal(&mut s, W::Next).is_null());
+    }
+}
