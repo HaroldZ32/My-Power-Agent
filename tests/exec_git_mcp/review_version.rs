@@ -2,6 +2,108 @@
 // pauses only the old review. The member's second submission can still finish.
 use super::*;
 
+#[test]
+fn verified_resume_fences_old_drafts_to_one_checked_successor() {
+    for mode in ["intact", "changed", "revision", "missing_pin"] {
+        let p = TestProject::new();
+        p.assignment(r#"    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        return wait() if children else wait(create("code",write_paths=["src"]))
+    Path("src/data").write_text("draft")
+    saved=call("project_work",action="checkpoint",request_id="draft")
+    assert saved["status"]=="saved",saved
+    os._exit(7)"#);
+        let _daemon = p.start();
+        p.init("resume");
+        let board = p.until(|b| {
+            let child = &b["orders"][1];
+            child["reconciliation"].is_string()
+                || child["state"] == "FAILED"
+                || b["orders"][0]["state"] == "FAILED"
+        });
+        let child = &board["orders"][1];
+        assert_eq!(child["state"], "WAITING", "{board}");
+        let run = child["reconciliation"].as_str().unwrap();
+        let history = || p.work(json!({"action":"run.history","order_id":child["id"]}));
+        let initial = history();
+        let first = &initial["items"][0];
+        assert_eq!(first["attempt"]["state"], "unknown");
+        let file = &first["attempt"]["file_checkpoint"];
+        assert_eq!(file["pinned"], true);
+        let workspace =
+            p.ws.data_dir()
+                .join("snapshots/runs")
+                .join(board["instance"].as_str().unwrap())
+                .join(run);
+        match mode {
+            "changed" => fs::write(workspace.join("src/data"), "different").unwrap(),
+            "revision" => {
+                assert_eq!(p.db().execute("UPDATE snapshot_runs SET claim=json_set(claim,'$.revision',0) WHERE run=?", [run]).unwrap(),1);
+            }
+            "missing_pin" => {
+                assert_eq!(
+                    p.db()
+                        .execute(
+                            "DELETE FROM snapshot_pins WHERE kind='checkpoint' AND binding=?",
+                            [run]
+                        )
+                        .unwrap(),
+                    1
+                );
+            }
+            _ => {}
+        }
+        p.assignment(
+            r#"    if info["is_leader"]:return wait()
+    incoming=Path("src/data").read_text()
+    Path("src/data").write_text("final")
+    return dict(action="submit",evidence=incoming)"#,
+        );
+        let request = json!({"action":"run.reconcile","expected_instance":board["instance"],
+                "version":board["version"],"id":child["id"],"run":run,"request_id":format!("checked-{run}"),
+                "no_effect":true,"note":run});
+        let decision = p.work(request.clone());
+        assert_eq!(decision["state"], "READY");
+        assert_eq!(decision, p.work(request));
+        let done = p.until(|b| {
+            matches!(
+                b["orders"][1]["state"].as_str(),
+                Some("SUBMITTED" | "FAILED")
+            ) || b["orders"][1]["reconciliation"]
+                .as_str()
+                .is_some_and(|v| v != run)
+        });
+        let record = history();
+        let attempts = record["items"].as_array().unwrap();
+        assert_eq!(attempts.len(), 2, "{record}");
+        assert_ne!(attempts[1]["run"], run);
+        assert_eq!(attempts[1]["claim"]["input"], file["input"]);
+        let receipt = &attempts[1]["claim"]["file_resume"];
+        let expected = match mode {
+            "intact" => {
+                assert_eq!(receipt["from_run"], run, "{record}");
+                assert_eq!(receipt["draft"], file["draft"]);
+                assert_eq!(receipt["status"], "restored");
+                assert_eq!(attempts[0]["attempt"]["file_checkpoint"]["pinned"], false);
+                "draft"
+            }
+            changed => {
+                assert_eq!(receipt["status"], "original_input", "{record}");
+                assert_eq!(
+                    receipt["reason"],
+                    match changed {
+                        "changed" => "files_changed",
+                        "revision" => "input_changed",
+                        _ => "draft_unavailable",
+                    }
+                );
+                "old"
+            }
+        };
+        assert_eq!(done["orders"][1]["result"], expected, "{mode}: {done}");
+    }
+}
+
 impl TestProject {
     fn git_assignment(&self, script: &str) {
         let (start, _) = HOST.split_once("    assert os.environ").unwrap();
