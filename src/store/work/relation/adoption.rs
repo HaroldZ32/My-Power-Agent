@@ -13,7 +13,8 @@ pub(super) fn unavailable() -> Error {
 
 // The two queries have the same authorization boundary. The catalog only
 // reads field availability. A preview uses the full export primary key and
-// selects values from that one export. Neither query reads the private k.doc.
+// selects values from that one export. Check the origin before disclosing
+// a derived entry, including its existence in the catalog.
 const PUBLICATIONS: &str = "
     FROM project_exports x JOIN project_knowledge k
       ON k.uid=?1 AND k.id=x.entry AND k.revision=x.revision AND k.state='ACTIVE'
@@ -37,7 +38,7 @@ fn catalog(db: &Connection, link: &Value, req: &Value) -> Result<Value> {
             json_type(x.body,'$.entry.title') IS 'text',
             json_type(x.body,'$.entry.content') IS 'text',
             json_type(x.body,'$.entry.tests') IS 'text' AND ?6
-         {PUBLICATIONS} ORDER BY x.entry,x.revision LIMIT ?7 OFFSET ?8"
+         {PUBLICATIONS} ORDER BY x.entry,x.revision"
     ))?;
     let mut rows = stmt.query(params![
         link["to"].as_str(),
@@ -45,22 +46,30 @@ fn catalog(db: &Connection, link: &Value, req: &Value) -> Result<Value> {
         req["purpose"].as_str(),
         link["module"].as_str(),
         link["applies_to"].as_str(),
-        enabled(link, "development"),
-        limit + 1,
-        offset
+        enabled(link, "development")
     ])?;
+    let mut skip = offset;
     let mut items = Vec::new();
     while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let revision: i64 = row.get(1)?;
+        if !required::origin_current(db, field(link, "to")?, &id, revision)? {
+            continue;
+        }
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
         let mut fields = Vec::new();
         for (i, &key) in FIELDS.iter().enumerate() {
             if row.get::<_, bool>(2 + i)? {
                 fields.push(key);
             }
         }
-        items.push(
-            json!({"id":row.get::<_,String>(0)?,"revision":row.get::<_,i64>(1)?,
-            "fields":fields}),
-        );
+        items.push(json!({"id":id,"revision":revision,"fields":fields}));
+        if items.len() > limit as usize {
+            break;
+        }
     }
     let mut result = json!({});
     if items.len() > limit as usize {
@@ -157,6 +166,13 @@ fn preview(db: &Connection, link: &Value, b: &Board, req: &Value) -> Result<Valu
     let revision = integer(req.get("revision"), 1, i64::MAX, INVALID)?;
     let fields = selected(req)?;
     let step = step(db, field(link, "from")?, b, req)?;
+    if !db
+        .prepare_cached("SELECT 1 FROM project_exports WHERE link=? AND entry=? AND revision=?")?
+        .exists(params![link["id"].as_str(), id, revision])?
+        || !required::origin_current(db, field(link, "to")?, id, revision)?
+    {
+        return Err(unavailable());
+    }
     let sql = format!(
         "SELECT CASE WHEN ?8 THEN x.body->>'$.entry.title' END,
                 CASE WHEN ?9 THEN x.body->>'$.entry.content' END,

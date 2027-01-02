@@ -295,14 +295,17 @@ pub(super) fn edit(
         }
         "knowledge.approve" if reviewer && doc["state"] == "PENDING" => {
             let origin = &doc["origin"];
-            if origin["delivery"] == true
-                && !b.orders.iter().any(|o| {
-                    origin["order"] == o.id
-                        && o.state == "ACCEPTED"
-                        && origin["run"].as_str() == o.delivery_run.as_deref()
-                })
-            {
-                return conflict("unaccepted_knowledge_evidence");
+            if origin["delivery"] == true {
+                let order = b
+                    .orders
+                    .iter()
+                    .find(|o| {
+                        origin["order"] == o.id
+                            && o.state == "ACCEPTED"
+                            && origin["run"].as_str() == o.delivery_run.as_deref()
+                    })
+                    .ok_or_else(|| Error::Conflict("unaccepted_knowledge_evidence".into()))?;
+                b.require_input(order)?;
             }
             publish(db, &uid, &mut doc, actor)?;
         }
