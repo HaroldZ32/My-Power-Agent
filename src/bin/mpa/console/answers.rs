@@ -456,13 +456,9 @@ impl App {
             .as_object_mut()
             .ok_or("invalid_work_question")?
             .remove("view");
-        let mut next = App {
-            tab: Tab::Conversation,
-            project: project.into(),
-            data: json!({"board":{"instance":focus["instance"]}}),
-            ..Default::default()
-        };
-        next.appearance.saved = self.appearance.saved;
+        let mut next = self.new_link_view();
+        next.project = project.into();
+        next.data = json!({"board":{"instance":focus["instance"]}});
         next.room.status = self.room.status.clone();
         next.nav.focus = focus;
         if !next.capability("work.links.v1") {

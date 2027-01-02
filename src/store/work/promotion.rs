@@ -296,6 +296,7 @@ fn verified_delivery(
 
 fn approval(db: &Connection, uid: &str, p: &ProjectRecord, b: &Board, r: &Value) -> Result<Value> {
     let o = &b.orders[b.index(field(r, "id")?)?];
+    b.require_input(o)?;
     if o.version != r["order_version"] {
         return conflict("stale_goal_approval");
     }

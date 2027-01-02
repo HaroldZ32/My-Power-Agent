@@ -150,6 +150,14 @@ pub(super) struct Submission<'a> {
 }
 
 impl Meeting {
+    // A meeting Run owns a cell, not the order's Run slot. Recheck just
+    // its prerequisites, so a normal project pause still allows completion.
+    fn input_blocked(&self, b: &Board) -> bool {
+        b.orders
+            .iter()
+            .any(|o| (o.id == self.goal || self.targets.contains_key(&o.id)) && b.input_blocked(o))
+    }
+
     pub(super) fn brief(
         &self,
         db: &Connection,
@@ -364,6 +372,7 @@ pub(in crate::store::work) fn active(db: &Connection, run: &str) -> Result<Optio
             && !m.expired()
             && m.valid_authority(db, &b)?
             && m.targets_match(&b)
+            && !m.input_blocked(&b)
             && (!matches!(t.stage.as_str(), "summary" | "review") || t.material == m.material),
     ))
 }
@@ -411,7 +420,10 @@ fn recover_attempt(
     reply: &Value,
     error: &str,
 ) -> Result<Value> {
-    let interrupted = reply["error"].is_string();
+    // An invalidated reply cannot establish that the host had no effect.
+    // Only a durable pre-send marker permits replacing this attempt freely.
+    let blocked = error == relation::required::BLOCKED;
+    let interrupted = blocked || reply["error"].is_string();
     let unsent = interrupted
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM run_environments WHERE run=? AND
@@ -419,6 +431,9 @@ fn recover_attempt(
             [run],
             |r| r.get::<_, bool>(0),
         )?;
+    if blocked && unsent {
+        return Ok(json!({"state":"stale","reason":error}));
+    }
     let key = format!("{}/{}", t.cell, t.stage);
     if unsent && !m.recovery_due.contains_key(&key) {
         let due = now_ms() + 1_000;
@@ -444,7 +459,7 @@ fn recover_attempt(
         "failed",
         &json!({"run":run,"stage":t.stage,"reason":reason}),
     )?;
-    if t.stage == "review" {
+    if t.stage == "review" || (blocked && t.stage == "summary") {
         m.stop(db, reason)?;
     }
     Ok(json!({"state":"failed","reason":reason}))
@@ -478,6 +493,10 @@ pub(in crate::store::work) fn finish(db: &Connection, run: &str) -> Result<Optio
     {
         reconcile(db, &p, &mut b)?;
         json!({"state":"stale"})
+    } else if m.input_blocked(&b) {
+        let receipt = recover_attempt(db, &mut m, &t, run, &reply, relation::required::BLOCKED)?;
+        m.save(db)?;
+        receipt
     } else if m.expired() {
         m.stop(db, "user_deadline")?;
         m.save(db)?;

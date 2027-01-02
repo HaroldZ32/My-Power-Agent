@@ -490,6 +490,62 @@ mod tests {
     }
 
     #[test]
+    fn tray_quiet_assignments_keeps_unread_and_manual_review_without_home_alerts() {
+        let render = |app: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(168, 28)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            term.backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>()
+        };
+        let mut app = home();
+        let manager = opaque();
+        let project = opaque();
+        let notices = json!({"items":[{"notice_id":opaque(),"kind":"root_reconcile"}]});
+        let page = json!({"view_epoch":"e","snapshot_seq":9,"session":opaque(),"items":[],
+            "peer":{"address":{"role":"secretary","identity":opaque()}},
+            "assignment_alerts":[{"manager":manager,"notice_id":opaque(),"reason":"manager_offline"}],
+            "assignment_notices":notices});
+        assert!(app.install_page(&page, false));
+        app.personal.ready = std::sync::Arc::new(vec![json!({
+            "kind":"review","count":1,"project":project,"instance":opaque()})]);
+        let active = app.home_actions().unwrap();
+        assert!(active.contains(&project) && active.contains(tr("unread", "条未读")));
+        assert!(render(&mut app).contains(&manager));
+
+        app.quiet_assignments = true;
+        let muted = app.home_actions().unwrap();
+        assert!(muted.contains("F7") && !muted.contains(&project));
+        assert!(!muted.contains(tr("unread", "条未读")));
+        assert!(!render(&mut app).contains(&manager));
+        assert!(matches!(
+            app.key(KeyCode::F(7).into()),
+            Some((Op::Personal(Operation::Tray), _))
+        ));
+        assert!(matches!(
+            app.key(KeyCode::F(6).into()),
+            Some((Op::Personal(Operation::Ready), _))
+        ));
+        assert_eq!(app.personal.notices, notices);
+        let linked = app.new_link_view();
+        assert!(linked.quiet_assignments && linked.personal.notices.is_null());
+        assert!(linked.personal.assignment_alerts.is_empty() && linked.personal.ready.is_empty());
+
+        app.quiet_assignments = false;
+        assert_eq!(app.home_actions().unwrap(), active);
+        assert_eq!(app.personal.notices, notices);
+        assert!(render(&mut app).contains(&manager));
+        app.quiet_assignments = true;
+        app.reset_personal_view(false);
+        app.quiet_assignments = false;
+        assert!(app.home_alerts().is_empty() && app.personal.notices.is_null());
+        assert!(!render(&mut app).contains(&manager));
+    }
+
+    #[test]
     fn tray_back_keeps_the_detail_and_anchor_until_the_list_arrives() {
         let mut app = home();
         let row = detail(&target());

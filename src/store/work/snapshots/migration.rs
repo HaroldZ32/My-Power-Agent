@@ -49,6 +49,22 @@ fn inspect(db: &Connection, uid: &str, id: Option<&str>) -> Result<Value> {
     }
 }
 
+// Check before pausing and again when preparing and activating the plan.
+// Closed orders retain their historical references. A rollback can still
+// return an already migrated project to its original Git workspace.
+fn migration_board(db: &Connection, p: &ProjectRecord) -> Result<Board> {
+    let b = Board::load(db, p)?;
+    if p.snapshot_id.is_none()
+        && b.orders.iter().any(|o| {
+            b.required_inputs.contains_key(&o.id)
+                && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
+        })
+    {
+        return conflict("migration_required_input_pending");
+    }
+    Ok(b)
+}
+
 fn pause(db: &Connection, p: &ProjectRecord, uid: &str, key: &str) -> Result<Value> {
     validate_request_id(key)?;
     if let Some(id) = db
@@ -71,7 +87,7 @@ fn pause(db: &Connection, p: &ProjectRecord, uid: &str, key: &str) -> Result<Val
     if migration_pending(db, &p.name)? {
         return conflict("migration_paused");
     }
-    let b = Board::load(db, p)?;
+    let b = migration_board(db, p)?;
     let id = mint_random_hex(16)?;
     db.execute(
         "INSERT INTO snapshot_migrations(id,uid,request_id,state,enabled,automatic,created_ms)

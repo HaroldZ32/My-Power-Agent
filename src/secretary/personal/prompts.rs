@@ -79,7 +79,22 @@ pub(super) const DISPATCH: &str = concat!(
     "Report only verified facts and stop when the requested handoff is complete."
 );
 
-pub(super) const INTAKE:&str=concat!(
+pub(super) fn intake(assignments: &Value) -> String {
+    if assignments["arrangement_format"] != 1 {
+        return INTAKE.into();
+    }
+    format!("{OBJECTIVES}{INTAKE}")
+}
+
+const OBJECTIVES: &str = concat!(
+    "Before registering new work, distinguish a separate request from an additional deliverable for the same objective. Different projects can contribute independently to one objective. ",
+    "When adding to an earlier objective, first call assignment_read on its original assignment_ref, even when the earlier work is to stay unchanged. This checks only the user's own brief. ",
+    "Use the returned continue_from in assignment_create.arrangement. Put only the new work in items and describe each new part in arrangement.additions. At arrangement_revision zero include start with purpose and original_deliverable. Otherwise omit start. ",
+    "If that reference is unavailable, preserve the original and explain the gap before creating separate work. Never repeat the earlier work. ",
+    "For a new shared objective in this turn, register its separately executable parts together using items and arrangement.members. Keep unrelated requests separate. Only an arrangement receipt confirms grouping. ",
+);
+
+const INTAKE:&str=concat!(
     "Answer discussion and factual questions directly. A quotation or a negated instruction is not a delegation. ",
     "For each delegation that needs a project, including staffing, resolve it from the authorized conversation, answers and current project_refs. Do not infer it from list position or a reference for another item. ",
     "If the intended project is unclear and there is no specific reference to verify, use chat_question before registration to ask which project the human intends. Allow a free answer. Surveying projects cannot establish the human's choice. ",
@@ -150,6 +165,28 @@ const DIRECT: &str = concat!(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn coordinated_intake_advertises_grouping_only_with_the_current_capability() {
+        for context in [
+            json!({}),
+            json!({"arrangement_format":2}),
+            json!({"items":[{"arrangement_format":1}]}),
+        ] {
+            assert_eq!(intake(&context), INTAKE);
+        }
+        let brief = intake(&json!({"arrangement_format":1}));
+        assert!(brief.starts_with(OBJECTIVES));
+        assert!(brief.ends_with(INTAKE));
+        for key in [
+            "assignment_read",
+            "continue_from",
+            "arrangement.additions",
+            "arrangement.members",
+        ] {
+            assert!(OBJECTIVES.contains(key));
+        }
+    }
 
     #[test]
     fn manager_output_is_specific_to_the_authenticated_operation() {
