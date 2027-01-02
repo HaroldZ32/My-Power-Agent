@@ -54,6 +54,42 @@ fn delegate(s: &mut Store, root: &Value) -> Value {
 }
 
 #[test]
+fn assignment_matters_issued_goal_requires_a_live_destination() {
+    for status in ["aborted", "deleted"] {
+        let (mut s, rec, _) = issued();
+        let item = matters::detail(&mut s, &rec).unwrap();
+        let project = item["target"]["project"].as_str().unwrap();
+        assert_eq!(
+            s.db.execute(
+                "UPDATE projects SET status='paused' WHERE name=?",
+                [project]
+            )
+            .unwrap(),
+            1
+        );
+        assert!(matters::detail(&mut s, &rec).is_ok());
+        assert_eq!(
+            s.db.execute(
+                "UPDATE projects SET status=? WHERE name=?",
+                [status, project]
+            )
+            .unwrap(),
+            1
+        );
+        let page = s
+            .secretary(&json!({"action":"personal.matters"}))
+            .unwrap()
+            .value;
+        assert_eq!(page["items"], json!([]));
+        assert_eq!(
+            page["counts"],
+            json!({"decision":0,"active":0,"review":0,"closed":0})
+        );
+        assert!(matters::detail(&mut s, &rec).is_err());
+    }
+}
+
+#[test]
 fn assignment_execution_tracks_member_review_rework_and_final_acceptance() {
     let (mut s, rec, root) = issued();
     let start = current(&s);
@@ -79,6 +115,14 @@ fn assignment_execution_tracks_member_review_rework_and_final_acceptance() {
     assert_eq!(reviewed["state"], "SUBMITTED");
     let submitted = current(&s);
     assert_eq!(submitted["phase"], "submitted");
+    let detail = matters::detail(&mut s, &rec).unwrap();
+    assert_eq!(detail["lane"], "review");
+    assert!(detail.get("assigned_to").is_none());
+    assert_eq!(
+        detail["target"]["order_version"],
+        submitted["order_version"]
+    );
+    assert!(!detail.to_string().contains(&secret));
     assert!(!submitted.to_string().contains(&secret));
     assert!(view(&mut s, &rec).get("local_status").is_none());
     s.work_request(
@@ -90,6 +134,12 @@ fn assignment_execution_tracks_member_review_rework_and_final_acceptance() {
     .unwrap();
     let rework = current(&s);
     assert_eq!(rework["phase"], "rework", "{rework}");
+    s.db.execute("UPDATE projects SET status='paused' WHERE name='delta'", [])
+        .unwrap();
+    assert_eq!(current(&s)["phase"], "blocked");
+    s.db.execute("UPDATE projects SET status='active' WHERE name='delta'", [])
+        .unwrap();
+    assert_eq!(current(&s), rework);
     let uid = knowledge::uid(&s.db, "delta").unwrap();
     s.db.execute(
         "INSERT INTO project_pauses VALUES(?,'0',?,?)",
@@ -116,6 +166,13 @@ fn assignment_execution_tracks_member_review_rework_and_final_acceptance() {
     )
     .unwrap();
     assert_eq!(current(&s)["phase"], "accepted");
+    let detail = matters::detail(&mut s, &rec).unwrap();
+    assert_eq!(detail["lane"], "closed");
+    assert_eq!(detail["state"], "accepted");
+    assert_eq!(
+        detail["history"]["recent_events"].as_array().unwrap().len(),
+        2
+    );
     assert_eq!(current(&s)["issued_ms"], start["issued_ms"]);
     verify(&s);
 }
@@ -136,14 +193,44 @@ fn assignment_execution_distinguishes_a_human_question_from_team_waits() {
 }
 
 #[test]
+fn assignment_execution_pause_blocks_a_waiting_root_even_before_the_first_child_claim() {
+    let (mut s, _, root) = issued();
+    let result = complete(
+        &mut s,
+        &root,
+        json!({"action":"wait","note":opaque(),
+        "plan":{"scope":opaque(),"acceptance":opaque(),"verification":opaque(),"write_paths":[]},
+        "actions":[{"action":"create","scope":opaque(),"outcome":opaque(),"acceptance":opaque(),
+            "owner":"8382","work_kind":"read_only"}]}),
+    );
+    assert_eq!(result["state"], "WAITING");
+    let prior = current(&s);
+    assert_eq!(prior["phase"], "waiting", "{prior}");
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    s.db.execute(
+        "INSERT INTO project_pauses VALUES(?,'0',?,?)",
+        params![uid, opaque(), now_ms()],
+    )
+    .unwrap();
+    assert_eq!(current(&s)["phase"], "blocked");
+    s.db.execute("DELETE FROM project_pauses WHERE uid=?", [uid])
+        .unwrap();
+    assert_eq!(current(&s), prior);
+}
+
+#[test]
 fn assignment_execution_requires_the_actual_run_and_the_sealed_root_operation() {
-    let (s, _, job) = issued();
+    let (mut s, rec, job) = issued();
     let run = field(&job, "run").unwrap();
     let correct = current(&s);
     assert_eq!(correct["phase"], "claimed");
     s.db.execute("UPDATE work_runs SET owner='0' WHERE id=?", [run])
         .unwrap();
     assert_eq!(current(&s), json!({"phase":"unverified"}));
+    let unverified = super::matters::detail(&mut s, &rec).unwrap();
+    assert_eq!(unverified["state"], "unverified");
+    assert!(unverified.get("target").is_none());
+    assert_eq!(unverified["actions"], json!(["history"]));
     s.db.execute(
         "UPDATE work_runs SET owner=? WHERE id=?",
         params![field(&job, "owner").unwrap(), run],
@@ -214,6 +301,13 @@ fn assignment_execution_checks_every_sibling_before_projecting_priority() {
         }
     };
     check(vec![parent.clone(), child.clone()], "reconcile");
+    let mut failed = child.clone();
+    failed["state"] = json!("FAILED");
+    failed["reconciliation"] = Value::Null;
+    let mut ready = parent.clone();
+    ready["state"] = json!("READY");
+    ready["feedback"] = json!([opaque()]);
+    check(vec![ready, failed], "rework");
     let mut invalid = child.clone();
     invalid["id"] = json!(opaque());
     check(
@@ -266,7 +360,7 @@ fn unknown(s: &mut Store, run: &str) -> Value {
 
 #[test]
 fn assignment_execution_cancel_preserves_the_unknown_result_warning() {
-    let (mut s, _, job) = issued();
+    let (mut s, rec, job) = issued();
     let version = unknown(&mut s, field(&job, "run").unwrap());
     let status = current(&s);
     assert_eq!(status["phase"], "reconcile");
@@ -279,6 +373,10 @@ fn assignment_execution_cancel_preserves_the_unknown_result_warning() {
     .unwrap();
     assert_eq!(current(&s)["phase"], "cancelled");
     assert_eq!(current(&s)["needs_reconciliation"], true);
+    let d = matters::detail(&mut s, &rec).unwrap();
+    assert_eq!(d["state"], "cancelled");
+    assert_eq!(d["lane"], "decision");
+    assert_eq!(d["actions"], json!(["history", "inspect_run"]));
 }
 
 #[test]

@@ -22,6 +22,16 @@ pub(in crate::store) use requests::plans::project::{
     record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,
 };
 pub(super) use requests::plans::seats::manager as manager_seats;
+
+// Project exactly the draft that the approval path could still consume.
+// Never hand the personal request body to the home list.
+pub(super) fn current_manager_review(db: &Connection, id: &str) -> Result<bool> {
+    match requests::get(db, id).and_then(|card| manager_seats::check(db, &card)) {
+        Ok(()) => Ok(true),
+        Err(e @ Error::Storage(_)) => Err(e),
+        Err(_) => Ok(false),
+    }
+}
 pub(super) use requests::plans::{inquiry, message, perform};
 pub(super) use requests::platform;
 pub(super) use requests::v2::{
@@ -1302,6 +1312,10 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         | "personal.host_reconcile"
         | "personal.host_exit" => host_slots::handle(tx, req),
         "personal.contacts" => contacts(tx, req),
+        "personal.matters" | "personal.matter" => {
+            let who = peer(tx, &Value::Null)?;
+            assignment::matters(tx, &who.address.identity, req)
+        }
         "personal.assignments" => {
             models::check_fields(req, &["action", "to", "query"])?;
             let who = peer(tx, req)?;

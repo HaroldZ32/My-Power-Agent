@@ -103,6 +103,16 @@ fn assignment_origin_inbox_unknown_child_survives_restart_and_an_interrupted_con
     assert!(n["read_ms"].is_null() && n["displayed_ms"].is_null());
     assert!(!n.to_string().contains(run));
     assert!(!n.to_string().contains(field(&job, "order_id").unwrap()));
+    let detail = matters::detail(&mut s, &rec).unwrap();
+    assert_eq!(detail["notices"]["items"], items);
+    assert_eq!(detail["lane"], "decision");
+    assert_eq!(detail["actions"], json!(["history", "inspect_run"]));
+    assert_eq!(detail["target"]["order_id"], work["order_id"]);
+    assert!(!detail.to_string().contains(run));
+    assert!(!detail
+        .to_string()
+        .contains(field(&job, "order_id").unwrap()));
+    assert_eq!(page(&mut s), items);
     assert!(!view(&mut s, &rec)
         .to_string()
         .contains(id.as_str().unwrap()));
@@ -139,6 +149,12 @@ fn assignment_origin_inbox_unknown_child_survives_restart_and_an_interrupted_con
     .unwrap();
     assert!(ack(&mut s, id, "read").is_err());
     assert_eq!(page(&mut s), json!([]));
+    let detail = matters::detail(&mut s, &rec).unwrap();
+    assert_eq!(detail["notices"]["items"], json!([]));
+    assert!(!detail["actions"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("inspect_run")));
     assert_eq!(
         count(
             &s,
@@ -223,6 +239,51 @@ fn assignment_origin_inbox_recovers_legacy_status_and_rechecks_authority() {
 }
 
 #[test]
+fn assignment_origin_inbox_never_recovers_a_notice_outside_its_session_or_live_project() {
+    for end_project in [true, false] {
+        let (mut s, _, work) = setup();
+        stage(
+            &mut s,
+            &work,
+            json!({"action":"submit","evidence":opaque(),
+            "plan":{"scope":opaque(),"acceptance":opaque(),"verification":opaque(),"write_paths":[]}}),
+        );
+        let run = field(&work, "run").unwrap();
+        assert_eq!(
+            s.finish_work(run, false).unwrap().value["state"],
+            "SUBMITTED"
+        );
+        advance(&mut s);
+        let id = page(&mut s)[0]["notice_id"].clone();
+        ack(&mut s, &id, "displayed").unwrap();
+        if end_project {
+            assert_eq!(
+                s.db.execute(
+                    "UPDATE projects SET status='aborted' WHERE name=?",
+                    [field(&work, "project").unwrap()]
+                )
+                .unwrap(),
+                1
+            );
+        } else {
+            s.db.execute("UPDATE chat_sessions SET session=?", [opaque()])
+                .unwrap();
+        }
+        s.secretary(&json!({"action":"recover_turns","recovery":true}))
+            .unwrap();
+        assert_eq!(page(&mut s), json!([]));
+        assert!(ack(&mut s, &id, "read").is_err());
+        assert_eq!(
+            count(
+                &s,
+                "SELECT count(*) FROM assignment_outbox WHERE receipt->>'read_ms' IS NOT NULL"
+            ),
+            0
+        );
+    }
+}
+
+#[test]
 fn assignment_origin_inbox_publication_is_atomic_and_an_old_click_never_reads_rework() {
     let (mut s, _, work) = setup();
     let secret = opaque();
@@ -298,4 +359,74 @@ fn assignment_origin_inbox_publication_is_atomic_and_an_old_click_never_reads_re
     advance(&mut s);
     assert_eq!(page(&mut s), json!([]));
     verify(&s);
+}
+
+#[test]
+fn assignment_origin_inbox_skips_invalid_occurrences_before_paging() {
+    let (mut s, mut t) = lab(true, false);
+    for _ in 0..11 {
+        create(&mut s, &t, 1, false);
+        assert!(advance(&mut s));
+        let job = ticket(&mut s);
+        tool(&mut s, &job, "manager_submit", &submit(&job)).unwrap();
+        let root = phase(&mut s, "finish", &job).unwrap()["update"]["goal"].clone();
+        let work = s.next_work(None).unwrap().value;
+        assert_eq!(work["order_id"], root);
+        stage(
+            &mut s,
+            &work,
+            json!({"action":"wait","note":opaque(),"options":[]}),
+        );
+        let result = s
+            .finish_work(field(&work, "run").unwrap(), false)
+            .unwrap()
+            .value;
+        assert_eq!(result["state"], "WAITING", "{result}");
+        advance(&mut s);
+        t = next(&mut s, &t);
+    }
+    let all: Vec<String> =
+        s.db.prepare(
+            "SELECT dedup FROM assignment_outbox
+        WHERE kind='notify' AND target->>'$.notify.event'='origin_order' ORDER BY dedup",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(all.len(), 11);
+    // One row fails the live receipt proof and another has been retired.
+    s.db.execute("UPDATE dispatch_attempts SET receipt=json_set(receipt,'$.operation_id',?)
+        WHERE action='root' AND operation=(SELECT a.operation_id FROM assignments a JOIN assignment_outbox o
+        ON a.id=o.assignment_id WHERE o.dedup=?)",params![opaque(),all[0]]).unwrap();
+    s.db.execute(
+        "UPDATE assignment_outbox SET receipt=json_set(receipt,'$.resolved_ms',?)
+        WHERE dedup=?",
+        params![now_ms(), all[8]],
+    )
+    .unwrap();
+    let first = s
+        .secretary(&json!({"action":"personal.notices","unread":true}))
+        .unwrap()
+        .value;
+    assert_eq!(first["items"].as_array().unwrap().len(), 8);
+    assert_eq!(first["cursor"], all[9]);
+    let key = &first["items"][0]["notice_id"];
+    ack(&mut s, key, "displayed").unwrap();
+    ack(&mut s, key, "read").unwrap();
+    let last = s
+        .secretary(&json!({"action":"personal.notices","after":first["cursor"],"unread":true}))
+        .unwrap()
+        .value;
+    assert_eq!(last["items"].as_array().unwrap().len(), 1);
+    assert_eq!(last["items"][0]["notice_id"], all[10]);
+    assert!(last["cursor"].is_null());
+    let refresh = s
+        .secretary(&json!({"action":"personal.notices","unread":true}))
+        .unwrap()
+        .value;
+    assert_eq!(refresh["items"].as_array().unwrap().len(), 8);
+    assert!(refresh["cursor"].is_null());
+    assert_eq!(refresh["items"][7]["notice_id"], all[10]);
 }
