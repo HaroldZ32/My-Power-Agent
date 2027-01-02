@@ -10,6 +10,7 @@ struct Attempt<'a> {
     root: &'a str,
     step: &'a str,
     input: String,
+    original_requirement: Option<bool>,
     method: String,
 }
 
@@ -43,10 +44,12 @@ impl<'a> Attempt<'a> {
         } else {
             job["git_input"]["tree"].clone()
         };
+        let requirement = meetings::requirement(order);
         let input = fingerprint(json!([
-            meetings::requirement(order)["revision"],
+            requirement["revision"],
             content(&snapshot["input"])?,
             content(&snapshot["base"])?,
+            content(&snapshot["baseline"])?,
             inputs,
             commit,
             git
@@ -69,6 +72,10 @@ impl<'a> Attempt<'a> {
             root,
             step: &order.id,
             input,
+            original_requirement: order
+                .initial_requirement
+                .as_deref()
+                .map(|first| requirement["revision"] == first),
             method,
         })
     }
@@ -179,9 +186,19 @@ impl<'a> Attempt<'a> {
             Some((prior, true, key)) => {
                 // Only a genuinely new input gets a fresh first attempt.
                 // Returning to a visited version resumes its earlier quota.
-                let visited = key.is_none_or(|k|k == self.input) || db.prepare(
+                // A legacy interruption with no recorded key remains an
+                // extra until a real requirement change proves otherwise.
+                let same = match key {
+                    Some(k) => k == self.input,
+                    None => self.original_requirement.unwrap_or(true),
+                };
+                let visited = same || db.prepare(
                     "SELECT 1 FROM work_retry_attempts WHERE uid=? AND root_id=? AND step_id=? AND input_key=?"
-                )?.exists(params![self.uid,self.root,self.step,self.input])?;
+                )?.exists(params![self.uid,self.root,self.step,self.input])?
+                || self.original_requirement == Some(true) && db.prepare(
+                    "SELECT 1 FROM order_attempts a LEFT JOIN work_retry_attempts t ON a.run=t.run
+                     WHERE a.uid=? AND a.order_id=? AND a.state='interrupted' AND a.ended_ms IS NOT NULL AND t.run IS NULL"
+                )?.exists(params![self.uid,self.step])?;
                 visited.then_some(prior)
             }
             _ => None,

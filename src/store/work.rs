@@ -334,6 +334,10 @@ struct Order {
     prior_authors: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input_baseline: Option<String>,
+    // Writer 63 could leave a definitely-unsent Run with no input key.
+    // Keep the pre-edit requirement so a later return to it is recognizable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_requirement: Option<String>,
     hold: bool,
     approval: bool,
     state: String,
@@ -1113,6 +1117,7 @@ impl Board {
                 .get("input_baseline")
                 .map(|_| field(r, "input_baseline").map(str::to_owned))
                 .transpose()?,
+            initial_requirement: None,
             prior_authors: BTreeSet::new(),
             require_independent,
             feedback: vec![],
@@ -1234,6 +1239,9 @@ impl Board {
             target.meeting_decision = reserved;
         }
         if prior != meetings::requirement(target) {
+            if target.initial_requirement.is_none() {
+                target.initial_requirement = Some(field(&prior, "revision")?.into());
+            }
             target.decisions.clear();
         }
         for o in &mut self.orders {
