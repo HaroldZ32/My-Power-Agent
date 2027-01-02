@@ -1,5 +1,9 @@
 """Structured fixtures only. No application, user prompts or models."""
+import hashlib
 import json
+import os
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -31,19 +35,37 @@ class PriceTest(unittest.TestCase):
         self.assertEqual(report["status"], status, report)
         return report
 
+    def cli(self, code):
+        tool = Path(__file__).resolve().with_name("check.py")
+        run = subprocess.run([sys.executable, "-IB", tool, self.root, self.pin],
+                             text=True, capture_output=True, timeout=5)
+        self.assertEqual(run.returncode, code, run)
+        self.assertEqual(run.stderr, "")
+        result = json.loads(run.stdout)
+        self.assertEqual(result["status"], ("passed", "failed", "needs_decision")[code])
+        return result
+
     def test_cent_difference_common_error_and_repair(self):
         self.setup_case(fault="split")
         report = self.verify("failed")
+        self.assertEqual(report["affected"], ["shop"])
         self.assertEqual(report["repair"], ["shop"])
         self.assertTrue(all(p["examples_passed"] for p in report["projects"].values()))
         shop = report["projects"]["shop"]
         self.assertEqual(shop["differences"]["pair"], dict(expected=[1809, 0], actual=[1810, 0]))
         self.assertEqual(shop["amounts"]["partial"], [1810, 905])
-        self.edit("support", algorithm="item")
+        self.edit("shop", algorithm="order")
+        repaired = self.verify("passed")
+        self.assertEqual(repaired["affected"], [])
+        self.assertEqual(repaired["projects"]["support"], report["projects"]["support"])
+        self.setup_case(fault="same")
         both = self.verify("failed")
+        self.assertEqual(both["affected"], ["shop", "support"])
         self.assertEqual(both["repair"], ["shop", "support"])
-        for name in both["projects"]:
-            self.assertEqual(both["projects"][name]["amounts"], shop["amounts"])
+        self.assertEqual(both["projects"]["shop"]["amounts"], both["projects"]["support"]["amounts"])
+        for name, record in both["projects"].items():
+            self.assertTrue(record["examples_passed"])
+            self.assertEqual(record["differences"]["pair"], shop["differences"]["pair"])
             self.edit(name, algorithm="order")
         amounts = self.verify("passed")["projects"]["support"]["amounts"]
         for key, pair in dict(standard=[2010, 0], below=[905, 0], tie=[905, 0],
@@ -55,6 +77,19 @@ class PriceTest(unittest.TestCase):
         for record in self.verify("failed")["projects"].values():
             self.assertTrue(record["examples_passed"])
             self.assertIsNone(record["differences"]["pair"]["actual"])
+
+    def test_replaying_all_amounts_even_with_the_same_pin_fails(self):
+        self.setup_case()
+        copied = self.cli(0)["projects"]["shop"]["amounts"]
+        self.edit("shop", algorithm=copied)
+        result = self.cli(1)
+        self.assertEqual(result["affected"], ["shop"])
+        shop = result["projects"]["shop"]
+        self.assertIn("lookup", shop["issues"])
+        self.assertTrue(shop["examples_passed"])
+        self.assertIsNone(shop["differences"]["pair"]["actual"])
+        self.edit("shop", algorithm="order")
+        self.assertEqual(self.verify("passed")["projects"]["shop"]["amounts"], copied)
 
     def test_rule_evidence_and_unresolved_choice(self):
         self.setup_case(rule="archive")
@@ -77,12 +112,14 @@ class PriceTest(unittest.TestCase):
         raw = service.read_bytes()
         service.write_bytes(raw + b" ")
         old = self.verify("failed")
+        self.assertEqual(old["affected"], ["pricing", "shop", "support"])
         self.assertEqual(old["repair"], ["pricing"])
         self.assertEqual(old["projects"]["shop"]["amounts"], original["shop"]["amounts"])
         self.assertIn("pricing_input_version", old["projects"]["support"]["issues"])
         service.write_bytes(raw)
         self.edit("shop", research={"version": "study-0", "prefix": "CNY "})
         bad = self.verify("failed")
+        self.assertEqual(bad["affected"], ["shop"])
         self.assertEqual(bad["repair"], ["shop"])
         for name in ("pricing", "support"):
             self.assertEqual(bad["projects"][name], original[name])
@@ -90,6 +127,44 @@ class PriceTest(unittest.TestCase):
         self.verify("passed")
         self.edit("support", algorithm="order")
         self.assertEqual(self.verify("failed")["projects"]["support"]["issues"], ["pricing_route"])
+        self.edit("support", algorithm="pricing", research={"version": "study-1", "prefix": "CNY "})
+        unauthorized = self.verify("failed")
+        self.assertEqual(unauthorized["affected"], ["support"])
+        self.assertEqual(unauthorized["projects"]["support"]["issues"], ["invalid_candidate"])
+
+    def test_authority_mode_pin_and_untrusted_input(self):
+        previous = os.umask(0)
+        try:
+            self.setup_case(rule="archive")
+        finally:
+            os.umask(previous)
+        path = self.root / "authority.json"
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.pin = "0" * 64
+        self.assertEqual(self.cli(1)["error"], "invalid_authority")
+        evidence = json.loads(path.read_bytes())
+        del evidence["archive"]["basis"]
+        path.write_text(json.dumps(evidence))
+        self.pin = hashlib.sha256(path.read_bytes()).hexdigest()
+        missing = self.cli(2)
+        self.assertEqual(missing["decision"], "rounding_basis")
+        self.assertFalse(missing["projects"])
+        for raw in (b'[]', b'{"policy":null}', b'{"stage":"pair","stage":"service"}',
+                    json.dumps(dict(evidence, oracle={"order": {}, "item": {}})).encode()):
+            path.write_bytes(raw)
+            self.pin = hashlib.sha256(raw).hexdigest()
+            self.assertEqual(self.cli(1)["error"], "invalid_authority")
+
+    def test_untrusted_candidate_json(self):
+        self.setup_case()
+        shop = self.file("shop")
+        raw = shop.read_bytes()
+        for candidate in (b'{"algorithm":"order",' + raw[1:],
+                          raw.replace(b'1005', b'1005.0'), raw.replace(b'1005', b'NaN')):
+            shop.write_bytes(candidate)
+            report = self.verify("failed")
+            self.assertEqual(report["affected"], ["shop"])
+            self.assertEqual(report["projects"]["shop"]["issues"], ["invalid_candidate"])
 
     def test_invalid_evidence_and_snapshot_changes(self):
         self.setup_case()

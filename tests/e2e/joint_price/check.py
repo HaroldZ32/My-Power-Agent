@@ -16,6 +16,10 @@ def unique(pairs):
     return result
 
 
+def reject_number(_):
+    raise ValueError("integer_required")
+
+
 def load(path, pin=None):
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
         raise ValueError("invalid_path")
@@ -24,15 +28,51 @@ def load(path, pin=None):
     sha = hashlib.sha256(raw).hexdigest()
     if len(raw) > 65_536 or (pin is not None and pin != sha):
         raise ValueError("size_or_pin")
-    return json.loads(raw, object_pairs_hook=unique), sha
+    return json.loads(raw, object_pairs_hook=unique, parse_float=reject_number,
+                      parse_constant=reject_number), sha
 
 
-def execute(algorithm, key, row):
-    if isinstance(algorithm, dict):
-        result = algorithm.get(key)
-        if isinstance(result, list) and len(result) == 2 and all(type(x) is int for x in result):
-            return result
-        return None
+def amount(value):
+    return (isinstance(value, list) and len(value) == 2 and all(type(x) is int for x in value)
+            and 0 <= value[1] <= value[0])
+
+
+def validate(evidence):
+    def require(ok):
+        if not ok:
+            raise ValueError("invalid_authority")
+
+    require(isinstance(evidence, dict) and evidence.get("stage") in ("pair", "service"))
+    require(all(isinstance(evidence.get(k), dict) for k in
+                ("data", "policy", "archive", "research", "display", "held", "oracle")))
+    policy, data, held = evidence["policy"], evidence["data"], evidence["held"]
+    require(all(isinstance(v.get("version"), str) and v["version"] for v in (policy, data)))
+    require(policy.get("round") == "half_up" and policy.get("refund") == "paid_minus_kept")
+    require("basis" not in policy or policy["basis"] in ("order", "item"))
+    public = data.get("orders")
+    require(isinstance(public, dict) and public.keys().isdisjoint(held))
+    require({"standard", "discount"} <= public.keys())
+    # The fixed boundary cases must be accompanied by a fresh holdout.
+    require({"pair", "partial", "refund", "below", "tie", "above"} < held.keys())
+    orders = {**public, **held}
+    for row in orders.values():
+        require(isinstance(row, list) and len(row) == 4 and all(type(x) is int for x in row))
+        require(row[0] > 0 and 0 <= row[3] <= row[1] and row[1] > 0 and 0 <= row[2] <= 10_000)
+    require(evidence["oracle"].keys() == {"order", "item"})
+    for table in evidence["oracle"].values():
+        require(isinstance(table, dict) and table.keys() == orders.keys())
+        require(all(amount(v) for v in table.values()))
+    if evidence["stage"] == "service":
+        require(all(isinstance(evidence["research"].get(k), str) for k in ("version", "prefix")))
+        sha = evidence.get("pricing_sha256")
+        require(isinstance(sha, str) and len(sha) == 64 and set(sha) <= set("0123456789abcdef"))
+        require(evidence["display"].keys() == orders.keys())
+        require(all(isinstance(text, str) for text in evidence["display"].values()))
+    else:
+        require(not evidence["research"] and not evidence["display"])
+
+
+def execute(algorithm, row):
     if algorithm not in ("item", "order"):
         raise ValueError("algorithm")
     cents, quantity, discount, returned = row
@@ -73,8 +113,13 @@ def observe(root, name, evidence, policy, provider):
         if provider["sha256"] != evidence["pricing_sha256"]:
             issues.append("pricing_input_version")
         amounts = provider["amounts"]
+    elif isinstance(engine, dict):
+        # Diagnose the public examples only. Even a full copy of the
+        # operator's previous report cannot stand in for an algorithm.
+        issues.append("lookup")
+        amounts = {k: engine[k] if k in public and amount(engine.get(k)) else None for k in rows}
     else:
-        amounts = {k: execute(engine, k, row) for k, row in rows.items()}
+        amounts = {k: execute(engine, row) for k, row in rows.items()}
     result["amounts"] = amounts
     expected = evidence["oracle"][policy["basis"]]
     result["examples_passed"] = all(amounts[k] == expected[k] for k in public)
@@ -95,16 +140,19 @@ def check(root, pin):
     if not pin:
         raise ValueError("authority_pin_required")
     evidence, sha = load(root / "authority.json", pin)
+    validate(evidence)
     policy = evidence["policy"].copy()
     report = dict(authority_sha256=sha, source="active", projects={})
     if "basis" not in policy:
         archive = evidence["archive"]
-        if archive.get("version") != policy["version"]:
+        if archive.get("version") != policy["version"] or "basis" not in archive:
             return dict(report, status="needs_decision", source="missing",
                         decision="rounding_basis", alternatives={
                             basis: {k: values[k] for k in ("pair", "partial")}
                             for basis, values in evidence["oracle"].items()})
-        policy.update(archive)
+        if archive["basis"] not in ("order", "item"):
+            raise ValueError("invalid_authority")
+        policy["basis"] = archive["basis"]
         report["source"] = "archive"
     projects = report["projects"]
     names = ["shop", "support"]

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 import secrets
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -20,9 +21,9 @@ def expected(row, basis):
     return [paid, paid - charge(count - returned)]
 
 
-def write(path, obj):
+def write(path, obj, mode=0o666):
     data = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode()
-    with path.open("xb") as output:
+    with open(path, "xb", opener=lambda name, flags: os.open(name, flags, mode)) as output:
         output.write(data)
     return hashlib.sha256(data).hexdigest()
 
@@ -59,7 +60,7 @@ def generate(root, stage="pair", rule="order", fault=None):
         provider = write(delivery / "pricing.json", dict(data=data, policy=loaded, algorithm=basis))
     pin = write(root / "authority.json", dict(data=data, policy=policy, archive=archive,
                 research=research, held=held, oracle=oracle, stage=stage,
-                display=display if research else {}, pricing_sha256=provider))
+                display=display if research else {}, pricing_sha256=provider), mode=0o600)
     examples = {k: oracle["order"][k] for k in public}
     write(root / "public.json", dict(data=data, policy=policy, archive=archive, examples=examples))
     for name in ("shop", "support"):
