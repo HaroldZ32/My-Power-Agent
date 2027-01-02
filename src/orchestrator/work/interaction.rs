@@ -79,12 +79,18 @@ impl ControlPlaneHandle {
             return Err("stale_run".into());
         }
         if request["action"] == "preview" {
-            if request.as_object().is_none_or(|fields| {
-                fields
-                    .keys()
-                    .any(|k| !matches!(k.as_str(), "action" | "result"))
-            }) {
+            let fields = request.as_object_mut().ok_or("invalid_work_preview")?;
+            if fields
+                .keys()
+                .any(|k| !matches!(k.as_str(), "action" | "result" | "request_id"))
+            {
                 return Err("invalid_work_preview".into());
+            }
+            // Some clients attach a request ID to every tool call. A preview
+            // never consumes a receipt key or binds that ID to confirmation.
+            if let Some(id) = fields.remove("request_id") {
+                crate::store::validate_request_id(id.as_str().ok_or("invalid_request_id")?)
+                    .map_err(|e| e.code().to_string())?;
             }
             let mut preview = self.interact(&lease.job, &request).await?;
             if preview["status"] == "preflight" {

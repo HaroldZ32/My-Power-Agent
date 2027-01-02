@@ -12,7 +12,7 @@ pub(super) fn offer_confirm_preview(tools: &mut [Value]) {
     );
     let description = work["description"].as_str().unwrap_or_default();
     work["description"] = json!(format!(
-        "If the latest preflight returns confirm_preview true, use only action confirm, that review_id and a fresh request_id to confirm the exact preview. Otherwise repeat the identical result too. {description}"
+        "For preview send only action preview and result. An optional request_id has no effect on preview. If the latest preflight returns confirm_preview true, use only action confirm, that review_id and a fresh request_id to confirm the exact preview. Otherwise repeat the identical result too. {description}"
     ));
 }
 

@@ -23,9 +23,14 @@ const TRIAL: &str = r#"    reference = os.environ["TRIAL"] == "reference"
         field="note" if result["action"]=="wait" else "evidence"
         other=dict(result)
         other[field]+="-old"
-        old=work(action="preview",result=other)
-        page=work(action="preview",result=result)
+        old=work(action="preview",result=other,request_id="pick")
+        page=work(action="preview",result=result,request_id="pick")
         assert page["confirm_preview"] and old["review_id"]!=page["review_id"],page
+        assert work(action="preview",result=result)["review_id"]==page["review_id"]
+        for invalid in [None,0,True,{},[], " ", "x\ny", "x"*129, "界"*43]:
+            assert work(action="preview",result=other,request_id=invalid)["error"]=="invalid_request_id"
+        for extra in [dict(review_id=page["review_id"]),dict(text=job["id"]),dict(extra=None)]:
+            assert work(action="preview",result=other,request_id="pick",**extra)["error"]=="invalid_work_preview"
         accept=dict(action="confirm",review_id=page["review_id"],request_id="pick")
         assert work(**dict(accept,review_id=old["review_id"]))["error"]=="work_preview_changed"
         assert work(**dict(accept,text=job["id"]))["error"]=="invalid_work_confirmation"

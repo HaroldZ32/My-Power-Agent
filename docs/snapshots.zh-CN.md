@@ -82,6 +82,8 @@ demo_work '{"action":"list"}' | jq '{orders,active_runs}'
 
 在独立临时状态中启动守护进程前设置 `MPA_CONFIRM_PREVIEW=on`。默认关闭，和单次提交、单成员复核分别控制。仅对 DSH 的普通快照交办启用。负责人和成员仍须先在 `project_work` 用完整 `result` 预览。最近一次成功预览返回 `confirm_preview=true` 后，可仅发 `action=confirm`、原 `review_id` 和新的 `request_id`。若主动提供 `result`，则按原样核验，不能只填部分字段。
 
+预览只需要 `action=preview` 和 `result`。客户端若随附合法的 `request_id`，服务只校验格式，不占用回执编号，也不改变预览编号。确认时仍须提交有效的 `review_id` 和 `request_id`。
+
 每次运行只在内存中保留一份成功预览，新的成功预览替换旧的。确认仍会复查授权、版本、文件和所有子单操作。编号或内容不符时重新核对并预览。回执丢失时原样重试。问题确认、联合核验、用户审批、最终验收和对外投递仍按各自流程办理。清除开关或改为 `off` 并重启即可停用。运行结束后未确认的预览失效，已确认的回执仍可查询。
 
 ### 单成员候选复核试验
