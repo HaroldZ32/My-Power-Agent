@@ -419,12 +419,13 @@ def experiment(mode):
             live = attempt(lab)
             assert live["state"] == "running" and live["progress_ms"] is None
             assert live["heartbeat_ms"] - live["started_ms"] >= 239000
-            api.stop.wait(52)
+            # Allow a slow probe and scheduler jitter around the 300 s check.
+            api.stop.wait(64)
             if timeout == 600:
                 live = attempt(lab)
                 assert live["state"] == "running" and live["progress_ms"] is None
                 assert live["heartbeat_ms"] - live["started_ms"] >= 299000
-                api.stop.wait(300)
+                api.stop.wait(288)
         limit = time.monotonic() + 75
         while time.monotonic() < limit:
             row = attempt(lab)

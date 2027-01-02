@@ -44,7 +44,7 @@ impl WorkLease {
 }
 
 pub(super) struct Window {
-    probe: Instant,
+    last_probe: Instant,
     stall: Instant,
     model_limit: Instant,
     checkpoint: Option<String>,
@@ -54,46 +54,66 @@ impl Window {
     pub(super) fn new() -> Self {
         let now = Instant::now();
         Self {
-            probe: now + PROBE_AFTER,
+            last_probe: now,
             stall: now + STALL_AFTER,
             model_limit: now + 2 * STALL_AFTER,
             checkpoint: None,
         }
     }
-    pub(super) fn active_command(&mut self) {
-        // Evidence of CPU work permits another probe. It is not a work
-        // checkpoint and does not count as a completed operation.
-        // Still sample the original diagnostic threshold. CPU usage does
-        // not suppress inspection of a possible spin at that boundary.
-        let now = Instant::now();
-        if self.stall <= now {
-            self.stall = now + PROBE_AFTER;
-        }
-    }
     pub(super) fn due(&self) -> Instant {
-        self.probe.min(self.stall)
-    }
-    // A model can spend the entire initial window on one inference, before
-    // any tool runs. A recent streamed delta buys at most one probe from
-    // its own timestamp, with one extra stall window in total. A live
-    // socket, a repeated sample or a stream that never ends cannot reset
-    // the hard limit. Only a new checkpoint below can do that.
-    pub(super) fn model_activity(&mut self, observed: Option<Instant>) {
-        let now = Instant::now();
-        if self.stall <= now && now < self.model_limit {
-            if let Some(at) = observed.filter(|at| *at <= now) {
-                self.stall = self.stall.max((at + PROBE_AFTER).min(self.model_limit));
-            }
-        }
+        (self.last_probe + PROBE_AFTER).min(self.stall)
     }
     pub(super) fn checked(&mut self, checkpoint: Option<&str>) -> Result<(), AttemptFault> {
         let now = Instant::now();
-        if let Some(key) = checkpoint.filter(|k| Some(*k) != self.checkpoint.as_deref()) {
-            self.stall = now + STALL_AFTER;
+        self.check_at(now, checkpoint.map(|key| (key, now)), false, None)
+    }
+    pub(super) fn checked_work(
+        &mut self,
+        probe: &Value,
+        wall_ms: i64,
+        command: bool,
+        activity: Option<Instant>,
+    ) -> Result<(), AttemptFault> {
+        let now = Instant::now();
+        let checkpoint = probe["checkpoint"].as_str().map(|key| {
+            // A newly observed key was committed between probes. Map its
+            // stored time into that monotonic interval once. Clock jumps,
+            // missing or future timestamps fall back to the earlier bound.
+            let elapsed = now.saturating_duration_since(self.last_probe);
+            let age = probe["progress_ms"]
+                .as_i64()
+                .and_then(|at| wall_ms.checked_sub(at))
+                .and_then(|ms| u64::try_from(ms).ok())
+                .map(Duration::from_millis)
+                .unwrap_or(elapsed)
+                .min(elapsed);
+            (key, now - age)
+        });
+        self.check_at(now, checkpoint, command, activity)
+    }
+    fn check_at(
+        &mut self,
+        now: Instant,
+        checkpoint: Option<(&str, Instant)>,
+        command: bool,
+        activity: Option<Instant>,
+    ) -> Result<(), AttemptFault> {
+        if let Some((key, at)) = checkpoint.filter(|(k, _)| Some(*k) != self.checkpoint.as_deref())
+        {
+            self.stall = at + STALL_AFTER;
             self.model_limit = self.stall + STALL_AFTER;
             self.checkpoint = Some(key.to_owned());
         }
-        self.probe = now + PROBE_AFTER;
+        self.last_probe = now;
+        if self.stall <= now {
+            // Verified CPU activity is reviewed independently of the model
+            // limit. Neither signal can create a checkpoint or reset the cap.
+            if command {
+                self.stall = now + PROBE_AFTER;
+            } else if let Some(at) = activity.filter(|at| *at <= now && now < self.model_limit) {
+                self.stall = self.stall.max((at + PROBE_AFTER).min(self.model_limit));
+            }
+        }
         if self.stall <= now {
             return Err(AttemptFault::Silent);
         }
@@ -167,8 +187,7 @@ mod tests {
         let lease = WorkLease::new(json!({"run":"streaming"}));
         loop {
             tokio::time::sleep_until(w.due()).await;
-            w.model_activity(Some(Instant::now()));
-            let checked = w.checked(None);
+            let checked = w.checked_work(&Value::Null, 0, false, Some(Instant::now()));
             assert!(w.checkpoint.is_none());
             if start.elapsed() >= STALL_AFTER * 2 {
                 assert_eq!(start.elapsed(), STALL_AFTER * 2);
@@ -189,16 +208,20 @@ mod tests {
             Some(Instant::now() - PROBE_AFTER),
             Some(Instant::now() + PROBE_AFTER),
         ] {
-            w.model_activity(sample);
-            assert!(matches!(w.checked(None), Err(AttemptFault::Silent)));
+            assert!(matches!(
+                w.checked_work(&Value::Null, 0, false, sample),
+                Err(AttemptFault::Silent)
+            ));
         }
         let sample = Instant::now() - Duration::from_secs(3);
-        w.model_activity(Some(sample));
-        w.checked(None).unwrap();
+        w.checked_work(&Value::Null, 0, false, Some(sample))
+            .unwrap();
         assert_eq!(w.due(), sample + PROBE_AFTER);
         tokio::time::sleep_until(w.due()).await;
-        w.model_activity(Some(sample));
-        assert!(matches!(w.checked(None), Err(AttemptFault::Silent)));
+        assert!(matches!(
+            w.checked_work(&Value::Null, 0, false, Some(sample)),
+            Err(AttemptFault::Silent)
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -207,16 +230,86 @@ mod tests {
         w.checked(Some("one")).unwrap();
         let limit = w.model_limit;
         advance(STALL_AFTER).await;
-        w.model_activity(Some(Instant::now()));
-        w.checked(Some("one")).unwrap();
+        let one = json!({"checkpoint":"one","progress_ms":0});
+        w.checked_work(&one, 300_000, false, Some(Instant::now()))
+            .unwrap();
         assert_eq!(w.model_limit, limit);
         w.checked(Some("two")).unwrap();
         assert_eq!(w.model_limit, limit + STALL_AFTER);
         advance(2 * STALL_AFTER).await;
-        w.active_command();
-        w.model_activity(Some(Instant::now()));
-        w.checked(Some("two")).unwrap();
+        let two = json!({"checkpoint":"two","progress_ms":300_000});
+        w.checked_work(&two, 900_000, true, Some(Instant::now()))
+            .unwrap();
         assert_eq!(w.due(), Instant::now() + PROBE_AFTER);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_checkpoint_written_at_121_and_seen_at_240_caps_generation_at_721() {
+        let mut w = Window::new();
+        let start = Instant::now();
+        advance(PROBE_AFTER).await;
+        w.checked_work(&Value::Null, 120_000, false, None).unwrap();
+        let proof = json!({"checkpoint":crate::store::mint_random_hex(12).unwrap(),
+                           "progress_ms":121_000});
+        advance(PROBE_AFTER).await;
+        w.checked_work(&proof, 240_000, false, None).unwrap();
+        let recorded = start + Duration::from_secs(121);
+        assert_eq!(w.stall, recorded + STALL_AFTER);
+        let limit = start + Duration::from_secs(721);
+        assert_eq!(w.model_limit, limit);
+        loop {
+            tokio::time::sleep_until(w.due()).await;
+            let now = Instant::now();
+            // Even a wall-clock rollback after the first sample cannot move
+            // the monotonic deadline for this same key.
+            let result = w.checked_work(&proof, 0, false, Some(now));
+            assert_eq!(w.model_limit, limit);
+            if now >= limit {
+                assert_eq!(now, limit);
+                assert!(matches!(result, Err(AttemptFault::Silent)));
+                break;
+            }
+            result.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn skewed_checkpoint_times_stay_inside_the_monotonic_probe_interval() {
+        for (wall, written) in [
+            (100, json!(101)),
+            (i64::MAX, json!(0)),
+            (i64::MIN, json!(1)),
+            (100, Value::Null),
+        ] {
+            let mut w = Window::new();
+            advance(PROBE_AFTER).await;
+            w.checked_work(&Value::Null, 0, false, None).unwrap();
+            let previous = Instant::now();
+            advance(PROBE_AFTER).await;
+            let proof = json!({"checkpoint":crate::store::mint_random_hex(12).unwrap(),
+                               "progress_ms":written});
+            w.checked_work(&proof, wall, false, None).unwrap();
+            assert_eq!(w.stall, previous + STALL_AFTER);
+            assert_eq!(w.model_limit, previous + 2 * STALL_AFTER);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_probe_crossing_the_stall_boundary_checks_recent_activity_before_expiry() {
+        let mut w = Window::new();
+        let mut silent = Window::new();
+        advance(STALL_AFTER - Duration::from_millis(1)).await;
+        let sample = Instant::now();
+        // The store replies just after the old stall deadline.
+        advance(Duration::from_millis(2)).await;
+        w.checked_work(&Value::Null, 300_001, false, Some(sample))
+            .unwrap();
+        assert_eq!(w.due(), sample + PROBE_AFTER);
+        assert!(w.checkpoint.is_none());
+        assert!(matches!(
+            silent.checked_work(&Value::Null, 300_001, false, None),
+            Err(AttemptFault::Silent)
+        ));
     }
 
     #[tokio::test(start_paused = true)]
@@ -248,8 +341,7 @@ mod tests {
         let mut w = Window::new();
         for _ in 0..40 {
             tokio::time::sleep_until(w.due()).await;
-            w.active_command();
-            assert!(w.checked(None).is_ok());
+            assert!(w.checked_work(&Value::Null, 0, true, None).is_ok());
             assert!(w.checkpoint.is_none());
         }
         tokio::time::sleep_until(w.due()).await;

@@ -120,6 +120,7 @@ def exercise(long):
         board = lab.until(lab.board, lambda b: not b["active_runs"] and b["orders"][0]["state"]
                           in ("SUBMITTED", "WAITING", "FAILED", "CANCELLED"), timeout=35)
         order, = board["orders"]
+        assert not api.error, api.error
         assert order["state"] == "SUBMITTED" and order["result"] == result["evidence"]
         final = observation(lab)
         assert api.posts == 5 and api.checked == 4
