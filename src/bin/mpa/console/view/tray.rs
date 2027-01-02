@@ -32,6 +32,8 @@ fn label(item: &Value) -> &'static str {
         "manager_reply_unknown" | "reconcile" => tr("Check the original receipt", "原回执待核查"),
         "creation_stopped" => tr("Creation stopped", "建项已停止"),
         "project_required" => tr("Project needed", "需确认目标项目"),
+        "invalid_write_scope" => tr("Confirm which files may change", "需确认文件写入范围"),
+        "assignment_outcome_too_long" => tr("Shorten the brief", "需精简交办内容"),
         "missing_leader" | "leader_changed" => tr("Check project lead", "需核对负责人"),
         "decision_expired" => tr("Decision expired", "决定已过期"),
         "project_changed" => tr("Project changed", "项目已变化"),
@@ -172,6 +174,26 @@ fn timeline(t: &Tray) -> (Vec<Line<'static>>, String) {
         )
     } else if item["target"].is_object() {
         tr("Enter  Open order", "Enter  打开工单")
+    } else if let Some((reference, _)) = t.revisable_brief() {
+        lines.push(
+            Line::from(tr(
+                "No order issued. Ask the secretary to revise this assignment.",
+                "尚未派工。请回到秘书对话，修订原交办。",
+            ))
+            .fg(GOLD),
+        );
+        lines.push(Line::from(
+            matter_progress::reason(text(&item["reason"])).to_owned(),
+        ));
+        lines.push(
+            Line::from(format!(
+                "{}  {}",
+                tr("Assignment ID", "交办编号"),
+                visible(reference).replace('\n', " "),
+            ))
+            .fg(MUTED),
+        );
+        tr("Enter  Return to secretary chat", "Enter  返回秘书对话")
     } else {
         tr("Enter  Back to chat", "Enter  返回原对话")
     }
