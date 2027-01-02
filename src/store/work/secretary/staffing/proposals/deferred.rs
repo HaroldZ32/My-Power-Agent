@@ -184,6 +184,13 @@ mod tests {
             .db
             .execute_batch(include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/remove-writer-65.sql"
+            )))
+            .unwrap();
+        store
+            .db
+            .execute_batch(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
                 "/tests/fixtures/remove-writer-64.sql"
             )))
             .unwrap();

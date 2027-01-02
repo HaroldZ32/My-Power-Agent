@@ -410,11 +410,17 @@ fn fingerprints(
     } else {
         &[]
     };
+    let arrangements = if kind == Kind::Mailbox {
+        database::arrangements::TABLES
+    } else {
+        &[]
+    };
     for &table in tables
         .iter()
         .chain(dispatch)
         .chain(assignments)
         .chain(retries)
+        .chain(arrangements)
     {
         if has_table(db, table)? {
             let width = db

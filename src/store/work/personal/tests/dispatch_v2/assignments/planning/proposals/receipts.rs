@@ -108,6 +108,78 @@ fn assignment_seat_receipts_confirm_again_after_each_restart() {
 }
 
 #[test]
+fn arrangement_journal_first_appointment_only_fills_its_own_vacancy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("box");
+    let (mut s, turn, id) = empty(&path, true);
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let mut other = create(&turn, &json!({"project_ref":uid}), 2);
+    other["args"]["intent"] = json!("record");
+    let other = s.secretary(&other).unwrap().value;
+    let first = detail(&mut s, &id);
+    let member = |a: &Value| {
+        json!({"assignment_ref":a["assignment_ref"],"operation_id":a["operation_id"],
+            "revision":a["revision"],"required":true,"deliverable":mint_random_hex(8).unwrap()})
+    };
+    let req = json!({"action":"personal.arrangement.save","assignment_ref":id,
+        "operation_id":first["operation_id"],"revision":first["revision"],
+        "request_id":mint_random_hex(16).unwrap(),"expected_revision":0,
+        "purpose":mint_random_hex(8).unwrap(),"members":[member(&first),member(&other)]});
+    let read = json!({"action":"personal.arrangement.get","assignment_ref":id,
+        "operation_id":first["operation_id"],"revision":first["revision"]});
+    let invoke = |s: &mut Store, input: &Value, enabled: bool| {
+        let tx = s.db.transaction().unwrap();
+        let who = crate::store::work::personal::peer(&tx, &Value::Null).unwrap();
+        let view = assignment::arrangement(&tx, &who.address.identity, input, enabled).unwrap();
+        tx.commit().unwrap();
+        view
+    };
+    let initial = invoke(&mut s, &req, true);
+    assert_eq!(initial["members"][0]["owner_status"], "unassigned");
+    assert!(initial["members"][0]["owner"].is_null());
+    let (mut s, card) = finalize_team(&path, s, "team_only", false);
+    let verify = |view: &Value| {
+        let members = &view["members"];
+        assert_eq!(members[0]["owner_status"], "verified");
+        assert_eq!(
+            members[0]["owner"]["agent"],
+            card["effect"]["target"]["leader"]
+        );
+        // Same board and current term, but no receipt for this other assignment.
+        assert_eq!(members[1]["owner_status"], "stale");
+        assert!(members[1]["owner"].is_null());
+    };
+    let before = s.db.total_changes();
+    for input in [&read, &req] {
+        let view = invoke(&mut s, input, false);
+        assert_eq!(view["arrangement_revision"], 1);
+        verify(&view);
+    }
+    assert_eq!(s.db.total_changes(), before);
+    let mut second = req.clone();
+    second["expected_revision"] = json!(1);
+    second["request_id"] = json!(mint_random_hex(16).unwrap());
+    verify(&invoke(&mut s, &second, true));
+    // Changing the term invalidates even the original vacancy's receipt.
+    s.db.execute(
+        "UPDATE work_boards SET body=json_set(body,'$.appointments.'||?1,?2) WHERE project='delta'",
+        params![
+            card["effect"]["target"]["leader"].as_str(),
+            mint_random_hex(16).unwrap()
+        ],
+    )
+    .unwrap();
+    let before = s.db.total_changes();
+    for input in [&read, &req, &second] {
+        let view = invoke(&mut s, input, false);
+        assert_eq!(view["members"][0]["owner_status"], "stale");
+        assert!(view["members"][0]["owner"].is_null());
+    }
+    assert_eq!(s.db.total_changes(), before);
+    no_work(&s);
+}
+
+#[test]
 fn assignment_seat_receipts_do_not_depend_on_headcount_or_board_version() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut s, q) = hire(&tmp.path().join("box"));

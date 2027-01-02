@@ -649,6 +649,8 @@ fn retry_upgrade_preserves_legacy_interruption_and_currency_when_withdrawn() {
     assert_eq!(fail_before_send(&f, &mut s, &first)["state"], "READY");
     drop(s);
     let db = f.db();
+    db.execute_batch(include_str!("../fixtures/remove-writer-65.sql"))
+        .unwrap();
     db.execute_batch(include_str!("../fixtures/remove-writer-64.sql"))
         .unwrap();
     db.execute("UPDATE mpa_format SET min_writer=63 WHERE slot=1", [])
@@ -685,6 +687,8 @@ fn retry_legacy_interruption_only_charges_a_revisited_requirement_after_upgrade(
     assert_eq!(fail_before_send(&f, &mut s, &first)["state"], "READY");
     drop(s);
     let db = f.db();
+    db.execute_batch(include_str!("../fixtures/remove-writer-65.sql"))
+        .unwrap();
     db.execute_batch(include_str!("../fixtures/remove-writer-64.sql"))
         .unwrap();
     db.execute("UPDATE mpa_format SET min_writer=63 WHERE slot=1", [])

@@ -1,5 +1,6 @@
 //! Exercise the local structured request. No model prompts or project writes.
 use super::*;
+mod journal;
 
 fn member(r: &Value, required: bool) -> Value {
     json!({"assignment_ref":r["assignment_ref"],"operation_id":r["operation_id"],
@@ -74,8 +75,7 @@ fn assignment_arrangement_is_explicit_local_and_ephemeral() {
     verify(&s);
 }
 
-#[test]
-fn assignment_arrangement_checks_project_access_across_turns() {
+fn cross_turn_pair() -> (Store, Value, Value) {
     let (mut s, t) = lab(false, true);
     let a = create(&mut s, &t, 1, false);
     s.execute_control(ControlCommand::CreateProject {
@@ -99,6 +99,12 @@ fn assignment_arrangement_checks_project_access_across_turns() {
     );
     request["tool"] = json!("assignment_create");
     let b = s.secretary(&request).unwrap().value;
+    (s, a, b)
+}
+
+#[test]
+fn assignment_arrangement_checks_project_access_across_turns() {
+    let (mut s, a, b) = cross_turn_pair();
     let mut spec = pair(&a, &b);
     spec["joint_checks"] = json!([{"inputs":[a["assignment_ref"],b["assignment_ref"]],
         "verifier_ref":b["assignment_ref"]}]);

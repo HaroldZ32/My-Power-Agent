@@ -56,6 +56,8 @@ impl ControlPlaneHandle {
                 "personal.assignments"
                 | "personal.matters"
                 | "personal.matter"
+                | "personal.arrangement.get"
+                | "personal.arrangement.save"
                 | "personal.request"
                 | "personal.receipt"
                 | "personal.contacts"

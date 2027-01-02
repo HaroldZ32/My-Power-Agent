@@ -1285,6 +1285,32 @@ fn finish_for(db: &Connection, req: &Value, purpose: TurnUse) -> Result<Value> {
     Ok(finished)
 }
 
+pub(super) fn arrangements_enabled() -> bool {
+    std::env::var("MPA_SHARED_ARRANGEMENTS").as_deref() == Ok("on")
+}
+
+fn matter_detail(tx: &Transaction<'_>, audience: &str, req: &Value) -> Result<Value> {
+    let mut item = assignment::matters(tx, audience, req)?;
+    // Previews and lists keep their original scope. Only the authorized
+    // detail of the exact anchor may include a saved proposal.
+    if req["action"] == "personal.matter" && req["include_arrangement"] == true {
+        let read = json!({"action":"personal.arrangement.get",
+            "assignment_ref":req["assignment_ref"],"revision":req["revision"],
+            "operation_id":req["operation_id"]});
+        match assignment::arrangement(tx, audience, &read, false) {
+            Ok(view) => item["arrangement"] = view,
+            Err(Error::NotFound(code)) if code == "arrangement_not_found" => {}
+            // A private brief may still be visible without proof of its
+            // own original slot. In that case reveal nothing extra. An
+            // authorized anchor with hidden siblings returns a restricted
+            // view above, including its current proposal revision.
+            Err(Error::Conflict(code)) if code == "arrangement_unavailable" => return Ok(item),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(item)
+}
+
 pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
     match field(req, "action")? {
         "personal.native.open" | "personal.native.expire" | "personal.native.sent" => {
@@ -1314,7 +1340,11 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "personal.contacts" => contacts(tx, req),
         "personal.matters" | "personal.matter" => {
             let who = peer(tx, &Value::Null)?;
-            assignment::matters(tx, &who.address.identity, req)
+            matter_detail(tx, &who.address.identity, req)
+        }
+        "personal.arrangement.get" | "personal.arrangement.save" => {
+            let who = peer(tx, &Value::Null)?;
+            assignment::arrangement(tx, &who.address.identity, req, arrangements_enabled())
         }
         "personal.assignments" => {
             models::check_fields(req, &["action", "to", "query"])?;

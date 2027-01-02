@@ -1,5 +1,6 @@
 use super::*;
 use personal::tray::{Tray, LANES};
+mod arrangement;
 
 fn safe(value: &Value) -> String {
     visible(text(value)).replace('\n', " ")
@@ -211,6 +212,7 @@ fn timeline(t: &Tray) -> (Vec<Line<'static>>, String) {
             hint.push_str(tr(" · ← → Notices", " · ← → 提醒"))
         }
     }
+    arrangement::append(&mut lines, &item["arrangement"]);
     lines.push(Line::default());
     lines.push(
         Line::from(tr("Timeline · latest first", "时间线 · 最新在前"))

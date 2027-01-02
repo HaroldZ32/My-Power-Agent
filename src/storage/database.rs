@@ -113,7 +113,11 @@ pub(crate) const CONSENT_WRITER: i64 = 63;
 // a file checkpoint from a submission when recovering interactive Runs.
 pub(crate) mod retries;
 pub(crate) const RETRY_WRITER: i64 = 64;
-pub(crate) const MAILBOX_WRITER: i64 = RETRY_WRITER;
+// Preserve the original membership and verification requirements even when
+// editing an assignment with joint proposals disabled.
+pub(crate) mod arrangements;
+pub(crate) const ARRANGEMENT_WRITER: i64 = 65;
+pub(crate) const MAILBOX_WRITER: i64 = ARRANGEMENT_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -396,6 +400,7 @@ impl Database {
             dispatch::verify(db, min_writer)?;
             staffing::verify(db, min_writer)?;
             retries::verify(db, min_writer)?;
+            arrangements::verify(db, min_writer)?;
             // Writer 54 may predate the optional, independent draft table.
             if has_table(db, "secretary_deferred_drafts")? && (
                 min_writer < PROPOSAL_WRITER
@@ -615,10 +620,14 @@ impl Database {
     }
 
     pub(super) fn write_blocker(&self) -> Option<&'static str> {
+        self.write_blocker_for(self.writer())
+    }
+
+    fn write_blocker_for(&self, supported: i64) -> Option<&'static str> {
         if self.kind == Kind::Mailbox && self.min_writer == EXPERIMENTAL_WRITER {
             Some("experimental mailbox writer 58 requires an isolated writer 57 backup")
         } else {
-            (self.min_writer > self.writer()).then_some("newer writer required")
+            (self.min_writer > supported).then_some("newer writer required")
         }
     }
 

@@ -9,6 +9,7 @@ use std::sync::Arc;
 const DATA: u8 = 1;
 const SCOPE: u8 = 2;
 const ASSIGNMENT: u8 = 4;
+const ARRANGEMENT: u8 = 8;
 
 pub struct HomeViews {
     instance: String,
@@ -37,6 +38,7 @@ impl Store {
                 // A new chat session alone does not invalidate a first send.
                 // Replacement/revocation first deletes the old session.
                 let flag = match table {
+                    "arrangement_revisions" | "arrangement_members" => ARRANGEMENT,
                     "assignment_outbox"
                     | "assignment_plans"
                     | "assignment_attempts"
@@ -106,6 +108,8 @@ impl HomeViews {
                     | "personal.assignments"
                     | "personal.matters"
                     | "personal.matter"
+                    | "personal.arrangement.get"
+                    | "personal.arrangement.save"
                     | "personal.receipt"
                     | "personal.send"
                     | "personal.legacy_receipt"
@@ -131,7 +135,12 @@ impl HomeViews {
     /// A single authority change invalidates all contact-specific cursors
     /// belonging to this home, including cached summaries of other peers.
     pub fn finish(&mut self, document: Option<&mut Value>) -> Option<Value> {
-        let flags = self.changed.swap(0, Ordering::Relaxed) & !ASSIGNMENT;
+        let mut flags = self.changed.swap(0, Ordering::Relaxed) & !ASSIGNMENT;
+        // The local save is the sole proposal writer. Its document exists
+        // only after commit. SQLite can also invoke the hook before rollback.
+        if document.is_none() {
+            flags &= !ARRANGEMENT;
+        }
         if flags == 0 && document.is_none() {
             return None;
         }
@@ -152,6 +161,42 @@ impl HomeViews {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proposal_changes_refresh_only_the_home_after_success() {
+        let mut store = Store::open(Path::new(":memory:"), 256, BTreeSet::new()).unwrap();
+        let mut clock = store.observe_home().unwrap();
+        let command = ControlCommand::Work(WorkCommand::Secretary {
+            request: json!({"action":"personal.arrangement.save"}),
+        });
+        assert!(HomeViews::document(&command));
+        // Exercise the actual hook with a deferred anchor. An incomplete
+        // proposal rolls back without waking either consumer.
+        let insert = "INSERT INTO arrangement_revisions VALUES(
+            'a',1,'0','local','u','r',lower(hex(zeroblob(32))),'p',NULL,'[]',1)";
+        let tx = store.db.transaction().unwrap();
+        tx.execute(insert, []).unwrap();
+        tx.rollback().unwrap();
+        assert!(!clock.take_assignment_wake());
+        assert_eq!(clock.finish(None), None);
+
+        // Isolate the notification contract from the membership fixture.
+        // No synthetic proposal survives the transaction.
+        let tx = store.db.transaction().unwrap();
+        tx.execute(insert, []).unwrap();
+        tx.execute("DELETE FROM arrangement_revisions WHERE anchor_id='a'", [])
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(!clock.take_assignment_wake());
+        let mut saved = json!({});
+        let stamp = clock.finish(Some(&mut saved)).unwrap();
+        assert_eq!(saved, stamp);
+        let mut replay = json!({});
+        assert!(!clock.take_assignment_wake());
+        assert_eq!(clock.finish(Some(&mut replay)), None);
+        assert_eq!(saved["view_epoch"], replay["view_epoch"]);
+        assert!(replay["snapshot_seq"].as_u64() > saved["snapshot_seq"].as_u64());
+    }
 
     #[test]
     fn private_clock_uses_worker_order_even_when_writes_race_with_reads() {

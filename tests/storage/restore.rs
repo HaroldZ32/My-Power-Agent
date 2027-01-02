@@ -35,6 +35,8 @@ fn restore_checks_projected_counts_after_upgrading_an_older_mailbox() {
         ("migration_counts_v61", "assignment_outbox"),
         ("migration_counts_v64", "work_retry_attempts"),
         ("migration_counts_v64", "work_retry_limits"),
+        ("migration_counts_v65", "arrangement_revisions"),
+        ("migration_counts_v65", "arrangement_members"),
     ] {
         let f = Fixture::new();
         let bundle = f.root.join("bundle");
@@ -467,6 +469,38 @@ fn writer_61_restore_preserves_every_chat_and_api_mapping_column_and_rowid() {
     assert_eq!(before, dispatch_writer::mappings(&db));
     assert!(!db
         .prepare("SELECT 1 FROM dispatch_call_items WHERE assignment_ref IS NOT NULL")
+        .unwrap()
+        .exists([])
+        .unwrap());
+}
+
+#[test]
+fn writer_65_restore_preserves_references_without_reserving_or_dispatching() {
+    let f = arrangement_writer::with_arrangement();
+    let saved = save(&f, &f.root.join("bundle"));
+    let dest = f.root.join("other");
+    let report = ok(&mut restore(&f, &dest, saved["sha256"].as_str().unwrap()));
+    for (table, n) in [
+        ("arrangement_revisions", 1),
+        ("arrangement_members", 2),
+        ("assignment_outbox", 2),
+        ("dispatch_call_items", 7),
+        ("dispatch_items", 1),
+        ("dispatch_attempts", 0),
+    ] {
+        assert_eq!(report["audit"]["counts"][table], n, "{table}");
+    }
+    let copy = target(&dest);
+    let db = Connection::open(&copy.mailbox).unwrap();
+    assert!(db
+        .prepare(
+            "SELECT 1 FROM arrangement_revisions r
+        JOIN arrangement_members m USING(anchor_id,revision)
+        WHERE r.anchor_id='aa' AND r.revision=1 AND r.request_id='req' AND r.purpose='p'
+          AND r.joint_checks->>'$[0].verifier_ref'=m.assignment_id
+          AND m.assignment_id='ab' AND m.operation_id='op6' AND m.required=0 AND m.owner IS NULL
+          AND m.owner_vacant=1"
+        )
         .unwrap()
         .exists([])
         .unwrap());
