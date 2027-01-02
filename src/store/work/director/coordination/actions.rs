@@ -25,19 +25,20 @@ fn stamp(db: &Connection, m: &Value, row: &Value, checked: &Value) -> Result<Val
     observation(db, Some(m), row, checked)
 }
 
+pub(super) fn installed(checked: &Value) -> Option<Vec<&str>> {
+    checked["installed"]
+        .as_array()
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+}
+
 pub(super) fn observation(
     db: &Connection,
     manager_scope: Option<&Value>,
     row: &Value,
     checked: &Value,
 ) -> Result<Value> {
-    let names: Vec<_> = checked["installed"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .collect();
-    let installed = checked["installed"].is_array().then_some(names.as_slice());
+    let names = installed(checked);
+    let installed = names.as_deref();
     let mut evidence = availability::Evidence::load(db, installed)?;
     // Starting this review writes a fresh runtime observation for the
     // Manager. Pin the appointment, identity and configured service seat;
@@ -92,7 +93,7 @@ pub(super) fn observation(
         if item["instance"] != uid {
             return conflict("project_changed");
         }
-        let b = Board::load(db, &p)?;
+        let b = Board::load_with_hosts(db, &p, installed)?;
         state["boards"][name] = json!({"instance":uid,"version":b.version});
         let leader = b
             .leader
@@ -187,13 +188,14 @@ pub(super) fn move_order(
     m: &Value,
     plan: &Value,
     auto: bool,
+    installed: Option<&[&str]>,
 ) -> Result<ControlOutcome> {
     let c = &plan["candidate"];
     let name = field(c, "project")?;
     let p =
         Store::query_project(tx, name)?.ok_or_else(|| Error::Conflict("project_changed".into()))?;
     check_scope(tx, &m["policy"], &p)?;
-    let mut b = Board::load(tx, &p)?;
+    let mut b = Board::load_with_hosts(tx, &p, installed)?;
     if plan
         .get("expires_ms")
         .is_some_and(|v| v.as_i64().is_none_or(|until| until <= now_ms()))
@@ -260,9 +262,12 @@ pub(super) fn recommend(
         return Ok(stale(changes));
     }
     let plan = proposal(m, &state)?;
+    if checked["reply"]["choice"] == "move_once" {
+        return once::stage(tx, row, plan, out);
+    }
     // A manager asking for information has not finished confirming the facts.
     if m["policy"]["level"] == 2 && !body["contact"].is_object() {
-        let mut applied = move_order(tx, m, &plan, true)?;
+        let mut applied = move_order(tx, m, &plan, true, installed(checked).as_deref())?;
         out.events.append(&mut applied.events);
         return Ok(applied.value);
     }
@@ -318,7 +323,7 @@ pub(super) fn decide(
             }
             stale(changes)
         } else {
-            result = move_order(tx, m, old, false)?;
+            result = move_order(tx, m, old, false, None)?;
             result.value.clone()
         }
     } else {

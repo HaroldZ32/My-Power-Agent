@@ -1739,23 +1739,23 @@ impl HttpDaemonProcess {
         data_dir: &Path,
         path_override: Option<&std::ffi::OsStr>,
     ) -> Self {
-        Self::spawn_with_preview(state_dir, memory_dir, data_dir, path_override, false)
+        Self::spawn_with_features(state_dir, memory_dir, data_dir, path_override, &[])
     }
 
-    fn spawn_with_preview(
+    fn spawn_with_features(
         state_dir: &Path,
         memory_dir: &Path,
         data_dir: &Path,
         path_override: Option<&std::ffi::OsStr>,
-        preview: bool,
+        features: &[&str],
     ) -> Self {
         let mut cmd = Command::new(BIN);
         cmd.env_remove("MPA_PUBLICATION_PREVIEW");
         cmd.env_remove("MPA_VERSION_EVIDENCE");
+        cmd.env_remove("MPA_EFFECTIVE_WAITS");
         cmd.env_remove("MPA_SCHEDULE_REPLAY");
-        if preview {
-            cmd.env("MPA_PUBLICATION_PREVIEW", "on");
-            cmd.env("MPA_SCHEDULE_REPLAY", "on");
+        for feature in features {
+            cmd.env(feature, "on");
         }
         cmd.arg("--state-dir")
             .arg(state_dir)
@@ -2178,12 +2178,12 @@ const VERSION_EVIDENCE_ACTIONS: [&str; 6] = [
 async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
     let ws = TempWorkspace::new("rest-full");
     let stub_path = create_stub_harness_bin_dir(&ws.root, &["dsh", "codex", "agy", "pi"]);
-    let daemon = HttpDaemonProcess::spawn_with_preview(
+    let daemon = HttpDaemonProcess::spawn_with_features(
         &ws.state_dir(),
         &ws.memory_dir(),
         &ws.data_dir(),
         Some(stub_path.as_os_str()),
-        true,
+        &["MPA_PUBLICATION_PREVIEW", "MPA_SCHEDULE_REPLAY"],
     );
 
     // 1. Missing / wrong Bearer token rejected with 401
@@ -5084,6 +5084,9 @@ async fn secretary_delegates_a_single_goal_without_manager_or_user_credentials()
 
 #[path = "control_plane/conversation.rs"]
 mod conversation;
+
+#[path = "control_plane/wait_race.rs"]
+mod wait_race;
 
 #[path = "control_plane/snapshots.rs"]
 mod snapshots;

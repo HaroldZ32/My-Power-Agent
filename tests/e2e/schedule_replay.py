@@ -80,7 +80,9 @@ def replay(page, *, pools=None, observations=(), limits=()):
     _require(page["format"] == "order_turns.v1" and _number(page["omitted"]))
     bindings = verified_pools([] if pools is None else pools)
     sources = {_source_key(s): s for s, _ in bindings}
-    facts = _evidence(observations, limits, {h["key"] for t in page["turns"] for h in t["heads"]})
+    keys = {h["key"] for t in page["turns"] for h in t["heads"]}
+    keys.update(t["move_once"]["key"] for t in page["turns"] if "move_once" in t)
+    facts = _evidence(observations, limits, keys)
     claims, streak, hard_streak, decisions = {}, {}, {}, []
     previous = 0
     for turn in page["turns"]:
@@ -88,8 +90,19 @@ def replay(page, *, pools=None, observations=(), limits=()):
         _require(_number(now) and previous <= now and attempt not in claims)
         previous = now
         heads = {h["key"]: h for h in turn["heads"]}
-        _require(len(heads) == len(turn["heads"]) == len({h["instance"] for h in heads.values()})
-                 and actual in heads)
+        _require(0 < len(heads) == len(turn["heads"]) == len({h["instance"] for h in heads.values()}))
+        # Keep the original queue heads as the comparison group. A scoped
+        # manager preference changes the observed claim, never its baseline.
+        shifted = turn.get("move_once")
+        if shifted is not None:
+            first = turn["heads"][0]
+            _require(actual == shifted["key"] and actual not in heads
+                     and shifted["instance"] == first["instance"] and shifted["project"] == first["project"]
+                     and shifted["owner"] != first["owner"] and shifted["order"] != first["order"])
+            selected = shifted
+        else:
+            _require(actual in heads)
+            selected = heads[actual]
 
         def current(key):
             return next((f for f in facts.get(key, ()) if f["from_ms"] <= now < f["until_ms"]), {})
@@ -106,7 +119,7 @@ def replay(page, *, pools=None, observations=(), limits=()):
         for other in active or ():
             busy.append(pool(*claims[other])[0] if other in claims else None)
         claimed = current(actual)
-        claims[attempt] = (heads[actual]["source"], claimed.get("provider"), now, claimed.get("until_ms"))
+        claims[attempt] = (selected["source"], claimed.get("provider"), now, claimed.get("until_ms"))
         rows = []
         next_streak = {}
         for index, (key, h) in enumerate(heads.items()):
@@ -149,6 +162,7 @@ def replay(page, *, pools=None, observations=(), limits=()):
         suggested = _rank(rows)
         conflict = [r["key"] for r in rows if streak.get(r["key"], (0, 0))[1] == 3]
         reason = ("no_eligible_head" if suggested is None else
+                  "manager_move_once" if shifted is not None else
                   "historical_rotation" if suggested != actual else None)
         decisions.append(dict(attempt=attempt, at_ms=now, valid_for="this_claim_only",
                               actual=actual, suggested=suggested, not_adopted=reason,
@@ -157,6 +171,8 @@ def replay(page, *, pools=None, observations=(), limits=()):
                               deadline_conflict=[k for k in conflict if hard_streak.get(k) == 3],
                               active=None if active is None else len(active),
                               candidates=rows))
+        if shifted is not None:
+            decisions[-1]["move_once"] = {k: selected[k] for k in ("project", "order", "version", "owner")}
     return dict(mode="offline", balance=None, omitted=page["omitted"], decisions=decisions)
 
 

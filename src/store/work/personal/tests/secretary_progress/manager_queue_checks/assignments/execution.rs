@@ -26,7 +26,7 @@ fn current(s: &Store) -> Value {
     receipt["local_status"].clone()
 }
 
-fn complete(s: &mut Store, job: &Value, result: Value) -> Value {
+pub(super) fn complete(s: &mut Store, job: &Value, result: Value) -> Value {
     let run = field(job, "run").unwrap();
     s.work_control(WorkCommand::Stage {
         run: run.into(),

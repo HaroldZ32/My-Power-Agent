@@ -108,6 +108,7 @@ enum Op {
     ReleaseOrder,
     Accept,
     AcceptText,
+    CopyText,
     Promote,
     Rework,
     Retry,
@@ -190,6 +191,7 @@ impl Op {
             Self::SampleAccept | Self::Accept | Self::AcceptText => {
                 tr("Accept delivery", "验收通过")
             }
+            Self::CopyText => tr("Copy submitted text", "复制交付原文"),
             Self::Promote => tr("Approve project version", "验收为正式版本"),
             Self::SampleReturn | Self::Rework => tr("Request changes", "退回修改"),
             Self::Help => tr("Your role · Agent 0", "我的角色 · 0 号"),
@@ -668,6 +670,7 @@ impl App {
             return self.menu_key(key.code);
         }
         if self.dialog.is_none() {
+            self.nav.text_home = false;
             self.nav.picker = Editor::default();
             self.popup_scroll = 0;
         }
@@ -686,6 +689,23 @@ impl App {
                     Esc | Char('n' | 'N'),
                 ) => {
                     return self.discard_assist();
+                }
+                (Dialog::Confirm(Op::AcceptText, _), Esc | Char('n' | 'N'))
+                | (Dialog::Notice(_), Esc | Enter)
+                    if self.return_text_home(None) =>
+                {
+                    return None;
+                }
+                (Dialog::Write(Op::Rework | Op::Accept, _), Esc)
+                | (Dialog::Confirm(Op::Rework | Op::Accept, _), Esc | Char('n' | 'N'))
+                    if self.nav.text_home =>
+                {
+                    self.popup_scroll = 0;
+                    self.dialog = self.text_confirmation();
+                    if self.dialog.is_none() {
+                        self.return_text_home(None);
+                    }
+                    return None;
                 }
                 (_, Esc)
                 | (Dialog::Notice(_) | Dialog::Receipt(_), Enter)
@@ -804,6 +824,20 @@ impl App {
                 (Dialog::Confirm(Op::AcceptText, _), Char('e' | 'E')) => {
                     self.popup_scroll = 0;
                     dialog = Dialog::Write(Op::Accept, Editor::default());
+                }
+                (Dialog::Confirm(Op::AcceptText, value), Char('r' | 'R'))
+                    if (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                        && self.text_rework_available(value) =>
+                {
+                    self.popup_scroll = 0;
+                    dialog = Dialog::Write(Op::Rework, Editor::default());
+                }
+                (Dialog::Confirm(Op::AcceptText, value), Char('c' | 'C'))
+                    if (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
+                {
+                    let shown = value.clone();
+                    self.dialog = Some(dialog);
+                    return Some((Op::CopyText, shown));
                 }
                 (
                     Dialog::Confirm(Op::Personal(personal::Operation::AcceptReady), value),
@@ -1102,8 +1136,11 @@ impl App {
             Op::AcceptText => {
                 let request = self.reviewed_text_request(&value)?;
                 let receipt = edit(&client, &name, board, request.clone()).await?;
-                text_acceptance::check_receipt(&request, &receipt)?;
+                if self.finish_text_review(&request, &receipt)? {
+                    return Ok(());
+                }
             }
+            Op::CopyText => return self.copy_text(&client, &value).await,
             Op::Accept | Op::Rework | Op::Answer => {
                 let cmd = match op {
                     Op::Accept => "accept",
@@ -1140,6 +1177,9 @@ impl App {
                 client.director(request).await?;
             }
             _ => unreachable!(),
+        }
+        if matches!(op, Op::Accept | Op::Rework) && self.return_text_home(Some(op)) {
+            return Ok(());
         }
         self.load_project(&client, name, false).await?;
         if op == Op::New && self.modern() {
