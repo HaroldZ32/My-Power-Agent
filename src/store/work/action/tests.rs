@@ -312,6 +312,36 @@ fn omitted_and_empty_are_layer_specific() {
 }
 
 #[test]
+fn project_relative_write_limits_keep_same_named_outputs_distinct() {
+    let mut input = single();
+    input["write_scope"] =
+        json!({"mode":"restricted","allow":["result","new/result"],"exclude":["source"]});
+    let change = one(&input);
+    for (chosen, other) in [("result", "new/result"), ("new/result", "result")] {
+        let scope = change
+            .effective_scope(WriteLimits {
+                plan: Some(&[chosen.to_owned()]),
+                ..unrestricted()
+            })
+            .unwrap();
+        assert!(scope.allows(chosen));
+        assert!(!scope.allows(other));
+        assert!(!scope.allows("source"));
+    }
+    input["write_scope"]["allow"] = json!(["result"]);
+    let root = one(&input).effective_scope(unrestricted()).unwrap();
+    assert!(root.allows("result"));
+    assert!(!root.allows("new/result"));
+    input["write_scope"] =
+        json!({"mode":"restricted","allow":["new","other"],"exclude":["new/source"]});
+    let scoped = one(&input).effective_scope(unrestricted()).unwrap();
+    assert!(!scoped.allows("new/source"));
+    assert!(!scoped.allows("new/source/file"));
+    assert!(scoped.allows("other/source"));
+    assert!(scoped.allows("new/result"));
+}
+
+#[test]
 fn user_project_parent_and_plan_are_intersected_by_subtree() {
     let mut input = single();
     input["write_scope"] = json!({"mode":"restricted","allow":null,"exclude":["a/gen"]});

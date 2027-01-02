@@ -12,7 +12,7 @@ def main():
     if len(pair) != 2 or not all(os.isatty(fd) for fd in pair):
         raise RuntimeError("expected a dedicated PTY")
     for line in sys.stdin:
-        action = line.strip()
+        action, _, team = line.strip().partition(" ")
         fds = ()
         if action == "launch":
             cmd = [home / ".local/bin/mpa-try", "projects"]
@@ -31,6 +31,8 @@ def main():
                         "pty.openpty=allocate\nsys.argv.pop(0)\n"
                         "runpy.run_path(sys.argv[0], run_name='__main__')"]
             cmd += [home.parent / "setup.py", "--home", home]
+            if team:
+                cmd += ["--team", team]
             if action != "check":
                 cmd.append("--apply")
         else:
