@@ -11,9 +11,14 @@ import os
 from pathlib import Path
 import pwd
 import sqlite3
+import stat
 import sys
 
-from attempt_usage import attempt_rows, report, verified_pools
+from attempt_usage import attempt_rows, host_label, report, verified_pools
+from lab_session import session_file, session_lines, session_paths
+
+
+UNSET = object()
 
 
 def observe(db):
@@ -103,8 +108,8 @@ def pi_usage(paths):
     seen, groups = {}, {}
     for path in paths:
         session = None
-        with path.open(encoding="utf-8") as stream:
-            for line in stream:
+        with session_file(path) as stream:
+            for line in session_lines(stream):
                 entry = json.loads(line)
                 if not isinstance(entry, dict):
                     raise ValueError("invalid Pi session entry")
@@ -137,7 +142,8 @@ def pi_usage(paths):
                         raise ValueError("inconsistent Pi usage for one message")
                     continue
                 seen[key] = identity, sample
-                count, coverage, totals = groups.setdefault(identity, (Counter(), Counter(), Counter()))
+                labels = tuple(host_label(v) for v in identity)
+                count, coverage, totals = groups.setdefault(labels, (Counter(), Counter(), Counter()))
                 count["messages"] += 1
                 for name, (_, n) in zip(fields, sample):
                     if type(n) is int and n >= 0:
@@ -151,8 +157,12 @@ def pi_usage(paths):
 
 def pi_sessions(hosts):
     """Follow the isolated runtime layout in orchestrator/pi.rs only."""
-    hosts = hosts.resolve()
-    for path in sorted(hosts.rglob("*.jsonl")):
+    hosts = Path(os.path.abspath(hosts))
+    try:
+        paths = sorted(session_paths(hosts, "*.jsonl"))
+    except FileNotFoundError:
+        return
+    for path in paths:
         parts = path.relative_to(hosts).parts
         # work/local.rs selects project and memory key. sources.rs can
         # insert exactly one model-sources/<source>/<revision> prefix.
@@ -160,28 +170,40 @@ def pi_sessions(hosts):
         if (len(parts) < i + 7 or parts[i:i+3] != ("runtime", "pi", parts[0])
                 or parts[i+5] != "sessions" or (i == 5 and not parts[4].isdecimal())):
             continue
-        if not path.is_symlink() and path.is_file() and path.resolve() == path:
-            yield path
+        yield path
 
 
-def sample(root, *, attempt_usage=False, pools=None):
+def sample(root, *, attempt_usage=False, pools=UNSET):
+    requested = Path(os.path.abspath(root))
     root = root.resolve(strict=True)
     homes = (Path.home(), Path(pwd.getpwuid(os.getuid()).pw_dir))
     if any(root.is_relative_to(home.resolve()) for home in homes):
         raise ValueError("expected a disposable lab, not the user home")
-    mailbox = root / "state/mailbox.sqlite3"
-    hosts = root / "data/work-hosts"
-    if any(path.is_symlink() for path in (mailbox.parent, mailbox, hosts.parent, hosts)):
+    state, data = root / "state", root / "data"
+    mailbox, hosts = state / "mailbox.sqlite3", data / "work-hosts"
+    if any(path.is_symlink() for path in (state, mailbox, data, hosts)):
         raise ValueError("lab path escapes or aliases disposable root")
-    if not mailbox.is_file():
+    if not mailbox.is_file() or mailbox.stat().st_nlink != 1:
         raise ValueError("expected a lab mailbox")
+    for suffix in ("-shm", "-journal", "-wal"):
+        sidecar = state / (mailbox.name + suffix)
+        try:
+            info = sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("unsafe lab mailbox sidecar")
+    bindings = verified_pools([] if pools is UNSET else pools)
     with closing(sqlite3.connect(mailbox.as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
         result = attempt_rows(db) if attempt_usage else observe(db)
     if attempt_usage:
-        return report(result, hosts, verified_pools([] if pools is None else pools))
+        return report(result, hosts, bindings, alias=requested / "data/work-hosts")
+    for run in result["runs"]:
+        for key in ("harness", "host_version", "requested_model", "requested_effort"):
+            run[key] = host_label(run[key])
     result["pi"] = pi_usage(pi_sessions(hosts))
     return result
 
@@ -196,6 +218,8 @@ if __name__ == "__main__":
     options = parser.parse_args()
     if options.verified_pools_stdin and not options.attempt_usage:
         parser.error("verified pools require --attempt-usage")
-    pools = json.load(sys.stdin) if options.verified_pools_stdin else None
+    pools = json.load(sys.stdin) if options.verified_pools_stdin else []
+    if not isinstance(pools, list):
+        parser.error("verified pools must be a JSON list")
     print(json.dumps(sample(options.disposable_lab, attempt_usage=options.attempt_usage, pools=pools),
                      ensure_ascii=False, indent=2))

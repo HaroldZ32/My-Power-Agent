@@ -1,5 +1,6 @@
 """W24 structured protocol tests. Disposable state and no model calls."""
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -56,7 +57,7 @@ class AttemptUsage(unittest.TestCase):
 
     def run_report(self, pools=None):
         before = self.mailbox.read_bytes()
-        result = sample(self.root, attempt_usage=True, pools=pools)
+        result = sample(self.root, attempt_usage=True, pools=[] if pools is None else pools)
         self.assertEqual(self.mailbox.read_bytes(), before)
         out = json.dumps(result)
         for excluded in ["private", "external-", "actor", "sk-", self.root.name, "session-meta"]:
@@ -194,6 +195,121 @@ class AttemptUsage(unittest.TestCase):
                                                  cacheWrite=None, totalTokens=12))
         self.assertEqual(group["coverage"]["cacheWrite"], 0)
 
+    def test_codex_missing_final_values_are_not_filled_from_an_earlier_snapshot(self):
+        start, later, gap = codex_event(10, 3), codex_event(15, 4), codex_event(0, 0)
+        del later["payload"]["info"]["total_token_usage"]["total_tokens"]
+        gap["payload"]["info"] = None
+        self.attempt("codex", 1, [start, later])
+        self.attempt("codex", 2, [start, gap])
+        self.attempt("codex", 3, [start, gap, codex_event(11, 2)])
+        broken = codex_event(100, 3)
+        broken["payload"]["info"]["total_token_usage"]["total_tokens"] = 1
+        self.attempt("codex", 4, [broken])
+        self.attempt("codex", 5, [codex_event(7, 7)])
+        result = self.run_report()
+        first, second, third, fourth, fifth = result["attempts"]
+        self.assertEqual(first["status"], "partial")
+        self.assertEqual(second["status"], "missing")
+        self.assertEqual(third["reason"], "cumulative_regression")
+        self.assertEqual([fourth["reason"], fifth["reason"]], ["inconsistent_snapshot"] * 2)
+        self.assertEqual(set(second["groups"][0]["observed"].values()), {None})
+        [group] = result["by_provider"]
+        self.assertEqual(group["observed"], dict(input=14, output=1, cacheRead=4,
+                                                 cacheWrite=None, totalTokens=None))
+        self.assertEqual((group["events"], group["coverage"]["totalTokens"]), (4, 2))
+        self.assertEqual(result["coverage"]["with_counts"], 1)
+
+    def test_codex_model_change_is_ambiguous_even_without_a_counter_on_both_sides(self):
+        change = dict(type="turn_context", payload=dict(model="other"))
+        count = codex_event(6, 2)
+        gap = dict(type="event_msg", payload=dict(type="token_count", info=None))
+        for n, events in enumerate([[change, count], [gap, change, count], [count, change],
+                                    [count, change, gap]], 1):
+            self.attempt("codex", n, events)
+        result = self.run_report()
+        self.assertEqual(result["by_provider"], [])
+        self.assertEqual([a["reason"] for a in result["attempts"]], ["cumulative_model_change"] * 4)
+
+    def test_pi_id_and_path_share_an_index_and_missing_id_is_distinct(self):
+        event = pi_event("seq", dict(totalTokens=3))
+        for n, path_id in enumerate([True, False, False, True], 1):
+            self.attempt("pi", n, [event], path_id=path_id, ext="one" if n < 3 else "two")
+        saved, _ = self.attempt("pi", 5, [event], path_id=True)
+        saved.with_name("copy.jsonl").write_bytes(saved.read_bytes())
+        for n, harness in enumerate(["pi", "codex"], 6):
+            path, _ = self.attempt(harness, n)
+            path.unlink()
+        result = self.run_report()
+        self.assertEqual(result["by_provider"], [])
+        self.assertEqual([a["status"] for a in result["attempts"]], ["conflict"] * 5 + ["missing_file"] * 2)
+
+    def test_a_second_binding_revokes_credit_even_if_its_session_directory_is_gone(self):
+        first = pi_event("seq", dict(totalTokens=4))
+        self.attempt("pi", 1, [first], ext="shared", path_id=True)
+        path, _ = self.attempt("pi", 2, [first], ext="shared", ref=source("pi", 4))
+        path.unlink()
+        path.parent.rmdir()
+        result = self.run_report()
+        self.assertEqual([a["reason"] for a in result["attempts"]], ["shared_session"] * 2)
+        self.assertEqual(result["by_provider"], [])
+
+    def test_lab_mailbox_aliases_cannot_supply_a_snapshot(self):
+        sidecar = self.mailbox.with_suffix(".sqlite3-wal")
+        sidecar.symlink_to(self.mailbox)
+        with self.assertRaisesRegex(ValueError, "sidecar"):
+            sample(self.root, attempt_usage=True)
+        sidecar.unlink()
+        (self.root / "copy").hardlink_to(self.mailbox)
+        with self.assertRaisesRegex(ValueError, "mailbox"):
+            sample(self.root, attempt_usage=True)
+
+    def test_reassigned_person_is_unknown_and_never_opens_live_sessions(self):
+        self.attempt("pi", 1, [pi_event("seq", dict(totalTokens=4))])
+        before = self.run_report()["attempts"][0]
+        self.db.execute("UPDATE person_profiles SET identity='replacement'")
+        with patch("attempt_usage.session_file", side_effect=AssertionError("unexpected host read")):
+            [after] = self.run_report()["attempts"]
+        self.assertEqual(before["attempt"], after["attempt"])
+        self.assertEqual(after["status"], "unbound")
+        self.assertEqual(after["groups"], [])
+        for field in ("host_version", "harness", "requested_model", "host_model", "run_ms"):
+            self.assertIsNone(after[field])
+
+    def test_ambiguous_runs_and_invalid_run_ids_keep_distinct_denominator_rows(self):
+        self.attempt("pi", 1, [pi_event("seq", dict(totalTokens=9))])
+        self.db.execute("INSERT INTO order_attempts SELECT * FROM order_attempts")
+        self.attempt("pi", 2)
+        self.db.execute("INSERT INTO work_runs SELECT * FROM work_runs WHERE id=?", (f"{2:032x}",))
+        for run in ["", "", None, None]:
+            self.db.execute("INSERT INTO order_attempts VALUES(?, 'instance','order',1,'61','actor',2,11,31)",
+                            (run,))
+        with patch("attempt_usage.session_file", side_effect=AssertionError("unexpected host read")):
+            first = self.run_report()
+            self.assertEqual(first, self.run_report())
+        self.assertEqual(len({a["attempt"] for a in first["attempts"]}), 7)
+        self.assertEqual(first["coverage"]["by_status"], {"conflict": 3, "unbound": 4})
+        self.assertEqual(first["by_provider"], [])
+
+    def test_redacted_native_labels_cannot_hide_conflicts_or_escape_in_host_fields(self):
+        one, two = [pi_event("same", dict(totalTokens=4)) for _ in range(2)]
+        one["message"].update(provider="AKIAredacted", model="vendor/AIzaRedacted")
+        two["message"].update(provider="ASIAredacted", model="vendor/AIzaRedacted")
+        self.attempt("pi", 1, [one, two])
+        self.attempt("pi", 2, [one])
+        self.db.execute("""UPDATE run_environments SET
+             claim=json_set(claim,'$.requested_model','vendor/AKIAredacted'),
+             host=json_set(host,'$.version','github_pat_redacted'),
+             session=json_set(session,'$.model','ASIAredacted','$.effort','hf_redacted')""")
+        self.db.execute("UPDATE order_attempts SET order_id='AKIAredacted'")
+        self.db.execute("UPDATE work_runs SET order_id='AKIAredacted'")
+        result = self.run_report()
+        self.assertNotIn("redacted", json.dumps(result).lower())
+        self.assertEqual(result["attempts"][0]["reason"], "inconsistent_event")
+        [group] = result["by_provider"]
+        self.assertIsNone(group["provider"])
+        self.assertIsNone(group["model"])
+        self.assertEqual(group["observed"]["totalTokens"], 4)
+
     def test_pool_requires_exact_source_version_provider_and_whole_run(self):
         event = pi_event("same", dict(totalTokens=4))
         for i in range(1, 8):
@@ -230,6 +346,71 @@ class AttemptUsage(unittest.TestCase):
         [combined] = result["by_provider"]
         self.assertEqual(combined["pool"], 11)
         self.assertEqual(combined["observed"]["totalTokens"], 8)
+        rejected = subprocess.run(command, input="null", text=True, capture_output=True, timeout=5)
+        self.assertEqual(rejected.returncode, 2)
+        self.assertEqual(rejected.stdout, "")
+        with self.assertRaises(ValueError):
+            sample(self.root, attempt_usage=True, pools=None)
+
+    def test_pi_absolute_path_can_use_the_explicit_lab_alias_only(self):
+        path, meta = self.attempt("pi", 1, [pi_event("seq", dict(totalTokens=3))], path_id=True)
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        external = str(alias / path.relative_to(self.root))
+        meta.write_text(json.dumps(dict(json.loads(meta.read_text()), external_session_id=external)))
+        self.assertEqual(sample(alias, attempt_usage=True)["coverage"]["with_counts"], 1)
+        self.assertEqual(self.run_report()["coverage"]["with_counts"], 0)
+
+    def test_data_alias_before_and_during_session_read_is_rejected(self):
+        self.attempt("pi", 1, [pi_event("seq", dict(totalTokens=3))])
+        data, moved, original = self.root / "data", self.root / "moved", os.open
+
+        def swap(name, flags, *args, **kwargs):
+            if name == "data" and not moved.exists():
+                data.rename(moved)
+                data.symlink_to(moved, target_is_directory=True)
+            return original(name, flags, *args, **kwargs)
+
+        with patch("lab_session.os.open", side_effect=swap):
+            self.assertEqual(self.run_report()["coverage"]["by_status"], {"unreadable": 1})
+        with self.assertRaisesRegex(ValueError, "aliases"):
+            sample(self.root, attempt_usage=True)
+
+    def test_file_swap_after_lookup_cannot_open_a_link_or_block_on_a_pipe(self):
+        original = os.open
+        paths = [self.attempt("pi", n, [pi_event("seq", dict(totalTokens=3))])[0] for n in (1, 2)]
+        opens = {path.name: 0 for path in paths}
+
+        def swap(name, flags, *args, **kwargs):
+            if name in opens:
+                opens[name] += 1
+                if opens[name] == 2:
+                    self.assertTrue(flags & os.O_NONBLOCK)
+                    self.assertTrue(flags & os.O_NOFOLLOW)
+                    path = next(p for p in paths if p.name == name)
+                    moved = path.with_suffix(".moved")
+                    path.rename(moved)
+                    if path == paths[0]:
+                        path.symlink_to(moved)
+                    else:
+                        os.mkfifo(path)
+            return original(name, flags, *args, **kwargs)
+
+        with patch("lab_session.os.open", side_effect=swap):
+            result = self.run_report()
+        self.assertEqual(list(opens.values()), [2, 2])
+        self.assertEqual(result["coverage"]["by_status"], {"unreadable": 2})
+        self.assertEqual(result["by_provider"], [])
+
+    @unittest.skipUnless(zstd, "requires compression.zstd")
+    def test_dsh_decompressed_lines_and_total_are_bounded_without_partial_credit(self):
+        event = dict(type="assistant/message", seq=0, data=dict(usage=dict(totalTokens=3)))
+        self.attempt("dsh", 1, [event, dict(type="other", padding="x" * 1024)])
+        self.attempt("dsh", 2, [event] + [dict(type="other", padding="x" * 256)] * 20)
+        with patch("lab_session.MAX_LINE", 512), patch("lab_session.MAX_SESSION", 4096):
+            result = self.run_report()
+        self.assertEqual(result["coverage"]["by_status"], {"unreadable": 2})
+        self.assertEqual(result["by_provider"], [])
 
     def test_untrusted_session_identity_never_uses_a_nearby_run(self):
         event = pi_event("seq", dict(totalTokens=4))

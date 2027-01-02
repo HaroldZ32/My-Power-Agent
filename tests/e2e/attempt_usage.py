@@ -4,7 +4,8 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import re
-import stat
+
+from lab_session import read_metadata, session_file, session_lines, session_paths
 
 try:
     from compression import zstd
@@ -21,6 +22,10 @@ NATIVE = {
 TRANSPORT = {"pi": "pi-stdio", "dsh": "acp", "codex": "app-server"}
 HEX_ID = re.compile("[a-f0-9]{32}")
 SEGMENT = re.compile("[a-zA-Z0-9_-]{1,128}")
+ORDER_ID = re.compile("WO-[a-f0-9]{20}")
+CREDENTIAL = re.compile(
+    r"sk[-_]|gh[pousr]_|github_pat_|AIza|AKIA|ASIA|xox[a-z]-|hf_|eyJ[A-Za-z0-9_-]+\."
+    r"|[A-Za-z0-9]{32,}", re.IGNORECASE)
 
 
 class Conflict(Exception):
@@ -31,7 +36,8 @@ def attempt_rows(db):
     # Preserve unbound, failed, interrupted and resident attempts in the denominator.
     # Reused seat numbers and project names cannot establish historical identity.
     return [dict(row) for row in db.execute("""
-        SELECT a.run,a.order_id,a.round,a.started_ms,a.ended_ms,r.project,r.owner,
+        SELECT a.rowid AS attempt_row,COUNT(*) AS joins,
+               a.run,a.order_id,a.round,a.started_ms,a.ended_ms,r.project,r.owner,
                r.started_ms AS run_start,r.ended_ms AS run_end,i.memory_key,
                e.claim->>'harness' AS harness,e.claim->'source_ref' AS source_ref,
                e.claim->>'requested_model' AS requested_model,
@@ -41,19 +47,19 @@ def attempt_rows(db):
                e.session->>'effort' AS effort,e.session->>'effort_status' AS effort_status
         FROM order_attempts a
         LEFT JOIN work_runs r ON r.id=a.run AND r.order_id=a.order_id AND r.owner=a.owner
-        LEFT JOIN run_environments e ON e.run=r.id AND e.claim->>'instance'=a.uid
-          AND e.claim->>'owner_identity'=a.identity AND e.claim->>'order_version'=a.input_version
         LEFT JOIN project_instances i ON i.project=r.project AND i.uid=a.uid
           AND EXISTS(SELECT 1 FROM person_profiles p WHERE p.agent=a.owner AND p.identity=a.identity)
-        ORDER BY a.started_ms,a.rowid""")]
+        LEFT JOIN run_environments e ON e.run=r.id AND e.claim->>'instance'=i.uid
+          AND e.claim->>'owner_identity'=a.identity AND e.claim->>'order_version'=a.input_version
+          AND json_type(e.claim,'$.order_version')='integer'
+        GROUP BY a.rowid ORDER BY a.started_ms,a.rowid""")]
 
 
-def _label(value):
-    # Use the same restricted model vocabulary as orchestrator/environment.rs.
+def host_label(value):
+    # Only structured host labels are eligible, never arbitrary log text.
     if (isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,159}", value)
-            and all(p not in ("", ".", "..") and
-                    not p.startswith(("sk-", "ghp_", "ghs_", "github_pat_"))
-                    for p in re.split("[/:]", value))):
+            and not CREDENTIAL.search(value)
+            and all(p not in ("", ".", "..") for p in re.split("[/:]", value))):
         return value
     return None
 
@@ -80,7 +86,7 @@ def verified_pools(records):
     bindings = {}
     for rec in records:
         if (not isinstance(rec, dict) or set(rec) != {"source_ref", "provider", "from_ms", "until_ms", "pool"}
-                or rec["source_ref"] is None or not _label(rec["provider"])
+                or rec["source_ref"] is None or not host_label(rec["provider"])
                 or _number(rec["from_ms"]) is None or not _number(rec["until_ms"])
                 or rec["from_ms"] >= rec["until_ms"] or not _number(rec["pool"])):
             raise ValueError("invalid verified pool")
@@ -91,7 +97,7 @@ def verified_pools(records):
 
 def _pool(bindings, source, provider, row):
     start, end = row["run_start"], row["run_end"]
-    if start is None or end is None or start > end:
+    if _number(start) is None or _number(end) is None or start > end:
         return None, "unknown"
     relevant = [(lo, hi, pool) for lo, hi, pool in bindings.get((source, provider), ())
                 if lo <= end and hi > start]
@@ -101,20 +107,6 @@ def _pool(bindings, source, provider, row):
         if lo <= start and end < hi:
             return pool, "operator_verified"
     return None, "unknown"
-
-
-def _regular(path, root):
-    # Never open a symlink, special file, hard link or a path outside the lab.
-    # Only inspect files below the exact daemon-selected runtime directory.
-    current = root
-    for part in path.relative_to(root).parts:
-        if part in ("", ".", ".."):
-            return False
-        current /= part
-        info = current.lstat()
-        if current != path and not stat.S_ISDIR(info.st_mode):
-            return False
-    return current != root and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
 def _runtime(hosts, row, source):
@@ -135,12 +127,11 @@ def _runtime(hosts, row, source):
     base = base / owner / "captain"
     directory = base / "agent" if harness == "pi" else base
     path = directory / "session-meta" / (row["run"] + ".json")
-    if not _regular(path, hosts):
-        raise ValueError("unbound session")
-    meta = json.loads(path.read_bytes())
+    with session_file(path) as stream:
+        meta = json.loads(read_metadata(stream))
     if (not isinstance(meta, dict) or meta.get("session_id") != row["run"]
             or meta.get("role") != "captain" or not isinstance(meta.get("external_session_id"), str)
-            or not meta["external_session_id"]):
+            or not 0 < len(meta["external_session_id"]) <= 4096):
         raise ValueError("unbound session")
     return base, meta["external_session_id"], meta.get("working_dir")
 
@@ -153,62 +144,70 @@ def _entry(line):
 
 
 def _identify(path, harness):
-    with path.open("rb") as stream:
-        return _header(stream.readline(), harness)
+    with session_file(path) as stream:
+        return _header(next(session_lines(stream), b""), harness)
 
 
 def _header(line, harness):
     item = _entry(line)
     if harness == "pi" and item.get("type") == "session":
-        return item.get("id"), None
-    if harness == "codex" and item.get("type") == "session_meta":
-        payload = item.get("payload")
-        if isinstance(payload, dict):
-            return payload.get("id"), _label(payload.get("model_provider"))
-    raise ValueError("missing session header")
+        session, provider = item.get("id"), None
+    elif (harness == "codex" and item.get("type") == "session_meta"
+          and isinstance(item.get("payload"), dict)):
+        session = item["payload"].get("id")
+        provider = item["payload"].get("model_provider")
+    else:
+        raise ValueError("missing session header")
+    if (not isinstance(session, str) or not 0 < len(session) <= 256
+            or (provider is not None and (not isinstance(provider, str) or len(provider) > 256))):
+        raise ValueError("invalid session identity")
+    return session, provider
 
 
-def _session(hosts, harness, base, ext, cwd, indices):
+def _session(hosts, alias, harness, base, ext, cwd):
     if harness == "dsh":
         if (not SEGMENT.fullmatch(ext) or not isinstance(cwd, str)
                 or not Path(cwd).is_absolute()):
             raise ValueError("invalid DSH session")
         encoded = "-" + cwd.replace("/", "-") + "--"
         path = base / "home/sessions" / encoded / ext / "session.v4.jsonl.zstd"
-        if not _regular(path, hosts):
-            raise ValueError("unbound DSH session")
-        return path, ext, None
+        return ext, (path, None)
 
     sessions = base / "sessions"
-    if sessions.is_symlink():
-        raise ValueError("unsafe sessions directory")
     if harness == "pi" and Path(ext).is_absolute():
         path = Path(ext)
-        if not path.is_relative_to(sessions) or path.suffix != ".jsonl" or not _regular(path, hosts):
+        # A caller may use a symlink spelling of the lab root (e.g. /var).
+        # Only translate that exact prefix. Never resolve a host-provided path.
+        if not path.is_relative_to(sessions) and alias and path.is_relative_to(alias):
+            path = hosts / path.relative_to(alias)
+        if not path.is_relative_to(sessions) or path.suffix != ".jsonl" or ".." in path.parts:
             raise ValueError("invalid Pi session path")
         session, provider = _identify(path, harness)
-        if not isinstance(session, str) or not session:
-            raise ValueError("invalid Pi session header")
-        return path, session, provider
+        return session, (path, provider)
+    return ext, None
 
-    # An ID-only binding needs a header lookup. Read each directory once
-    # even when the same seat handled many attempts.
+
+def _file(harness, base, session, expected, indices):
+    if harness == "dsh":
+        return expected
+    # Apply the same uniqueness test to path-bound and ID-bound Pi sessions.
+    # A copied header makes *both* forms ambiguous, in either discovery order.
+    sessions = base / "sessions"
     if sessions not in indices:
         index = {}
         pattern = "*.jsonl" if harness == "pi" else "rollout-*.jsonl"
-        for path in sessions.rglob(pattern):
+        for path in session_paths(sessions, pattern):
             try:
-                if not _regular(path, hosts):
-                    continue
-                session, provider = _identify(path, harness)
+                identity, provider = _identify(path, harness)
             except (ValueError, OSError, RecursionError):
                 continue
-            if isinstance(session, str) and session:
-                index.setdefault(session, []).append((path, session, provider))
+            index.setdefault(identity, []).append((path, provider))
         indices[sessions] = index
-    matches = indices[sessions].get(ext, [])
+    matches = indices[sessions].get(session, [])
+    if expected and expected not in matches:
+        raise Conflict("changed_header")
     if not matches:
-        raise ValueError("no matching session")
+        raise FileNotFoundError("missing session")
     if len(matches) != 1:
         raise Conflict("ambiguous_session")
     return matches[0]
@@ -217,8 +216,9 @@ def _session(hosts, harness, base, ext, cwd, indices):
 def _events(harness, path, session, provider):
     if harness == "dsh":
         try:
-            with zstd.open(path, "rb") as stream:
-                for line in stream:
+            options = {zstd.DecompressionParameter.window_log_max: 26}
+            with session_file(path) as raw, zstd.open(raw, "rb", options=options) as stream:
+                for line in session_lines(stream):
                     item = _entry(line)
                     if item.get("type") != "assistant/message":
                         continue
@@ -229,16 +229,18 @@ def _events(harness, path, session, provider):
                     source = message.get("source") if isinstance(message, dict) else None
                     if not isinstance(source, dict) or source.get("kind") != "model":
                         source = {}
-                    yield seq, source.get("provider"), source.get("model"), data.get("usage"), False
+                    yield (seq, source.get("provider"), source.get("model"), data.get("usage"),
+                           data.get("interrupted") is True)
         except zstd.ZstdError as error:
             raise ValueError("invalid compressed session") from error
         return
 
-    with path.open("rb") as stream:
-        if _header(stream.readline(), harness) != (session, provider):
+    with session_file(path) as stream:
+        lines = session_lines(stream)
+        if _header(next(lines, b""), harness) != (session, provider):
             raise Conflict("changed_header")
-        model = None
-        for line_no, line in enumerate(stream, 2):
+        model, context = None, False
+        for line_no, line in enumerate(lines, 2):
             item = _entry(line)
             if item.get("type") in ("session", "session_meta"):
                 raise Conflict("multiple_headers")
@@ -251,7 +253,7 @@ def _events(harness, path, session, provider):
                 if msg.get("role") != "assistant":
                     continue
                 seq = item.get("id")
-                if not isinstance(seq, str) or not seq:
+                if not isinstance(seq, str) or not 0 < len(seq) <= 256:
                     raise ValueError("missing Pi message identity")
                 interrupted = msg.get("stopReason") in ("aborted", "error")
                 yield seq, msg.get("provider"), msg.get("model"), msg.get("usage"), interrupted
@@ -260,12 +262,17 @@ def _events(harness, path, session, provider):
                 if not isinstance(data, dict):
                     raise ValueError("invalid Codex event")
                 if item["type"] == "turn_context":
-                    model = _label(data.get("model"))
+                    # A model change can precede a failure with no further
+                    # token_count. Check before label redaction or grouping.
+                    if context and model != data.get("model"):
+                        raise Conflict("cumulative_model_change")
+                    model, context = data.get("model"), True
                 elif data.get("type") == "token_count":
                     # A rollout has no per-message usage ID. Use the persisted
                     # line number. Never add last_token_usage to this total.
                     info = data.get("info")
                     usage = info.get("total_token_usage") if isinstance(info, dict) else None
+                    context = True
                     yield line_no, provider, model, usage, False
 
 
@@ -275,7 +282,7 @@ def _group(provider, model):
 
 
 def _meter(harness, events):
-    seen, groups = {}, {}
+    seen, groups, last_known = {}, {}, {}
     cumulative = harness == "codex"
     for seq, provider, model, usage, interrupted in events:
         if usage is not None and not isinstance(usage, dict):
@@ -284,33 +291,41 @@ def _meter(harness, events):
         # Keep null distinct from a missing field, true from 1, and 1 from 1.0.
         # Neither raw host labels nor malformed values belong in the report.
         native = {k: v for k, v in (usage or {}).items() if k in NATIVE[harness]}
-        raw = json.dumps([provider, model, interrupted, native], sort_keys=True)
+        raw = json.dumps([provider, model, interrupted, usage is None, native], sort_keys=True)
         event = sha256(raw.encode()).digest()
         if seq in seen:
             if seen[seq] != event:
                 raise Conflict("inconsistent_event")
             continue
         seen[seq] = event
-        provider, model = _label(provider), _label(model)
+        provider, model = host_label(provider), host_label(model)
         counts = tuple(_number(native.get(k)) for k in NATIVE[harness])
         if interrupted and not any(counts):
             counts = (None,) * len(FIELDS)
+        if cumulative:
+            inputs, outputs, cached, _, total = counts
+            if ((total is not None and total < (inputs or 0) + (outputs or 0))
+                    or (inputs is not None and cached is not None and cached > inputs)):
+                raise Conflict("inconsistent_snapshot")
         key = provider, model
         if key not in groups:
             groups[key] = _group(*key)
         group = groups[key]
         group["events"] += 1
         for field, value in zip(FIELDS, counts):
+            # Observations are one snapshot, never a patchwork of stale
+            # fields. Only the regression check can look across a gap.
+            if cumulative:
+                group["observed"][field] = value
             if value is None:
                 continue
-            old = group["observed"][field]
-            if cumulative and old is not None and value < old:
-                raise Conflict("cumulative_regression")
             group["coverage"][field] += 1
-            group["observed"][field] = value if cumulative or old is None else old + value
-    # A cumulative session spanning models cannot be billed to the last model.
-    if cumulative and sum(any(g["coverage"].values()) for g in groups.values()) > 1:
-        raise Conflict("cumulative_model_change")
+            if cumulative:
+                if field in last_known and value < last_known[field]:
+                    raise Conflict("cumulative_regression")
+                last_known[field] = value
+            else:
+                group["observed"][field] = (group["observed"][field] or 0) + value
     return list(groups.values())
 
 
@@ -325,19 +340,29 @@ def _model_match(request, provider, model, sent=None):
     return request in candidates
 
 
-def _attempt(row):
-    start, end = row["run_start"], row["run_end"]
-    harness = row["harness"]
+def _attempt(row, occurrences):
+    run = row["run"]
+    unique = isinstance(run, str) and HEX_ID.fullmatch(run) and occurrences == 1
     # Keep a stable join key across samples without exporting the host session ID.
-    key = sha256(f"order_attempt:{row['run']}".encode()).hexdigest()[:32]
+    # Corrupt rows still get distinct denominator entries, never session access.
+    identity = f"order_attempt:{run}" if unique else f"invalid_attempt_row:{row['attempt_row']}"
+    key = sha256(identity.encode()).hexdigest()[:32]
+    conflict = row["joins"] != 1 or (run and occurrences > 1)
+    trusted = unique and not conflict and row["memory_key"] and row["harness"]
+    start = _number(row["run_start"]) if trusted else None
+    end = _number(row["run_end"]) if trusted else None
     elapsed = end - start if start is not None and end is not None and end >= start else None
-    return dict(attempt=key, order_id=row["order_id"], round=row["round"], started_ms=row["started_ms"],
-                ended_ms=row["ended_ms"], run_started_ms=start, run_ended_ms=end, run_ms=elapsed,
-                harness=harness if harness in (*TRANSPORT, "agy") else None,
-                host_version=_label(row["host_version"]), host_model=_label(row["host_model"]),
-                requested_effort=_label(row["requested_effort"]),
-                requested_model=_label(row["requested_model"]), effort=_label(row["effort"]),
-                effort_status=_label(row["effort_status"]), status="unbound", groups=[])
+    order = row["order_id"]
+    harness = row["harness"] if trusted else None
+    result = dict(attempt=key, order_id=order if isinstance(order, str) and ORDER_ID.fullmatch(order) else None,
+                  round=_number(row["round"]), started_ms=_number(row["started_ms"]),
+                  ended_ms=_number(row["ended_ms"]), run_started_ms=start, run_ended_ms=end, run_ms=elapsed,
+                  harness=harness if harness in (*TRANSPORT, "agy") else None, status="unbound", groups=[])
+    for key in ("host_version", "host_model", "requested_effort", "requested_model", "effort", "effort_status"):
+        result[key] = host_label(row[key]) if trusted else None
+    if conflict:
+        result.update(status="conflict", reason="ambiguous_run")
+    return result
 
 
 def _summary(attempts):
@@ -351,15 +376,16 @@ def _summary(attempts):
             dest = combined[key]
             dest["events"] += group["events"]
             for field, value in group["observed"].items():
+                dest["coverage"][field] += group["coverage"][field]
                 if value is not None:
                     dest["observed"][field] = (dest["observed"][field] or 0) + value
-                    dest["coverage"][field] += group["coverage"][field]
     return list(combined.values())
 
 
-def report(rows, hosts, pools):
+def report(rows, hosts, pools, *, alias=None):
     """The database snapshot is closed before reading any host files."""
-    attempts = [_attempt(row) for row in rows]
+    occurrences = Counter(row["run"] for row in rows)
+    attempts = [_attempt(row, occurrences[row["run"]]) for row in rows]
     bound, indices = {}, {}
     for row, attempt in zip(rows, attempts):
         harness = attempt["harness"]
@@ -375,26 +401,25 @@ def report(rows, hosts, pools):
             continue
         try:
             source = _source(json.loads(row["source_ref"]) if row["source_ref"] else None)
-            runtime = _runtime(hosts, row, source)
-            path, session, provider = _session(hosts, harness, *runtime, indices)
+            base, ext, cwd = _runtime(hosts, row, source)
+            session, expected = _session(hosts, alias, harness, base, ext, cwd)
             key = harness, session
             if key in bound:
                 previous = bound[key]
                 previous.update(status="conflict", reason="shared_session", groups=[])
                 raise Conflict("shared_session")
             bound[key] = attempt
+            path, provider = _file(harness, base, session, expected, indices)
             attempt["mode"] = "cumulative" if harness == "codex" else "delta"
-            if not _regular(path, hosts):
-                raise ValueError("invalid session file")
             groups = _meter(harness, _events(harness, path, session, provider))
             for group in groups:
                 provider, model = group["provider"], group["model"]
-                sent = _label(row["sent_effort"]) if harness == "pi" else None
+                sent = host_label(row["sent_effort"]) if harness == "pi" else None
                 group["matches_request"] = _model_match(attempt["requested_model"], provider, model, sent)
                 group["matches_host"] = _model_match(attempt["host_model"], provider, model)
                 group["pool"], group["pool_basis"] = _pool(pools, source, provider, row)
             attempt["groups"] = groups
-            if not any(any(g["coverage"].values()) for g in groups):
+            if not any(value is not None for g in groups for value in g["observed"].values()):
                 attempt["status"] = "missing"
             elif all(g["coverage"]["totalTokens"] == g["events"] for g in groups):
                 attempt["status"] = "reported_totals"

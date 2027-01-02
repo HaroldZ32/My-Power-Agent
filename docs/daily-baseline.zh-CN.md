@@ -107,15 +107,17 @@ python3 -B tests/e2e/test_attempt_usage.py
 python3 -B tests/e2e/daily_observation.py --attempt-usage "$DISPOSABLE_LAB"
 ```
 
-这个选项单独输出[按尝试统计](../tests/e2e/attempt_usage.py)。分母是实验库中的全部 `order_attempts`，同一工单同一轮中断后再次领取也分开计。它不覆盖首页、会议、未领取需求等其他消耗。按[领取时的运行环境](../src/store/work/environment.rs)核对工单、版本、身份、实例与来源，再用[本次运行编号](../src/orchestrator/work/local.rs)核对宿主的 `session-meta` 和外部会话。找不到、错绑、无法解压或无计量的尝试仍计入分母。用 `attempt` 的稳定匿名编号对照多次采样。输出不包含会话路径、外部编号、来源编号、消息正文或推理。
+这个选项单独输出[按尝试统计](../tests/e2e/attempt_usage.py)。分母是实验库中的全部 `order_attempts`，同一工单同一轮中断后再次领取也分开计。它不覆盖首页、会议、未领取需求等其他消耗。按[领取时的运行环境](../src/store/work/environment.rs)核对工单、版本、身份、实例与来源，再用[本次运行编号](../src/orchestrator/work/local.rs)核对宿主的 `session-meta` 和外部会话。当前身份或实例已失效时保留尝试并标 `unbound`，不打开继任者的运行目录。无法定位文件记 `missing_file`，无法安全读取或解压记 `unreadable`。这些尝试都保留在分母中。用 `attempt` 的稳定匿名编号对照多次采样。运行编号缺失或重复的异常行各自保留，不计用量。
+
+只传入受控的隔离实验根目录。SQLite 快照与随后读取的宿主文件不是同一时点。避免在采样中替换实验库。读取[宿主文件](../tests/e2e/lab_session.py)时逐层拒绝软链，只读单链接普通文件。会话文件和解压结果各限 256 MiB，每行和元数据文件各限 8 MiB，每个会话最多 20 万行。输出不包含会话路径、外部编号、来源编号、消息正文或推理。宿主标签仅保留受限字符，疑似凭据的标签置空。
 
 | 宿主 | 计量口径 |
 | --- | --- |
 | [DSH](../src/orchestrator/dsh.rs) | Python 3.14 的 `compression.zstd` 读取 `session.v4.jsonl.zstd`。按 `assistant/message` 的 `seq` 去重，逐条累加 `data.usage`。中断缺数仍计一条。缺少解压支持时标 `zstd_unavailable` |
-| [Pi](../src/orchestrator/pi.rs) | 按助手消息 ID 去重，逐条累加。中断或错误消息中全零的占位用量记未知 |
-| [Codex](../src/orchestrator/codex.rs) | 只读匹配线程的 rollout。按文件行序核对 `token_count.info.total_token_usage` 累计值，各字段取最后可核对值。不同模型共用累计值或数值回退记冲突。缓存写入缺数留空 |
+| [Pi](../src/orchestrator/pi.rs) | 外部编号和绝对路径两种绑定都要核对会话头唯一。按助手消息 ID 去重，逐条累加。中断或错误消息中全零的占位用量记未知 |
+| [Codex](../src/orchestrator/codex.rs) | 只读匹配线程的 rollout。按文件行序核对 `token_count.info.total_token_usage` 累计值，所有字段只取最后一条计量事件。缺字段留空，末条无读数时整次用量未知。切换模型、快照计数矛盾、跨缺口回退都记冲突 |
 
-`coverage.with_counts` 统计至少一项有效计数的尝试，`with_all_reported_totals` 统计每条可见计量事件都有总量的尝试。后者也不能证明宿主记录了全部调用。`attempts` 保留每次的请求模型、宿主观测模型和计量事件模型，`by_provider` 按宿主、提供方、模型和已知额度池分组。各字段的 `coverage` 除以该组 `events` 得出覆盖率。只累计有证据的值，字段全缺时为 `null`。同一序号计数冲突或一次会话绑定多个尝试时，整次尝试退出数值汇总。不同宿主对缓存所计范围有别，不跨口径相加。多次采样是重复观察同一批记录，不能将各次输出相加。
+`coverage.with_counts` 统计至少一项可汇总计数的尝试，`with_all_reported_totals` 统计每条可见计量事件都有总量的尝试。后者也不能证明宿主记录了全部调用。`attempts` 保留可核对的请求模型、宿主观测模型和计量事件模型，`by_provider` 按宿主、提供方、模型和已知额度池分组。各字段的 `coverage` 除以该组 `events` 得出事件覆盖率。即使末条累计读数缺失，早期快照仍计入事件覆盖率。只累计有证据的值，无可汇总值时为 `null`。同一序号计数冲突或一次会话绑定多个尝试时，整次尝试退出数值汇总。不同宿主对缓存所计范围有别，不跨口径相加。多次采样是重复观察同一批记录，不能将各次输出相加。
 
 额度池默认未知。只有操作者已独立核准来源与额度池的关系时，才加 `--verified-pools-stdin`，从标准输入传入 JSON 数组。每项含 `source_ref`（领取记录中的 `kind`、`source_id`、`revision`）、`provider`、`from_ms`、`until_ms` 与 `pool`。同一池用同一个本地正整数代号。来源版本与事件提供方须一致，整次运行的起止时间都须落在左闭右开的有效期内。默认来源、未结束、凭据冲突或证据不足时不归池。不得传账号或密钥。脚本不读取登录文件，不推断余额、价格、币种、节省或成员专长，也不改变调度。
 
