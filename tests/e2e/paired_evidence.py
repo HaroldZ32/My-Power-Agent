@@ -64,6 +64,7 @@ def freeze(plan):
             require(number(config["writer"], 1))
             require(hex_id(config["commit"], (40, 64)))
         require(hex_id(config["build"], (64,)))
+    require(plan["baseline"]["id"] != plan["candidate"]["id"])
     pairs = plan["pairs"]
     require(type(pairs) is list and pairs)
     previous = None
@@ -82,6 +83,7 @@ def freeze(plan):
             require(len(p["goals"]) >= 2)
     identifiers([p["id"] for p in pairs])
     identifiers([g for p in pairs for g in p["goals"]])
+    require(len(pairs) >= 3 and {p["kind"] for p in pairs} == set(KINDS))
     if group == "A":
         require(len(pairs) == 6 and all(len(p["goals"]) == 1 for p in pairs))
         require(all(sum(p["kind"] == "software" for p in pairs[:n]) == n // 2 for n in (4, 6)))
@@ -293,9 +295,15 @@ def compare(plan, pair, runs):
         deltas[key] = (candidate[key] - base[key]
                        if valid and None not in (base[key], candidate[key]) else None)
     slow = 10 * candidate["usable_ms"] > 13 * base["usable_ms"] if deltas["usable_ms"] is not None else None
+    # A complete timeout can establish a lower bound. It cannot supply a
+    # completion time or a speedup. Unknown and absent runs never count as fast.
+    cutoff = (group == "A" and comparable and base["usable_ms"] is not None
+              and candidate["goals"][0]["state"] == "timeout"
+              and right["elapsed_ms"] == pair["window_ms"]
+              and 10 * right["elapsed_ms"] > 13 * base["usable_ms"])
+    if group == "A" and candidate["human"] and candidate["human"]["counts"]["rescue"]:
+        reasons.add("rescue")
     if group == "A" and comparable:
-        if candidate["human"] and candidate["human"]["counts"]["rescue"]:
-            reasons.add("rescue")
         if candidate.get("quality") and base.get("quality"):
             if any(candidate["quality"][k] > base["quality"][k] for k in QUALITY):
                 reasons.add("quality_regression")
@@ -305,13 +313,18 @@ def compare(plan, pair, runs):
         if any(candidate["quality"][k] for k in ("omissions", "wrong_versions", "amount_errors")):
             reasons.add("joint_errors")
     extra = None
+    lost = None
     if group == "C" and delivered and base["review"] and candidate["review"]:
         extra = sorted(set(candidate["review"]["repaired"]) - set(base["review"]["found"]))
-        if extra and not candidate["review"]["worthwhile"]:
+        lost = sorted(set(base["review"]["repaired"]) - set(candidate["review"]["repaired"]))
+        if lost:
+            reasons.add("lost_repairs")
+        if not candidate["review"]["worthwhile"]:
             reasons.add("repair_not_worthwhile")
     return dict(id=pair["id"], kind=pair["kind"], comparable=comparable,
                 baseline=base, candidate=candidate, delta=deltas, over_30pct=slow,
-                extra_repaired=extra, reasons=sorted(reasons))
+                cutoff_over_30pct=cutoff, extra_repaired=extra, lost_repairs=lost,
+                reasons=sorted(reasons))
 
 
 def stats(values):
@@ -373,7 +386,9 @@ def summarize(plan, pairs, *, overall):
         reasons.add("non_observational")
     base, candidate = (totals([p[side] for p in pairs]) for side in SIDES)
     times = [p["delta"]["usable_ms"] for p in pairs if p["delta"]["usable_ms"] is not None]
-    over = sum(p["over_30pct"] is True for p in pairs)
+    cutoff = sum(p["cutoff_over_30pct"] for p in pairs)
+    assessed = len(times) + cutoff
+    over = sum(p["over_30pct"] is True for p in pairs) + cutoff
     faster, slower = sum(v < 0 for v in times), sum(v > 0 for v in times)
     def improvements(metric):
         return sum(p["delta"][metric] is not None and p["delta"][metric] < 0 for p in pairs)
@@ -391,7 +406,7 @@ def summarize(plan, pairs, *, overall):
             median_over = 10 * twice_median("candidate") > 13 * twice_median("baseline")
             if median_over:
                 reasons.add("median_over_30pct")
-        if comparable >= 3 and over * 2 > comparable:
+        if assessed >= 3 and over * 2 > assessed:
             reasons.add("majority_over_30pct")
     elif group == "B" and 2 * less <= n:
         reasons.add("coordination_gain_unproven")
@@ -424,6 +439,8 @@ def summarize(plan, pairs, *, overall):
                      "D": "urgent_gain_with_ordinary_progress"}[group])
     return dict(pairs=n, comparable=comparable, baseline=base, candidate=candidate,
                 timed=len(times), faster=faster, slower=slower, over_30pct=over,
+                speed_assessed=assessed, cutoff_over_30pct=cutoff,
+                lost_repairs=sum(len(p["lost_repairs"] or []) for p in pairs),
                 median_over_30pct=median_over, less_coordination=less, extra_repaired=extra,
                 delta_ms=stats(times), decision=decision, reasons=sorted(reasons))
 
@@ -437,7 +454,8 @@ def report(manifest, runs, digest):
     for run in runs:
         fields(run, "id pair side config data state start_ms elapsed_ms goals",
                "human waits breaches quality usage bill" +
-               {"C": " review", "D": " adoption"}.get(group, ""))
+               (" review" if group == "C" else
+                " adoption" if group == "D" and run.get("side") == "candidate" else ""))
         key, side = run["pair"], run["side"]
         require(all(number(run[k], 1) for k in ("id", "pair", "config", "data", "state", "start_ms")))
         require(key in pairs and side in SIDES and (key, side) not in indexed)
@@ -449,6 +467,10 @@ def report(manifest, runs, digest):
     if group == "A":
         require(len(states["candidate"]) <= 1)
     identifiers([r["id"] for r in runs])
+    # Work may overlap, but neither side can reorder the registered inputs.
+    for side in SIDES:
+        starts = [indexed[p, side]["start_ms"] for p in pairs if (p, side) in indexed]
+        require(all(a < b for a, b in zip(starts, starts[1:])))
     results = [compare(manifest, p, indexed) for p in pairs.values()]
     identifiers([r["bill"]["receipt"] for r in runs if r.get("bill")])
     starts = [min(r["start_ms"] for s in SIDES if (r := indexed.get((p, s))))

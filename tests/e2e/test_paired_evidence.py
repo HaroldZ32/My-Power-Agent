@@ -182,6 +182,72 @@ class Paired(unittest.TestCase):
         self.assertIn("majority_over_30pct", overall["reasons"])
         self.assertEqual(overall["delta_ms"]["worst"], 31)
 
+    def test_timeout_can_prove_a_lower_bound_without_inventing_a_completion(self):
+        plan, runs = sample()
+        plan["scope"] = "observed"
+        for r in runs[1:5:2]:
+            r["goals"][0]["usable_ms"] = 200
+        for i in (3, 4, 5):
+            runs[2*i+1]["goals"] = [dict(id=i+1, state="timeout")]
+        result = replay(plan, runs)
+        overall = result["overall"]
+        self.assertEqual(overall["decision"], "stop")
+        self.assertEqual((overall["timed"], overall["speed_assessed"]), (3, 6))
+        self.assertEqual((overall["over_30pct"], overall["cutoff_over_30pct"]), (5, 3))
+        self.assertIsNone(overall["median_over_30pct"])
+        self.assertIsNone(result["pairs"][-1]["delta"]["usable_ms"])
+        self.assertEqual(overall["candidate"]["attempted"], 6)
+        runs[-1]["elapsed_ms"] -= 1
+        self.assertFalse(replay(plan, runs)["pairs"][-1]["cutoff_over_30pct"])
+        runs[-1]["elapsed_ms"] = plan["pairs"][-1]["window_ms"] = 130
+        runs[-2]["elapsed_ms"] = runs[-2]["goals"][0]["accepted_ms"] = 130
+        self.assertFalse(replay(plan, runs)["pairs"][-1]["cutoff_over_30pct"])
+
+    def test_missing_or_unstarted_pairs_cannot_undo_a_measured_stop(self):
+        plan, runs = sample()
+        for r in runs[1:6:2]:
+            r["goals"][0]["usable_ms"] = 200
+        for r in runs[6:]:
+            r["goals"] = [dict(id=r["pair"], state="unstarted")]
+        for batch in (runs[:6], runs):
+            row = replay(plan, batch)["overall"]
+            self.assertEqual((row["decision"], row["speed_assessed"]), ("stop", 3))
+            self.assertEqual(row["candidate"]["attempted"], 3)
+            self.assertEqual(row["pairs"], 6)
+
+    def test_cross_pair_start_order_is_checked_separately_on_each_side(self):
+        plan, runs = sample()
+        for i, start in enumerate([100, 900, 300, 200, 400, 950, 600, 500, 700, 990, 850, 800]):
+            runs[i]["start_ms"] = start
+        with self.assertRaises(ValueError):
+            replay(plan, runs)
+        for side in (0, 1):
+            plan, runs = sample()
+            runs[side+2]["start_ms"] = runs[side]["start_ms"]
+            with self.assertRaises(ValueError):
+                replay(plan, runs)
+
+    def test_independent_reviews_cannot_hide_lost_repairs_or_negative_assessments(self):
+        plan, runs = sample("C")
+        plan["scope"] = "observed"
+        for r in runs[3::2]:
+            r["review"].update(found=[], repaired=[], worthwhile=False, false_positives=50)
+        row = replay(plan, runs)["overall"]
+        self.assertEqual((row["extra_repaired"], row["lost_repairs"]), (1, 2))
+        self.assertTrue({"lost_repairs", "repair_not_worthwhile"} <= set(row["reasons"]))
+        self.assertEqual(row["decision"], "on_demand")
+        for r in runs[3::2]:
+            r["review"].update(found=[1], repaired=[1])
+        self.assertIn("repair_not_worthwhile", replay(plan, runs)["overall"]["reasons"])
+
+    def test_no_shared_configuration_or_unchecked_baseline_adoption_metadata(self):
+        plan, runs = sample("D")
+        with self.assertRaises(ValueError):
+            replay(plan, [dict(runs[0], adoption={}), *runs[1:]])
+        plan["candidate"]["id"] = plan["baseline"]["id"]
+        with self.assertRaises(ValueError):
+            freeze(plan)
+
     def test_majority_can_trigger_even_when_medians_pass(self):
         plan, runs = sample()
         for run, value in zip(runs, [40, 53, 40, 53, 100, 100, 100, 100, 200, 261, 200, 261]):
