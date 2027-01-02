@@ -100,6 +100,31 @@ fn effective_waits_detects_reverse_item_and_operation_bindings_without_issues() 
 }
 
 #[test]
+fn effective_waits_skip_recreated_dispatch_without_touching_the_original_receipt() {
+    use crate::store::work::effective_waits::isolated;
+    isolated(true, || {
+        let (mut s, req, _, _) = staged_dispatch(true);
+        let parent = req["request_id"].as_str().unwrap();
+        let tx = s.db.transaction().unwrap();
+        let before = receipt(&tx, parent).unwrap();
+        assert_eq!(
+            tx.execute(
+                "UPDATE project_instances SET uid='replacement' WHERE project='delta'",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+        let mut stale = ControlOutcome::plain(Value::Null);
+        advance_dependencies(&tx, &mut stale).unwrap();
+        assert!(stale.events.is_empty());
+        assert_eq!(receipt(&tx, parent).unwrap(), before);
+        tx.rollback().unwrap();
+        assert_eq!(count(&s.db, "order_dispatch"), 1);
+    });
+}
+
+#[test]
 fn dispatch_v2_managed_completion_and_acceptance_release_only_their_dependents() {
     for recover in [false, true] {
         let (mut s, req, first, run) = staged_dispatch(true);

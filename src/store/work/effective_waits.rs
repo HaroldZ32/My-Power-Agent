@@ -174,6 +174,7 @@ impl<'a> Check<'a> {
                     coalesce(body->>'verification',body->>'repair')
              FROM project_issues WHERE id=? AND caller=? AND body->>'state' IN
                ('FIXING','VERIFYING','DISPUTED')
+               AND (body->>'verification' IS NOT NULL OR body->>'release' IS NULL)
                AND coalesce(body->>'verification',body->>'repair') IS NOT NULL",
                 params![id, uid],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
