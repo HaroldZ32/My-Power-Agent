@@ -1,6 +1,6 @@
 use super::*;
 
-fn details(s: &mut Store, t: &Value, a: &Value) -> Value {
+pub(super) fn details(s: &mut Store, t: &Value, a: &Value) -> Value {
     let mut req = dispatch_v2::tool(t, &json!({"assignment_ref":a["assignment_ref"]}));
     req["tool"] = json!("assignment_read");
     let tx = s.db.transaction().unwrap();

@@ -2,6 +2,7 @@
 //! than mutating a process-wide environment shared by parallel tests.
 use super::*;
 mod continuation;
+mod partial;
 
 fn example() -> (Store, Value, Value) {
     let mut s = appointment_store();
