@@ -374,6 +374,9 @@ pub(super) fn request(
         {
             return conflict("unbound_dispatch_item");
         }
+        if !c.after.is_empty() {
+            effective_waits::check_dispatch(tx, operation)?;
+        }
         dispatch::start(tx, &source, operation, &expected, c, &b, device)?
     } else if device.is_some() && matches!(op, Operation::Automatic { on: true, .. }) {
         // Already running under independent authority. A device confirmation

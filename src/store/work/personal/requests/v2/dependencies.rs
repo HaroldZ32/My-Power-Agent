@@ -72,6 +72,7 @@ fn resume(
     saved: &Value,
 ) -> Result<Option<ControlOutcome>> {
     let spec: Create = decode(saved["create"].to_string())?;
+    effective_waits::check_dispatch(tx, op)?;
     if !ready(tx, source, &spec.after)? {
         return Ok(None);
     }
@@ -162,6 +163,7 @@ pub(super) fn approve(
         return conflict("dispatch_item_changed");
     }
     // The prerequisite may have been returned for rework during review.
+    effective_waits::check_dispatch(tx, op)?;
     let mut out = if ready(tx, &source, &spec.after)? {
         start(tx, &source, op, limits, &spec)?
     } else {
@@ -184,6 +186,7 @@ pub(in crate::store::work) fn advance_dependencies(
 ) -> Result<()> {
     let mut stmt=tx.prepare("SELECT s.request,i.source,i.evidence,i.constraints_json FROM dispatch_items i
          JOIN dispatch_call_items m ON m.operation_id=i.evidence AND m.source_id=i.source AND m.item=i.slot+1
+         JOIN project_instances p ON p.uid=i.uid AND p.project=i.constraints_json->>'project'
          JOIN dispatch_sources s ON s.id=i.source
          WHERE m.op_kind='root' AND json_array_length(i.constraints_json,'$.create.after')>0 AND (
           (m.call_id IS NOT NULL AND i.constraints_json->>'dispatch_protocol'=2
