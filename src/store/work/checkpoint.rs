@@ -4,7 +4,7 @@ use super::*;
 use crate::snapshot::Snapshot;
 use crate::store::dispatch::{self, Observation};
 mod resume;
-pub(super) use resume::{candidate, prepared, release_restored};
+pub(super) use resume::{candidate, prepared, release_restored, sending};
 
 pub(super) fn eligible(db: &Connection, run: &str, actor: &str) -> Result<Value> {
     bound(db, run, actor, "prepared")

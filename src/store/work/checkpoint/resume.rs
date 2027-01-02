@@ -2,6 +2,10 @@
 use super::*;
 
 pub(in crate::store::work) fn candidate(db: &Connection, row: &Value) -> Result<Value> {
+    lookup(db, row, "claimed")
+}
+
+fn lookup(db: &Connection, row: &Value, phase: &str) -> Result<Value> {
     let run = field(row, "run")?;
     let current = &row["claim"];
     let uid = field(current, "uid")?;
@@ -26,7 +30,8 @@ pub(in crate::store::work) fn candidate(db: &Connection, row: &Value) -> Result<
          JOIN run_environments cur ON cur.run=w.id
          JOIN order_attempts a ON a.run=prev.id AND a.uid=s.uid AND a.order_id=w.order_id
          JOIN work_interactions i ON i.rowid=(SELECT max(t.rowid) FROM work_interactions t
-             WHERE t.run=prev.id AND t.kind='checkpoint')
+             WHERE t.run=prev.id AND t.kind='checkpoint'
+               AND CASE WHEN json_valid(t.receipt) THEN t.receipt->>'status'='saved' ELSE 0 END)
          WHERE w.id=?1 AND prev.owner=w.owner AND prev.ended_ms IS NOT NULL
            AND old.claim->>'owner_identity'=cur.claim->>'owner_identity'
            AND a.owner=w.owner AND a.identity=old.claim->>'owner_identity'
@@ -34,6 +39,8 @@ pub(in crate::store::work) fn candidate(db: &Connection, row: &Value) -> Result<
            AND old.claim->'acceptance'=cur.claim->'acceptance'
            AND old.claim->'source_ref' IS cur.claim->'source_ref'
            AND old.claim->'harness'=cur.claim->'harness'
+           AND old.claim->'requested_model' IS cur.claim->'requested_model'
+           AND old.claim->'requested_effort' IS cur.claim->'requested_effort'
            AND old.claim->'profile_id' IS cur.claim->'profile_id'
            AND old.claim->'profile_revision' IS cur.claim->'profile_revision'
            AND old.claim->'bound_to_policy' IS cur.claim->'bound_to_policy'
@@ -79,19 +86,26 @@ pub(in crate::store::work) fn candidate(db: &Connection, row: &Value) -> Result<
     {
         return Ok(json!({"recompute":"input_changed"}));
     }
-    if bound(db, run, &owner, "claimed")? != *row {
+    if bound(db, run, &owner, phase)? != *row {
         return conflict("stale_checkpoint");
     }
     let file = &receipt["file_checkpoint"];
-    let draft = field(file, "draft")?;
+    let Some(draft) = file["draft"].as_str() else {
+        return Ok(json!({"recompute":"draft_unavailable"}));
+    };
     if receipt["status"] != "saved" || file["input"] != current["input"]
         || file["order_version"] != claim["order_version"]
-        || !db.prepare("SELECT 1 FROM snapshot_pins WHERE uid=? AND id=? AND kind='checkpoint' AND binding=?")?
+        || !db.prepare("SELECT 1 FROM snapshot_pins p JOIN snapshot_operations s USING(uid,id)
+               WHERE uid=? AND id=? AND p.kind='checkpoint' AND p.binding=? AND json_valid(s.intent)")?
                .exists(params![uid,draft,previous])?
     {
         return Ok(json!({"recompute":"draft_unavailable"}));
     }
-    let snapshot = snapshots::record(db, uid, draft)?;
+    let snapshot = match snapshots::record(db, uid, draft) {
+        Ok(snapshot) => snapshot,
+        Err(Error::Storage(e)) => return Err(Error::Storage(e)),
+        Err(_) => return Ok(json!({"recompute":"draft_unavailable"})),
+    };
     let proof = &snapshot.source.evidence;
     if snapshot.purpose != "checkpoint"
         || snapshot.source.external.is_some()
@@ -109,6 +123,25 @@ pub(in crate::store::work) fn candidate(db: &Connection, row: &Value) -> Result<
     Ok(json!({"from_run":previous,"identity":identity,"file":file}))
 }
 
+fn restored_receipt(prior: &Value) -> Value {
+    json!({"status":"restored","from_run":prior["from_run"],
+        "draft":prior["file"]["draft"],"root":prior["file"]["root"]})
+}
+
+// This runs *inside* the sending transaction, after host startup. Once
+// the workspace is bound to a host, a lost witness must stop dispatch.
+pub(in crate::store::work) fn sending(db: &Connection, run: &str, claim: &Value) -> Result<()> {
+    let restored = &claim["file_resume"];
+    if restored["status"] == "restored" {
+        let row = runs::inspect(db, field(claim, "instance")?, run)?;
+        let prior = lookup(db, &row, "prepared")?;
+        if !prior["file"].is_object() || restored_receipt(&prior) != *restored {
+            return conflict("stale_checkpoint");
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::store::work) fn prepared(
     db: &Connection,
     row: &Value,
@@ -122,8 +155,7 @@ pub(in crate::store::work) fn prepared(
         if !prior["file"].is_object() || candidate(db, row)? != *prior {
             return conflict("stale_checkpoint");
         }
-        json!({"status":"restored","from_run":prior["from_run"],
-            "draft":prior["file"]["draft"],"root":prior["file"]["root"]})
+        restored_receipt(prior)
     } else {
         json!({"status":"original_input","reason":prior["recompute"].as_str().unwrap_or("files_changed")})
     };
@@ -138,12 +170,20 @@ pub(in crate::store::work) fn prepared(
 }
 
 pub(in crate::store::work) fn release_restored(db: &Connection, run: &str) -> Result<()> {
-    let restored = db
+    // Each inherited link is a verified restoration, not just another
+    // checkpoint on the order. Descending rowids preclude cycles.
+    let mut current = run.to_owned();
+    while let Some((uid, prev, draft)) = db
         .query_row(
-            "SELECT s.uid, e.claim->>'$.file_resume.from_run', e.claim->>'$.file_resume.draft'
+            "SELECT s.uid, prev.id, e.claim->>'$.file_resume.draft'
          FROM snapshot_runs s JOIN run_environments e USING(run)
+         JOIN work_runs w ON w.id=s.run
+         JOIN work_runs prev ON prev.id=e.claim->>'$.file_resume.from_run'
+           AND prev.project=w.project AND prev.order_id=w.order_id
+           AND prev.owner=w.owner AND prev.rowid<w.rowid
+         JOIN snapshot_runs old ON old.run=prev.id AND old.uid=s.uid
          WHERE s.run=? AND e.claim->>'$.file_resume.status'='restored'",
-            [run],
+            [&current],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -152,9 +192,10 @@ pub(in crate::store::work) fn release_restored(db: &Connection, run: &str) -> Re
                 ))
             },
         )
-        .optional()?;
-    if let Some((uid, prev, draft)) = restored {
+        .optional()?
+    {
         snapshots::release(db, &uid, &draft, "checkpoint", &prev)?;
+        current = prev;
     }
     Ok(())
 }
