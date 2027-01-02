@@ -87,6 +87,42 @@ fn assignment_scoped_authority_preserves_an_unrelated_reservation() {
 }
 
 #[test]
+fn assignment_scoped_authority_checks_the_running_seat_in_the_ticket_transaction() {
+    for revoke in [false, true] {
+        let (mut s, pending) = reserved();
+        let info = phase(&mut s, "inspect", &pending).unwrap();
+        let ticket = &info["ticket"];
+        let revision = version(&mut s);
+        let launched = roles::launch(&s.db, None, "manager", Some(revision))
+            .unwrap()
+            .value;
+        phase(&mut s, "send", ticket).unwrap();
+        let live = phase(&mut s, "live", ticket).unwrap();
+        // A different project changes after live. The old two-call
+        // heartbeat would expire the host even though its seat is unchanged.
+        access(&mut s, "epsilon", true);
+        assert!(roles::launch(&s.db, None, "manager", Some(revision)).is_err());
+        assert_eq!(live["seat"], launched);
+        assert_eq!(phase(&mut s, "live", ticket).unwrap()["seat"], launched);
+        if revoke {
+            access(&mut s, "delta", false);
+            access(&mut s, "delta", true);
+        } else {
+            model(&mut s, "fixture/other");
+            model(&mut s, "fixture/lead");
+        }
+        assert!(phase(&mut s, "live", ticket).is_err());
+        // A reply already in flight can be recorded for reconciliation,
+        // but it must not issue a root order under the replacement grant.
+        tool(&mut s, ticket, "manager_submit", &submit(ticket)).unwrap();
+        let done = phase(&mut s, "finish", ticket).unwrap();
+        assert!(!done["update"]["goal"].is_string(), "{done}");
+        assert_eq!(orders(&s), 0);
+        verify(&s);
+    }
+}
+
+#[test]
 fn assignment_scoped_authority_rejects_regrants_and_model_replacements() {
     for project in [true, false] {
         let (mut s, pending) = reserved();

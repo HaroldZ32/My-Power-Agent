@@ -735,7 +735,14 @@ pub(in crate::store::work) fn handle(tx: &Transaction<'_>, req: &Value) -> Resul
             let fresh = job.validate_ticket(tx, &req["ticket"])?;
             let mut out = json!({"valid":true});
             if job.assignment.is_some() {
-                out["service_version"] = fresh["service_version"].clone();
+                // The frozen ticket and the running seat must be checked
+                // against one snapshot. A separate RoleLaunch can race a
+                // grant change for an unrelated project after this commit.
+                let version = fresh["service_version"]
+                    .as_i64()
+                    .ok_or_else(|| Error::Conflict("manager_service_changed".into()))?;
+                out["service_version"] = json!(version);
+                out["seat"] = roles::launch(tx, None, "manager", Some(version))?.value;
             }
             ControlOutcome::plain(out)
         }

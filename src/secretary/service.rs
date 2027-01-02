@@ -1277,15 +1277,13 @@ impl ControlPlaneHandle {
             } else {
                 let assignment =
                     role == ServiceRole::Manager && queued_manager["assignment_ref"].is_string();
-                let checked = if assignment {
-                    // Revalidate the frozen ticket before using any later
-                    // service revision. A running host cannot change seats.
-                    self.manager_queue_call("live", &queued_manager).await?["service_version"]
-                        .as_i64()
+                let current = if assignment {
+                    // Live checks the assignment and resolves its launch
+                    // seat in one mailbox transaction.
+                    self.manager_queue_call("live", &queued_manager).await?["seat"].clone()
                 } else {
-                    version
+                    resolve_role(version).await?
                 };
-                let current = resolve_role(checked).await?;
                 if current["appointment"] != *appointment {
                     return Err(invalid("appointment_changed"));
                 }
