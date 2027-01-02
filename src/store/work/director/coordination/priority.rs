@@ -13,7 +13,8 @@ pub(in crate::store) fn initialize(db: &Connection) -> rusqlite::Result<()> {
             created_ms INTEGER NOT NULL, expires_ms INTEGER NOT NULL, active INTEGER NOT NULL);
          CREATE TEMP TABLE IF NOT EXISTS claim_preferences(
             owner TEXT PRIMARY KEY, problem TEXT UNIQUE NOT NULL, ticket TEXT NOT NULL,
-            scope TEXT NOT NULL, proposal TEXT);",
+            scope TEXT NOT NULL, proposal TEXT,
+            permission_id TEXT REFERENCES claim_permissions(id) ON DELETE CASCADE);",
     )
 }
 
@@ -65,13 +66,21 @@ pub(super) fn reserve(
             return Ok(None);
         }
     }
-    // Bind the in-flight review too. Revocation must invalidate a reply
-    // even if the user grants an identical permission before it arrives.
+    // Only a live grant owns this ticket. A later grant can bind an
+    // unassigned ticket, including one reserved after an older grant expired.
     db.execute(
-        "INSERT INTO temp.claim_preferences VALUES(?1,?2,?3,?4,NULL)
+        "INSERT INTO temp.claim_preferences VALUES(?1,?2,?3,?4,NULL,(
+            SELECT id FROM temp.claim_permissions WHERE owner=?1 AND scope=?4
+            AND active=1 AND created_ms<=?5 AND ?5<expires_ms))
          ON CONFLICT(owner) DO UPDATE SET problem=excluded.problem,ticket=excluded.ticket,
-            scope=excluded.scope,proposal=NULL",
-        params![owner, field(row, "problem")?, ticket, scope.to_string()],
+            scope=excluded.scope,proposal=NULL,permission_id=excluded.permission_id",
+        params![
+            owner,
+            field(row, "problem")?,
+            ticket,
+            scope.to_string(),
+            now_ms()
+        ],
     )?;
     Ok(Some(json!({"protocol":1,"instances":instances,
         "effect":"prefer_one_shared_owner_head_once_if_delegated"})))
@@ -132,19 +141,23 @@ pub(super) fn receipt(db: &Connection, problem: &str, mut plan: Value) -> Result
     {
         return Ok(stale("cross_once"));
     }
-    let Some(authorized) = db
+    let Some((scope, authorized)) = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM temp.claim_permissions g
-             WHERE g.owner=p.owner AND g.scope=p.scope AND g.active=1
-               AND g.created_ms<=?3 AND ?3<g.expires_ms)
-         FROM temp.claim_preferences p WHERE p.problem=?1 AND p.proposal=?2",
+            "SELECT p.scope,p.permission_id IS NOT NULL FROM temp.claim_preferences p
+             WHERE p.problem=?1 AND p.proposal=?2 AND (p.permission_id IS NULL OR EXISTS(
+                SELECT 1 FROM temp.claim_permissions g
+                WHERE g.id=p.permission_id AND g.owner=p.owner AND g.scope=p.scope
+                AND g.active=1 AND g.created_ms<=?3 AND ?3<g.expires_ms))",
             params![problem, field(&plan, "proposal_id")?, now_ms()],
-            |r| r.get::<_, bool>(0),
+            |r| Ok((stored_json(r.get(0)?)?, r.get::<_, bool>(1)?)),
         )
         .optional()?
     else {
         return Ok(stale("cross_once"));
     };
+    if !grants::current(db, &appointment(db)?, &scope)? {
+        return Ok(stale("cross_once"));
+    }
     plan["next"] = json!(if authorized {
         "next_claim"
     } else {
@@ -186,7 +199,11 @@ fn recheck(
     {
         return Ok(false);
     }
-    let view = scan::snapshot(db, &m, None)?;
+    let Some(installed) = environment::installed_hosts(db)? else {
+        return Ok(false);
+    };
+    let hosts: Vec<_> = installed.iter().map(String::as_str).collect();
+    let view = scan::snapshot(db, &m, Some(&hosts))?;
     let Some(row) = view["conflicts"]
         .as_array()
         .into_iter()
@@ -197,12 +214,8 @@ fn recheck(
     };
     let mut row = row.clone();
     row["review"] = Value::Null;
-    let Some(installed) = environment::installed_hosts(db)? else {
-        return Ok(false);
-    };
     let state = actions::observation(db, Some(&m), &row, &json!({"installed":installed}))?;
     let once_offered = body["source"]["conflict"]["options"]["move_once"]["protocol"] == 1;
-    let hosts: Vec<_> = installed.iter().map(String::as_str).collect();
     Ok(state["available"] == true
         && state == body["checks"]
         && once::offer(db, &view, &row, once_offered.then_some(hosts.as_slice()))?
@@ -224,7 +237,7 @@ pub(in crate::store::work) fn take(
         .query_row(
             "SELECT g.id,g.scope,p.problem,p.proposal
          FROM temp.claim_permissions g JOIN temp.claim_preferences p USING(owner,scope)
-         WHERE g.owner=?1 AND g.active=1 AND p.proposal IS NOT NULL
+         WHERE g.owner=?1 AND g.id=p.permission_id AND g.active=1 AND p.proposal IS NOT NULL
            AND g.created_ms<=?2 AND ?2<g.expires_ms",
             params![owner, now_ms()],
             |r| {

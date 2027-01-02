@@ -176,6 +176,13 @@ pub(in crate::store::work::director::coordination) fn handle(
             {
                 return conflict("stale_claim_permission");
             }
+            // The manager may have reserved or submitted the review first.
+            tx.execute(
+                "UPDATE temp.claim_preferences SET permission_id=?1
+                 WHERE permission_id IS NULL AND (owner,scope)=(
+                   SELECT owner,scope FROM temp.claim_permissions WHERE id=?1)",
+                [id],
+            )?;
             review["status"] = json!("active");
             // Wake scheduling without publishing the pair on either project.
             return Ok(changed(
@@ -186,12 +193,8 @@ pub(in crate::store::work::director::coordination) fn handle(
         "coordination.priority.revoke" => {
             fields(r, &["review_id"])?;
             let id = field(r, "review_id")?;
-            // Always reachable, even when the manager or projects are gone.
-            tx.execute(
-                "DELETE FROM temp.claim_preferences WHERE scope=(
-                SELECT scope FROM temp.claim_permissions WHERE id=?)",
-                [id],
-            )?;
+            // The foreign key retires only tickets bound to this grant,
+            // even if the manager or projects are gone.
             let removed = tx.execute("DELETE FROM temp.claim_permissions WHERE id=?", [id])?;
             json!({"status":if removed==1 {"revoked"} else {"inactive"},"review_id":id})
         }

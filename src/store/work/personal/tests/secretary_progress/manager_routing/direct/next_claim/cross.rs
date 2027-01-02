@@ -219,6 +219,104 @@ fn cross_once_revocation_invalidates_in_flight_and_already_staged_replies() {
 }
 
 #[test]
+fn cross_once_cleanup_preserves_unbound_tickets_and_suggestions() {
+    test_clock::at(1_800_000_000_000, || {
+        for expired in [false, true] {
+            for in_flight in [false, true] {
+                let (mut s, mut req) = pair(2);
+                let mut old = Value::Null;
+                if expired {
+                    old = grant(&mut s, &req);
+                    test_clock::advance(std::time::Duration::from_secs(30));
+                    assert_eq!(permissions(&mut s)[0]["status"], "expired");
+                    req["expires_ms"] = json!(now_ms() + 15_000);
+                }
+                let (r, t) = review(&mut s);
+                if !in_flight {
+                    assert_eq!(prefer(&mut s, &r, &t)["next"], "local_delegation");
+                }
+                if !expired {
+                    old = local(&mut s, &req);
+                    assert_eq!(old["status"], "preview");
+                }
+                assert_eq!(local(&mut s, &old["revoke"])["status"], "revoked");
+                grant(&mut s, &req);
+                if in_flight {
+                    assert_eq!(prefer(&mut s, &r, &t)["next"], "next_claim");
+                }
+                assert_eq!(read(&mut s, &r)["next"], "next_claim");
+                let probe = schedule(&mut s, None).unwrap()["probe_git"].clone();
+                assert_eq!(probe["project"], "omega");
+                assert_eq!(schedule(&mut s, Some(&probe)).unwrap()["project"], "omega");
+                assert_eq!(read(&mut s, &r)["mode"], "automatic_cross_once");
+            }
+        }
+    });
+}
+
+#[test]
+fn cross_once_ignores_an_uninstalled_alternative_at_review_and_claim() {
+    let (mut s, req) = pair(2);
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    change(
+        &mut s,
+        "delta",
+        json!({"action":"runtime.set","agent":"8382",
+            "expected_instance":uid,"harness":"dsh","model":null}),
+    );
+    competing_goals(&mut s, &["delta", "omega"], true);
+    let r = review_request(&mut s);
+    grant(&mut s, &req);
+    let t = reserve(&mut s, &r, &["pi", "codex"]);
+    assert!(t["input"]["conflict"]["options"]["move"]["candidate"].is_null());
+    assert_eq!(prefer(&mut s, &r, &t)["next"], "next_claim");
+    let probe = schedule(&mut s, None).unwrap()["probe_git"].clone();
+    assert_eq!(probe["project"], "omega");
+    assert_eq!(schedule(&mut s, Some(&probe)).unwrap()["project"], "omega");
+    assert_eq!(read(&mut s, &r)["mode"], "automatic_cross_once");
+}
+
+#[test]
+fn cross_once_respects_a_pending_move_once_on_the_other_project() {
+    for pending in [false, true] {
+        let (mut s, req) = pair(2);
+        s.move_once = true;
+        competing_goals(&mut s, &["delta", "omega"], true);
+        let active = grant(&mut s, &req);
+        if pending {
+            let first = review_request(&mut s);
+            let ticket = reserve(&mut s, &first, &["pi", "codex"]);
+            let hint = submit(&mut s, &first, &ticket, "move_once").unwrap();
+            assert_eq!(hint["candidate"]["project"], "delta");
+            assert_eq!(
+                schedule(&mut s, None).unwrap()["probe_git"]["owner"],
+                "8382"
+            );
+        }
+        // A new conflict now favors omega. A cross-project recommendation
+        // cannot jump delta ahead while its own preference awaits arbitration.
+        change(&mut s, "omega", json!({"action":"priority","priority":3}));
+        let r = review_request(&mut s);
+        let t = reserve(&mut s, &r, &["pi", "codex"]);
+        assert_eq!(
+            prefer_project(&mut s, &r, &t, "delta")["next"],
+            "next_claim"
+        );
+        let probe = schedule(&mut s, None).unwrap()["probe_git"].clone();
+        let expected = if pending { "omega" } else { "delta" };
+        assert_eq!(probe["project"], expected);
+        assert_eq!(schedule(&mut s, Some(&probe)).unwrap()["project"], expected);
+        if pending {
+            assert_eq!(permissions(&mut s), json!([active]));
+            assert_ne!(read(&mut s, &r)["status"], "applied");
+        } else {
+            assert_eq!(permissions(&mut s), json!([]));
+            assert_eq!(read(&mut s, &r)["mode"], "automatic_cross_once");
+        }
+    }
+}
+
+#[test]
 fn cross_once_cannot_bypass_another_project_or_a_ready_meeting() {
     for third in ["idle", "ready", "meeting"] {
         let (mut s, req) = pair(2);
@@ -335,6 +433,8 @@ fn cross_once_rechecks_scope_and_falls_back_after_probe_without_rearming() {
                 }
                 "leader" => {
                     change(&mut s, "omega", json!({"action":"leader","agent":"8382"}));
+                    assert_eq!(permissions(&mut s)[0]["status"], "stale");
+                    assert_eq!(read(&mut s, &r)["status"], "stale");
                 }
                 "hold" => {
                     change(
