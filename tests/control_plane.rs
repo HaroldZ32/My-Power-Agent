@@ -1751,6 +1751,7 @@ impl HttpDaemonProcess {
     ) -> Self {
         let mut cmd = Command::new(BIN);
         cmd.env_remove("MPA_PUBLICATION_PREVIEW");
+        cmd.env_remove("MPA_VERSION_EVIDENCE");
         if preview {
             cmd.env("MPA_PUBLICATION_PREVIEW", "on");
         }
@@ -2139,7 +2140,22 @@ async fn publication_preview_is_closed_by_default_even_on_the_local_socket() {
             .unwrap_err();
         assert!(error.contains("publication_preview_disabled"), "{error}");
     }
+    for action in VERSION_EVIDENCE_ACTIONS {
+        let error = unix
+            .work("unavailable", json!({"action":action}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("version_evidence_disabled"), "{error}");
+    }
 }
+
+const VERSION_EVIDENCE_ACTIONS: [&str; 5] = [
+    "relation.version.publish",
+    "relation.version.revoke",
+    "relation.adoption.bind",
+    "relation.adoption.cancel",
+    "relation.adoption.check",
+];
 
 #[tokio::test]
 async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
@@ -2210,6 +2226,18 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
     let queue = http.work_queue("proj-rest").await.unwrap();
     assert_eq!(queue.project_name, "proj-rest");
     assert_eq!(queue.revision, 0);
+    for action in VERSION_EVIDENCE_ACTIONS {
+        assert!(http
+            .work("proj-rest", json!({"action":action}))
+            .await
+            .unwrap_err()
+            .contains("version_evidence_local_only"));
+        assert!(unix
+            .work("proj-rest", json!({"action":action}))
+            .await
+            .unwrap_err()
+            .contains("version_evidence_disabled"));
+    }
     assert!(queue.orders.is_empty());
     for action in ["relation.sources", "relation.adoption.preview"] {
         assert!(http
