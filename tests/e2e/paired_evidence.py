@@ -321,15 +321,74 @@ def compare(plan, pair, runs):
             reasons.add("lost_repairs")
         if not candidate["review"]["worthwhile"]:
             reasons.add("repair_not_worthwhile")
-    return dict(id=pair["id"], kind=pair["kind"], comparable=comparable,
-                baseline=base, candidate=candidate, delta=deltas, over_30pct=slow,
-                cutoff_over_30pct=cutoff, extra_repaired=extra, lost_repairs=lost,
-                reasons=sorted(reasons))
+    result = dict(id=pair["id"], kind=pair["kind"], comparable=comparable,
+                  baseline=base, candidate=candidate, delta=deltas, over_30pct=slow,
+                  cutoff_over_30pct=cutoff, extra_repaired=extra, lost_repairs=lost,
+                  reasons=sorted(reasons))
+    if group != "A":
+        result["metrics"] = pair_metrics(group, result, delivered)
+    return result
 
 
-def stats(values):
+def stats(values, *, higher_is_better=False):
     known = [v for v in values if v is not None]
-    return dict(n=len(known), median=median(known) if known else None, worst=max(known, default=None))
+    worst = min if higher_is_better else max
+    return dict(n=len(known), median=median(known) if known else None, worst=worst(known, default=None))
+
+
+def measurements(group, row):
+    # Each side keeps its own coverage, including spend on unsuccessful work.
+    # "invoice" already excludes upper bounds and incompatible units.
+    values = {k: row[k] for k in ("usable_ms", "accepted_ms", "active_ms", "coordination_ms", "invoice")}
+    waits = row.get("waits_ms") or {}
+    values.update(coordination_count=row["human"]["counts"]["coordinate"] if row["human"] else None,
+                  total_wait_ms=waits.get("total"), resource_wait_ms=waits.get("resource"),
+                  rate_limit_ms=waits.get("rate_limit"))
+    if group == "B":
+        quality = row.get("quality") or {}
+        values.update({k: quality.get(k) for k in ("omissions", "wrong_versions", "amount_errors")})
+    elif group == "C":
+        finding = row.get("review")
+        values.update(found_count=len(finding["found"]) if finding else None,
+                      repaired_count=len(finding["repaired"]) if finding else None,
+                      false_positives=finding["false_positives"] if finding else None,
+                      fix_ms=finding["fix_ms"] if finding else None)
+    elif group == "D":
+        values.update(accepted=row["accepted"], ordinary_max_wait_ms=row.get("ordinary_max_wait_ms"))
+    return values
+
+
+def pair_metrics(group, pair, delivered):
+    """Descriptive only. Leave the original deltas and decision rules intact."""
+    left, right = (measurements(group, pair[side]) for side in SIDES)
+    # D can compare progress and queue pressure at the cutoff with pending
+    # ordinary work. Short or unconfirmed schedules retain their raw readings.
+    eligible = pair["comparable"] and not {"short_window", "adoption_unverified"}.intersection(pair["reasons"])
+    at_cutoff = ("usable_ms", "accepted", "ordinary_max_wait_ms", "total_wait_ms",
+                 "resource_wait_ms", "rate_limit_ms")
+    result = {}
+    for key, a in left.items():
+        b = right[key]
+        change = direction = None
+        if eligible and (delivered or (group == "D" and key in at_cutoff)) and None not in (a, b):
+            change = b - a
+            direction = "lower" if change < 0 else "higher" if change > 0 else "equal"
+        result[key] = dict(baseline=a, candidate=b, delta=change, direction=direction)
+    return result
+
+
+def metric_totals(pairs):
+    result = {}
+    for key in pairs[0]["metrics"]:
+        rows = [p["metrics"][key] for p in pairs]
+        higher = key in ("accepted", "found_count", "repaired_count")
+        values = {name: stats((r[name] for r in rows), higher_is_better=higher)
+                  for name in (*SIDES, "delta")}
+        counts = Counter(r["direction"] for r in rows)
+        values["delta"].update(lower=counts["lower"], equal=counts["equal"],
+                               higher=counts["higher"], uncompared=counts[None])
+        result[key] = values
+    return result
 
 
 def provider_totals(rows):
@@ -437,12 +496,15 @@ def summarize(plan, pairs, *, overall):
                      "B": "less_coordination_without_joint_errors",
                      "C": "worthwhile_extra_repair",
                      "D": "urgent_gain_with_ordinary_progress"}[group])
-    return dict(pairs=n, comparable=comparable, baseline=base, candidate=candidate,
-                timed=len(times), faster=faster, slower=slower, over_30pct=over,
-                speed_assessed=assessed, cutoff_over_30pct=cutoff,
-                lost_repairs=sum(len(p["lost_repairs"] or []) for p in pairs),
-                median_over_30pct=median_over, less_coordination=less, extra_repaired=extra,
-                delta_ms=stats(times), decision=decision, reasons=sorted(reasons))
+    result = dict(pairs=n, comparable=comparable, baseline=base, candidate=candidate,
+                  timed=len(times), faster=faster, slower=slower, over_30pct=over,
+                  speed_assessed=assessed, cutoff_over_30pct=cutoff,
+                  lost_repairs=sum(len(p["lost_repairs"] or []) for p in pairs),
+                  median_over_30pct=median_over, less_coordination=less, extra_repaired=extra,
+                  delta_ms=stats(times), decision=decision, reasons=sorted(reasons))
+    if group != "A":
+        result["metrics"] = metric_totals(pairs)
+    return result
 
 
 def report(manifest, runs, digest):
