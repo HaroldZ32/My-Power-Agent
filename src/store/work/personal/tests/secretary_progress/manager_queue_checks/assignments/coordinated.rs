@@ -202,10 +202,6 @@ fn coordinated_tool_contract_preserves_the_original_roles_and_single_item_schema
     let mut intake = crate::store::assignment_tools();
     assert!(intake[0]["inputSchema"]["properties"]["arrangement"].is_null());
     crate::store::configure_coordinated_tools("personal_secretary", &mut intake);
-    assert_eq!(
-        intake[0]["inputSchema"]["properties"]["arrangement"]["properties"]["members"]["minItems"],
-        2
-    );
     assert!(intake[0]["inputSchema"]["oneOf"][1]["properties"]["arrangement"].is_object());
     let mut delegated = catalog::personal_chat_tools("delegated_manager", true, true);
     let prior = delegated[1]["inputSchema"].clone();
@@ -219,6 +215,45 @@ fn coordinated_tool_contract_preserves_the_original_roles_and_single_item_schema
     let before = unrelated.clone();
     crate::store::configure_coordinated_tools("planning_manager", &mut unrelated);
     assert_eq!(unrelated, before);
+}
+
+#[test]
+fn coordinated_tool_contract_keeps_new_arrangements_and_single_additions_exclusive() {
+    let mut tools = crate::store::assignment_tools();
+    crate::store::configure_coordinated_tools("personal_secretary", &mut tools);
+    let create = tools
+        .iter()
+        .find(|t| t["name"] == "assignment_create")
+        .unwrap();
+    let batch = &create["inputSchema"];
+    assert_eq!(batch["properties"]["items"]["minItems"], 1);
+    let arrangement = &batch["properties"]["arrangement"];
+    assert!(arrangement.get("required").is_none());
+    assert_eq!(arrangement["additionalProperties"], false);
+    let fields = &arrangement["properties"];
+    assert_eq!(fields["members"]["minItems"], 2);
+    assert_eq!(fields["additions"]["minItems"], 1);
+    assert_eq!(fields["additions"]["items"], fields["members"]["items"]);
+    assert_eq!(
+        fields["continue_from"]["required"],
+        json!(["assignment_ref", "revision", "arrangement_revision"])
+    );
+    assert_eq!(
+        fields["start"]["required"],
+        json!(["purpose", "original_deliverable"])
+    );
+    // A mixed object must fail both branches, even if all new-arrangement
+    // fields are present alongside a valid continuation.
+    assert_eq!(
+        arrangement["oneOf"],
+        json!([
+            {"required":["anchor_item","purpose","members"],"not":{"anyOf":[
+                {"required":["continue_from"]},{"required":["start"]},{"required":["additions"]}
+            ]}},
+            {"required":["continue_from","additions"],"additionalProperties":false,
+             "properties":{"continue_from":{},"additions":{},"start":{}}}
+        ])
+    );
 }
 
 #[test]

@@ -56,6 +56,11 @@ fn coordinated_continuation_preserves_original_checks_and_only_dispatches_new_sl
     assert!(register(&mut s, &t2, &fresh, true).is_err());
     let detail = details(&mut s, &t2, a);
     assert_eq!(detail["continue_from"], expected, "{detail}");
+    let mut mixed = fresh.clone();
+    for key in ["anchor_item", "purpose", "members"] {
+        mixed["arrangement"][key] = args["arrangement"][key].clone();
+    }
+    assert!(register(&mut s, &t2, &mixed, true).is_err());
     for (key, v) in [
         ("extra", json!(1)),
         ("arrangement_revision", json!(0)),
