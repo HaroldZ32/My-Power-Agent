@@ -120,6 +120,13 @@ fn worker(
         if views.take_assignment_wake() && !advancing {
             event_bus.wake_assignments();
         }
+        match views.take_adoption_wakes(&store) {
+            Ok(ids) => event_bus.wake_adoptions(ids),
+            Err(_) => {
+                // Bounded local waits always reread the ledger at timeout.
+                let _ = writeln!(io::stderr().lock(), "could not resolve adoption updates");
+            }
+        }
         if let Some(stamp) = views.finish(document) {
             event_bus.invalidate_home(stamp);
         }
