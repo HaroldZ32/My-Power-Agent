@@ -1,5 +1,6 @@
 //! A short-lived captain per claimed work order. These hosts never enter
 //! the resident watchdog registry, so an expected stop cannot respawn one.
+mod calculation;
 mod candidate;
 mod continuation;
 mod git_input;
@@ -534,7 +535,18 @@ impl ControlPlaneHandle {
                     Err(e) => json!({"ok":false,"error":e.code()}),
                 }
             }
-            Some("run_protocol") => local::joint::protocol(lease),
+            Some("run_protocol") => {
+                let mut protocol = local::joint::protocol(lease);
+                if calculation::eligible(lease) {
+                    protocol["calculate"] = json!(true);
+                }
+                protocol
+            }
+            // Keep this response independent of mailbox state. Never pass a
+            // mixed request on to a helper or a memory query.
+            Some("project_context") if r["action"] == "calculate" || r.get("steps").is_some() => {
+                return Some(calculation::run(lease, r));
+            }
             Some("project_context") => self
                 .context_tool(lease, r)
                 .await
