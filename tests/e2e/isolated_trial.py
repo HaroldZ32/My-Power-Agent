@@ -2,7 +2,7 @@
 """Linux offline trial installation, optional setup and restart regression.
 
 Use python3 -I -B tests/e2e/isolated_trial.py --release "$PWD/target/release".
-Both fresh homes contain synthetic logins and inert model tools. Children can
+All fresh homes contain synthetic logins and inert model tools. Children can
 access only the fixture, reviewed build and system files. No model calls.
 """
 import argparse
@@ -43,8 +43,11 @@ def require(ok, message):
 
 
 def digest(path):
+    result = hashlib.sha256()
     with path.open('rb') as f:
-        return hashlib.file_digest(f, 'sha256').hexdigest()
+        for block in iter(lambda: f.read(1024 * 1024), b''):
+            result.update(block)
+    return result.hexdigest()
 
 
 def write(path, content, mode=0o600):
@@ -177,7 +180,7 @@ class Trial:
         self.stage = what
         print(f'[{time.monotonic() - self.started:.2f}s] {what}', flush=True)
 
-    def prepare(self):
+    def prepare(self, discover):
         self.home.mkdir()
         self.cwd.mkdir()
         default = self.home / '.local/state/my-power-agent'
@@ -189,7 +192,18 @@ class Trial:
         write(self.home / '.dsh/cordis.patch.yml', '[]\n')
         write(self.home / '.pi/agent/auth.json', json.dumps({'offline': {'key': inherited}}))
         write(self.home / '.pi/agent/settings.json', '{}\n')
-        self.sdk = self.root / 'demo sdk/dist/index.js'
+        if discover:
+            # Exercise the native DSH and Pi layouts and NVM's version ordering.
+            self.tools = dict(dsh=self.home / '.dsh/bin/dsh', pi=self.home / '.pi/agent/bin/pi',
+                              node=self.home / '.nvm/versions/node/v22.10.0/bin/node')
+            for tool in (*self.tools.values(), self.home / '.nvm/versions/node/v22.9.0/bin/node'):
+                write(tool, '#!/bin/sh\nexit 97\n', 0o700)
+            install = self.home / '.pi/agent/install'
+            write(install / 'current-version', '1.0.0\n')
+            self.sdk = install / 'releases/1.0.0/node_modules/@earendil-works/pi-coding-agent/dist/index.js'
+        else:
+            self.tools = dict.fromkeys(('dsh', 'pi', 'node'), Path('/usr/bin/false').resolve(strict=True))
+            self.sdk = self.root / 'demo sdk/dist/index.js'
         write(self.sdk, 'export default {};\n')
         for source in (SCRIPTS / 'trial-stage.py', SCRIPTS / 'mpa-try.ready',
                        SCRIPTS / 'setup.py', HERE / 'lib/trial_setup.py'):
@@ -224,14 +238,15 @@ class Trial:
                         AGENT_MEMORY_ADMIN_TOKEN=inherited, AGENT_CHANNEL_TOKEN=inherited,
                         MPA_DSH_CAPTAIN_PATCH=str(self.home / '.dsh/cordis.patch.yml'),
                         MPA_PI_HOST_SCRIPT=str(self.home / 'missing.mjs'), GIT_DIR=str(self.home),
-                        GIT_WORK_TREE=str(self.home), PREFIX=str(self.home), BIN_DIR=str(self.entry.parent),
-                        MPA_DSH_BIN='/usr/bin/false', MPA_PI_BIN='/usr/bin/false', MPA_NODE_BIN='/usr/bin/false')
+                        GIT_WORK_TREE=str(self.home), PREFIX=str(self.home), BIN_DIR=str(self.entry.parent))
+        if discover:
+            self.env['MPA_CHAT_RECOVERY'] = 'ON'
 
     def popen_options(self, env):
         return dict(cwd=self.cwd, env=env, start_new_session=True,
                     pass_fds=(self.fence,), preexec_fn=self.enter)
 
-    def run(self, *args, env=None, exe=None, reject=False, timeout=16):
+    def run(self, *args, env=None, exe=None, reject=False, timeout=16, diagnostic=b''):
         cmd = [exe or 'mpa-try', *args]
         result = sp.run(cmd, stdin=sp.DEVNULL, capture_output=True, timeout=timeout,
                         **self.popen_options(self.env if env is None else env))
@@ -243,32 +258,53 @@ class Trial:
                 raise RuntimeError('Landlock restriction failed before exec')
             raise RuntimeError(f'{label} returned {code}, expected {1 if reject else 0}')
         if reject:
-            require(result.stderr.strip(), 'rejection had no diagnostic')
+            require(result.stderr.strip() and result.stderr.startswith(diagnostic),
+                    'missing or unexpected rejection diagnostic')
         return result.stdout.decode('utf-8').strip()
 
-    def install(self):
+    def install(self, discover):
         self.log('offline preflight, new installation and overwrite guards')
 
-        def stage(*more, reject=False):
+        def stage(*more, reject=False, env=None):
             return self.run('-I', '-B', self.root / 'trial-stage.py', '--release', self.release,
                             '--home', self.home, *more, exe='/usr/bin/python3',
-                            reject=reject, timeout=45)
+                            reject=reject, timeout=45, env=env)
 
-        paths = ('--dsh-source-home', self.home / '.dsh',
-                 '--pi-source-agent-dir', self.home / '.pi/agent',
-                 '--dsh-bin', '/usr/bin/false', '--pi-bin', '/usr/bin/false',
-                 '--node-bin', '/usr/bin/false', '--pi-sdk-path', self.sdk)
-        for flag in paths[::2]:
-            stage(*paths, flag, './invalid', reject=True)
-        fake = self.root / 'indirect-login'
-        fake.mkdir()
-        (fake / 'auth.json').symlink_to(self.home / '.pi/agent/auth.json')
-        stage(*paths, '--pi-source-agent-dir', fake, reject=True)
-        pre = json.loads(stage(*paths))
+        if discover:
+            self.log('automatic discovery of login sources, clients and SDK')
+            paths = ()
+        else:
+            paths = ('--dsh-source-home', self.home / '.dsh',
+                     '--pi-source-agent-dir', self.home / '.pi/agent',
+                     '--dsh-bin', self.tools['dsh'], '--pi-bin', self.tools['pi'],
+                     '--node-bin', self.tools['node'], '--pi-sdk-path', self.sdk)
+            for flag in paths[::2]:
+                stage(*paths, flag, './invalid', reject=True)
+            fake = self.root / 'rejected-login'
+            fake.mkdir()
+            (fake / 'auth.json').symlink_to(self.home / '.pi/agent/auth.json')
+            stage(*paths, '--pi-source-agent-dir', fake, reject=True)
+            (fake / 'auth.json').unlink()
+            for flag, name in (('--dsh-source-home', '.credentials.yaml'), ('--pi-source-agent-dir', 'auth.json')):
+                write(fake / name, '{}', 0o644)
+                stage(*paths, flag, fake, reject=True)
+            collision = self.root / 'other bin'
+            collision.mkdir()
+            (collision / 'mpa-try').symlink_to(self.root / 'missing')
+            stage(*paths, env={**self.env, 'PATH': f"{collision}:{self.env['PATH']}"}, reject=True)
+        inaccessible = self.root / 'unsearchable'
+        inaccessible.mkdir(mode=0)
+        try:
+            pre = json.loads(stage(*paths, env={**self.env, 'PATH': f"{inaccessible}:{self.env['PATH']}"}))
+        finally:
+            inaccessible.chmod(0o700)
+        tools = {key: str(path) for key, path in dict(self.tools, pi_sdk=self.sdk).items()}
+        require(pre['tool_paths'] == tools, 'preflight selected unexpected tools')
         require(not pre['installed'] and not self.base.exists() and not self.entry.is_symlink()
                 and snapshot(self.home) == self.daily, 'preflight wrote to HOME')
         staged = json.loads(stage(*paths, '--install'))
         require(staged['installed'] and staged['on_path'] and staged['binaries'] == pre['binaries']
+                and staged['tool_paths'] == tools
                 and Path(staged['entry']) == self.entry, 'unexpected publication report')
         exact = snapshot(self.home)
         stage(*paths, '--install', reject=True)
@@ -290,9 +326,8 @@ class Trial:
         wrapper = self.base / 'mpa-try'
         require(self.entry.resolve(strict=True) == wrapper and digest(self.entry) == digest(SCRIPTS / 'mpa-try.ready'),
                 'launcher identity mismatch')
-        for name in ('dsh', 'pi', 'node'):
-            require((self.base / 'tool-bin' / name).samefile('/usr/bin/false'),
-                    'unexpected tool binding')
+        for name, expected in self.tools.items():
+            require((self.base / 'tool-bin' / name).samefile(expected), f'unexpected {name} binding')
         # Publishing two children changes only their parents' times and sizes.
         # Inodes, permissions and owners of both parents must remain identical.
         after = snapshot(self.home, (self.base, self.entry))
@@ -300,6 +335,12 @@ class Trial:
         for directory in ('.', '.local/bin'):
             old[directory] = old[directory][:5] + after[directory][5:]
         require(after == old, 'unexpected changes when linking launcher')
+        for login in (self.home / '.pi/agent/auth.json', self.home / '.dsh/.credentials.yaml'):
+            login.chmod(0o644)
+            try:
+                self.run('--version', reject=True, diagnostic=b'mpa-try:')
+            finally:
+                login.chmod(0o600)
         self.daily = snapshot(self.home, (self.base,))
         # Conflict with the launcher's explicit memory root. This also tests
         # setup's refusal to overwrite a non-empty installation.
@@ -314,23 +355,26 @@ class Trial:
                 'unexpected release version')
         print(version, flush=True)
         require(str(self.state) in self.run('--lang', 'zh', 'doctor'), 'doctor used wrong state root')
-        for args in (('install', '--help'), ('--lang', 'zh', 'install', '--help'),
-                     ('--lang', 'bad', 'doctor'), ('--state-dir', str(self.home), 'projects'),
+        for prefix in ((), ('--lang', 'zh'), ('--lang=zh',), ('-p', self.project),
+                       ('--lang', 'zh', '--project', self.project)):
+            self.run(*prefix, 'install', '--help', reject=True, diagnostic=b'mpa-try:')
+        for args in (('--lang', 'bad', 'doctor'), ('--state-dir', str(self.home), 'projects'),
                      ('memory', '--state-dir', str(self.home))):
             self.run(*args, reject=True)
         bad = {k: './invalid' for k in ('MPA_TRY_DSH_SOURCE_HOME', 'MPA_TRY_PI_SOURCE_AGENT_DIR',
                                         'MPA_DSH_BIN', 'MPA_TRY_PI_SDK_PATH')}
         require(self.run('--version', env={**self.env, **bad}) == version,
                 'ambient paths overrode the private toolchain')
-        # Even offline maintenance must check the mpa executable first.
-        binary, keep = self.bin / 'mpa', self.bin / 'mpa.saved'
-        binary.rename(keep)
-        try:
-            binary.symlink_to('/usr/bin/true')
-            self.run('doctor', '--storage', reject=True)
-        finally:
-            binary.unlink(missing_ok=True)
-            keep.rename(binary)
+        # Offline maintenance also requires the intact installed binaries.
+        for name in BINS:
+            binary, keep = self.bin / name, self.bin / (name + '.saved')
+            binary.rename(keep)
+            try:
+                binary.symlink_to('/usr/bin/true')
+                self.run('doctor', '--storage', reject=True, diagnostic=b'mpa-try:')
+            finally:
+                binary.unlink(missing_ok=True)
+                keep.rename(binary)
         temp = self.base / 'tmp'
         temp.chmod(0o750)
         try:
@@ -363,12 +407,16 @@ class Trial:
                             MPA_PI_SOURCE_AGENT_DIR=self.home / '.pi/agent',
                             MPA_PI_SDK_PATH=self.sdk, MPA_PI_HOST_SCRIPT=plugins / 'pi/host.mjs',
                             MPA_PI_EXTENSION_SCRIPT=plugins / 'pi/extensions/agent-channel.js')
+            for name, path in self.tools.items():
+                expected[f'MPA_{name.upper()}_BIN'] = path
             for role in ('captain', 'member', 'subagent'):
                 expected[f'MPA_DSH_{role.upper()}_PATCH'] = plugins / f'dsh/{role}.patch.yml'
             require(all(env.get(key.encode()) == os.fsencode(path) for key, path in expected.items()),
                     'trial adapter path mismatch')
-            recovery = b'off' if self.env.get('MPA_CHAT_RECOVERY') == 'off' else None
-            require(env.get(b'MPA_CHAT_RECOVERY') == recovery, 'unexpected chat recovery switch')
+            # Match src/secretary/personal.rs recovery_enabled, including case.
+            enabled = self.env.get('MPA_CHAT_RECOVERY') in (None, '1', 'on', 'true')
+            allowed = (None, b'1', b'on', b'true') if enabled else (b'off',)
+            require(env.get(b'MPA_CHAT_RECOVERY') in allowed, 'unexpected chat recovery switch')
             paths = env.get(b'PATH', b'').split(b':')
             require(paths[:2] == [os.fsencode(self.bin), os.fsencode(self.base / 'tool-bin')]
                     and all(p.startswith(b'/') for p in paths) and os.fsencode(self.entry.parent) not in paths,
@@ -447,15 +495,18 @@ class Trial:
         self.run('-p', self.project, 'status')
         require(snapshot(self.source) == self.source_before, 'source changed during import')
 
-    def paused(self):
-        # A missing SDK should block regular startup but never disable maintenance.
-        parked = self.sdk.with_suffix('.parked')
-        self.sdk.rename(parked)
-        try:
-            self.run('--version', reject=True)
+    def paused(self, without_sdk=False):
+        if without_sdk:
+            # Normal startup must fail while the offline commands still work.
+            parked = self.sdk.with_suffix('.parked')
+            self.sdk.rename(parked)
+            try:
+                self.run('--version', reject=True)
+                report = json.loads(self.run('--lang', 'zh', 'doctor', '--pause', timeout=25))
+            finally:
+                parked.rename(self.sdk)
+        else:
             report = json.loads(self.run('doctor', '--pause', timeout=25))
-        finally:
-            parked.rename(self.sdk)
         pause = report['maintenance']
         roots = dict(state=str(self.state), data=str(self.data), memory=str(self.memory))
         protected = {str(self.state), str(self.workspaces), str(self.memory)}
@@ -469,6 +520,30 @@ class Trial:
         require(json.loads(self.run('doctor', '--storage')) == report, 'offline receipt differs')
         return report
 
+    def backup_and_restore(self, paused):
+        self.log('offline backup, independent verification and isolated restore')
+        bundle, restore = self.base / 'offline backup', self.base / 'restore'
+
+        def doctor(*args):
+            return json.loads(self.run('doctor', *args, timeout=30))
+
+        backup = doctor('--backup', bundle)
+        checksum = digest(bundle / 'manifest.json')
+        require(backup['verified'] and backup['sha256'] == checksum
+                and backup == doctor('--verify-backup', bundle, '--digest', checksum),
+                'backup verification mismatch')
+        restored = doctor('--restore', bundle, '--into', restore, '--digest', checksum)
+        roots = ('state', 'data', 'memory')
+        audit = restored['audit']
+        require(restored == doctor('--restore-status', restore)
+                and restored['phase'] == 'isolated' and restored['digest'] == checksum
+                and restored['source'] == {k: paused[k] for k in roots}
+                and restored['target'] == {k: str(restore / 'copy' / k) for k in roots}
+                and audit['source_pause'] == paused['maintenance']['id'] and not audit['writable']
+                and self.project in audit['projects'] and audit['checked_snapshots'],
+                'restored copy or scope mismatch')
+        require(doctor('--storage') == paused, 'restore changed original trial')
+
     def verify_plain(self):
         self.log('start, verify executable and locks, open Chinese console, normal exit')
         self.run('projects')
@@ -478,17 +553,23 @@ class Trial:
         require(self.check_daemon() == first, 'TUI changed the daemon')
         self.import_project()
         require(self.check_daemon(projects=True) == first, 'daemon was not reused')
-        self.resume(self.paused())
-        self.log('relaunch, verify project and persisted language, exit')
-        self.env['MPA_CHAT_RECOVERY'] = 'off'
-        require(self.project in self.run('projects'), 'project missing after relaunch')
-        second = self.check_daemon(projects=True)
-        require(second != first, 'daemon did not restart')
+        report = self.paused(without_sdk=True)
+        self.backup_and_restore(report)
+        self.log('check recovery switches across cold starts and preserved language')
+        for index, value in enumerate(('off', '', '1', 'on', 'true')):
+            if index:
+                report = self.paused()
+            self.log(f'cold start with MPA_CHAT_RECOVERY={value!r}')
+            self.resume(report)
+            self.env['MPA_CHAT_RECOVERY'] = value
+            require(self.project in self.run('projects'), 'project missing after relaunch')
+            second = self.check_daemon(projects=True)
+            require(second != first, 'daemon did not restart')
+            first = second
         self.console()
-        require(self.check_daemon(projects=True) == second, 'second TUI changed the daemon')
+        require(self.check_daemon(projects=True) == first, 'second TUI changed the daemon')
 
     def resume(self, report):
-        self.log('reject stale pause ID and release without autostart')
         pause_id = report['maintenance']['id']
         wrong = ('1' if pause_id[0] != '1' else '2') + pause_id[1:]
         self.run('doctor', '--resume', wrong, reject=True)
@@ -498,7 +579,7 @@ class Trial:
                 and not resumed.get('protected_roots') and not (self.state / 'admin.sock').exists(),
                 'resume did not release offline')
 
-    def verify_setup(self):
+    def verify_setup(self, fail_pty):
         # /proc/<pid>/exe inspection requires the same Landlock domain or
         # an ancestor domain. A single confined process owns the CLI
         # invocations and both daemon launches. This parent checks their peers.
@@ -520,12 +601,12 @@ class Trial:
             require(reply['status'] == int(reject), reply['error'] or f'unexpected {action} status')
             if reject:
                 require(reply['error'], 'missing setup rejection diagnostic')
-                return
+                return reply['error']
             return json.loads(reply['out'])
 
         with child:
             try:
-                self.exercise_team(setup)
+                self.exercise_team(setup, fail_pty)
             finally:
                 child.stdin.close()
                 try:
@@ -535,12 +616,25 @@ class Trial:
                     raise
         require(child.returncode == 0, 'setup runner failed')
 
-    def exercise_team(self, setup):
+    def exercise_team(self, setup, fail_pty):
         self.log('reject existing state, verify read-only preflight')
         setup('apply', reject=True)
         (self.state / 'memory-config.json').rename(self.root / 'parked')
         before = snapshot(self.home)
         require(setup()['state'] == 'pristine' and snapshot(self.home) == before, 'preflight changed HOME')
+        if fail_pty:
+            self.log('interrupt console creation after staffing and verify automatic pause')
+            error = setup('fail-pty', reject=True)
+            report = json.loads(self.run('doctor', '--storage'))
+            require(f'OSError errno={errno.EMFILE}' in error and (self.base / 'setup-failed').is_file()
+                    and not (self.base / 'faststart.json').exists() and report['writable'] is False
+                    and report['maintenance']['phase'] == 'paused' and 'studio' in report['maintenance']['projects']
+                    and not any((self.state / p).exists() for p in (*SOCKETS, 'daemon.pid')),
+                    'incomplete setup was not safely paused')
+            self.run('projects', reject=True, diagnostic=b'mpa-try:')
+            setup('apply', reject=True)
+            require(json.loads(self.run('doctor', '--storage')) == report, 'incomplete setup reopened')
+            return
         self.log('new studio, scoped manager and two Pi seats')
         proof = setup('create')
         require(proof.pop('state') == 'configured' and proof['project'] == 'studio', 'wrong project')
@@ -579,17 +673,19 @@ class Trial:
         setup('apply', reject=True)
         require(director('manager') == revoked, 'setup changed scope or restored manager')
 
-    def verify(self, configure):
-        self.prepare()
-        self.install()
+    def verify(self, scenario):
+        configure = scenario != 'plain'
+        self.prepare(discover=configure)
+        self.install(discover=configure)
         if not configure:
             self.check_inputs()
         installation = snapshot(self.base / 'release')
         if configure:
-            self.verify_setup()
+            self.verify_setup(fail_pty=scenario == 'interrupted')
         else:
             self.verify_plain()
-        self.paused()
+        if scenario != 'interrupted':
+            self.paused()
         require(snapshot(self.source) == self.source_before, 'source was modified')
         require(snapshot(self.base / 'release') == installation, 'installed release changed')
         require(snapshot(self.home, (self.base,)) == self.daily and not (self.root / 'wrong-bin').exists(),
@@ -615,18 +711,18 @@ def main():
     os.umask(0o077)
     os.environ.clear()
     release = args.release.resolve(strict=True)
-    require(release.parts[-2:] == ('target', 'release'), 'pass a reviewed target/release directory')
+    require(release.is_dir() and release.parent.name == 'target', 'pass a reviewed build under target')
     for name in BINS:
         file = release / name
         require(not file.is_symlink() and file.is_file() and os.access(file, os.X_OK),
                 f'missing regular executable {name}')
     require(not (release / 'runtime').is_symlink(), 'runtime cannot be a symlink')
-    for configure in (False, True):
+    for scenario in ('plain', 'configured', 'interrupted'):
         root = Path(tempfile.mkdtemp(prefix='mpa-trial-', dir='/tmp'))
         trial = Trial(root, release)
         try:
-            trial.log('configured trial' if configure else 'plain trial')
-            trial.verify(configure)
+            trial.log(f'{scenario} trial')
+            trial.verify(scenario)
         except BaseException:
             print('Stopped at', trial.stage, 'retaining', root, file=sys.stderr)
             trial.cleanup_on_failure()

@@ -24,6 +24,14 @@ trial_binary() {
     trial_owned "$1"
     [[ -f $1 && -x $1 ]] || trial_error "missing trial executable: $1"
 }
+trial_tool() {
+    local owner mode metadata
+    metadata=$(/usr/bin/stat -c '%u %a' -- "$1") || trial_error "cannot stat adapter"
+    owner=${metadata% *}
+    mode=${metadata#* }
+    [[ -f $1 && -s $1 && -r $1 && ( $owner == 0 || $owner == "$EUID" ) ]] &&
+        (( (8#$mode & 06002) == 0 )) || trial_error "unsafe adapter file: $1"
+}
 
 entry=$(/usr/bin/readlink -e -- "${BASH_SOURCE[0]}") || trial_error "cannot resolve launcher"
 trial_path "$entry"
@@ -34,7 +42,9 @@ bin=$base/release/bin
 plugins=$base/release/share/my-power-agent/plugins
 trial_private "$base"
 trial_binary "$entry"
-trial_binary "$bin/mpa"
+for name in mpa agent-channel agent-memory-tui mpa_project mpa_agent; do
+    trial_binary "$bin/$name"
+done
 for folder in "$private" "$base"/{state,data,memory,run,tmp}; do
     trial_private "$folder"
 done
@@ -51,24 +61,38 @@ common=(HOME="$private" XDG_CONFIG_HOME="$private/.config" XDG_CACHE_HOME="$priv
 for key in TERM COLORTERM LANG LC_ALL LC_CTYPE LC_MESSAGES TZ USER LOGNAME; do
     if [[ -n ${!key-} ]]; then common+=("$key=${!key}"); fi
 done
-# Preserve the product's recovery opt-out at daemon startup. Only pass a
-# literal disable flag. Credentials, endpoints and state overrides stay out.
+# Match secretary::personal::recovery_enabled exactly. Empty or unknown
+# values (including uppercase ON) must not enable automatic recovery.
 case ${MPA_CHAT_RECOVERY-on} in
     1|on|true) ;;
     *) common+=(MPA_CHAT_RECOVERY=off) ;;
 esac
-action=${1-}
-subcommand=${2-}
-if [[ $action == --lang ]]; then action=${3-}; subcommand=${4-}; fi
-[[ $action != install ]] || trial_error "installation is a separate operation"
+trial_command() {
+    # Mirror the single leading option consumed by language::init. Keep
+    # project arguments distinct from maintenance commands.
+    case ${1-} in
+        --lang)
+            [[ ${2-} == zh || ${2-} == en ]] || trial_error "use --lang zh or --lang en"
+            shift 2 ;;
+        --lang=*) trial_error "use --lang zh or --lang en" ;;
+    esac
+    case ${1-} in
+        install) trial_error "installation is a separate operation" ;;
+        -p|--project)
+            [[ ${3-} != install ]] || trial_error "installation is a separate operation" ;;
+        doctor)
+            if [[ ${2-} == --* ]]; then offline=1; fi ;;
+    esac
+}
+offline=0
+trial_command "$@"
 # Retain the invoking directory and forward every original argument literally.
 # A missing account or adapter must never prevent an offline pause or resume.
-if [[ $action == doctor && $subcommand == --* ]]; then
+if ((offline)); then
     exec -c /usr/bin/env -i "${common[@]}" PATH="$bin:/usr/bin:/bin" "$bin/mpa" "$@"
 fi
-for name in agent-channel agent-memory-tui mpa_project mpa_agent; do
-    trial_binary "$bin/$name"
-done
+[[ ! -e $base/setup-failed && ! -L $base/setup-failed ]] ||
+    trial_error "incomplete setup; use doctor --storage and preserve the trial"
 for asset in dsh/{captain,member,subagent}.patch.yml dsh/guard-plugin.mjs \
              pi/{host.mjs,extensions/agent-channel.js,package.json}; do
     trial_owned "$plugins/$asset"
@@ -95,7 +119,8 @@ for name in dsh pi node; do
     trial_path "${!name}"
     [[ -L $tools/$name && $(/usr/bin/readlink -e -- "$tools/$name") == "${!name}" ]] ||
         trial_error "toolchain changed: $name"
-    [[ -f ${!name} && -x ${!name} ]] || trial_error "missing executable: $name"
+    trial_tool "${!name}"
+    [[ -x ${!name} ]] || trial_error "missing executable: $name"
 done
 for source_dir in "$dsh_source" "$pi_source"; do
     trial_path "$source_dir"
@@ -105,8 +130,10 @@ done
 for login in "$dsh_source/.credentials.yaml" "$pi_source/auth.json"; do
     trial_owned "$login"
     [[ -f $login && -r $login && -s $login ]] || trial_error "file login unavailable"
+    (( (8#$(/usr/bin/stat -c %a -- "$login") & 077) == 0 )) || trial_error "login must be private"
 done
 trial_path "$sdk"
+trial_tool "$sdk"
 [[ -f $sdk && -r $sdk && $sdk == *.js && $(/usr/bin/readlink -e -- "$sdk") == "$sdk" ]] ||
     trial_error "Pi SDK unavailable"
 common+=("MPA_PI_SDK_PATH=$sdk")

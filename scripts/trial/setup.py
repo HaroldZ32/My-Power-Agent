@@ -69,7 +69,7 @@ class Office:
             verify_path(d, 0o700)
         verify_path(self.entry, 0o700, stat.S_ISREG)
         verify_path(base / "toolchain", 0o600, stat.S_ISREG)
-        for name in ("mpa", "mpa_project", "mpa_agent", "agent-channel"):
+        for name in ("mpa", "mpa_project", "mpa_agent", "agent-channel", "agent-memory-tui"):
             verify_path(self.bin / name, kind=stat.S_ISREG)
         published = home / ".local/bin/mpa-try"
         check(published.is_symlink() and published.resolve(strict=True) == self.entry,
@@ -115,8 +115,32 @@ class Office:
     def require_new(self):
         for d in (self.state, self.base / "data", self.base / "memory"):
             check(not any(d.iterdir()), "expected a never-started installation")
-        for p in (self.source, self.receipt, self.language):
+        for p in (self.source, self.receipt, self.language, self.base / "setup-failed"):
             check(not os.path.lexists(p), "reserved path already exists")
+
+    def stop_incomplete(self):
+        # Never call this when verifying an existing workspace. Refuse to
+        # stop a different process even if the socket was replaced.
+        try:
+            (self.base / "setup-failed").touch(mode=0o600, exist_ok=False)
+        except OSError:
+            print("Could not mark incomplete setup. Do not reopen the trial.", file=sys.stderr)
+        if self.pid is None and not os.path.lexists(self.socket):
+            return
+        try:
+            self.peer()
+            stopped = subprocess.run([self.entry, "doctor", "--pause"], cwd=self.cwd,
+                                     env=self.env, stdin=subprocess.DEVNULL,
+                                     capture_output=True, timeout=30, check=True)
+            report = json.loads(stopped.stdout)
+            check(report["maintenance"]["phase"] == "paused"
+                  and report["state"] == str(self.state) and report["writable"] is False,
+                  "incomplete pause")
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            print("Pause unconfirmed. Check the trial identity and run mpa-try doctor --pause.",
+                  file=sys.stderr)
+        else:
+            print("Incomplete trial paused. Keep its files for recovery.", file=sys.stderr)
 
     def create(self):
         global LABEL
@@ -303,6 +327,7 @@ def main():
     args = ap.parse_args()
     check(sys.platform == "linux" and sys.flags.isolated and os.geteuid() == os.getuid(),
           "use /usr/bin/python3 -I as installation owner")
+    # Use the daemon's precise allowlist. Unknown values must never opt in.
     recovery = os.environ.get("MPA_CHAT_RECOVERY", "on")
     os.environ.clear()
     office = Office(args.home)
@@ -311,6 +336,7 @@ def main():
     lock = os.open(office.base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        check(not os.path.lexists(office.base / "setup-failed"), "incomplete setup, inspect offline")
         if os.path.lexists(office.receipt):
             LABEL = "verify existing trial"
             verify_path(office.receipt, 0o600, stat.S_ISREG)
@@ -325,7 +351,11 @@ def main():
                                       manager_level=2, watch=False, expires_ms=None,
                                       profiles=[DSH, PI])))
                 return
-            proof = office.create()
+            try:
+                proof = office.create()
+            except BaseException:
+                office.stop_incomplete()
+                raise
             state = "configured"
         print(json.dumps(dict(state=state, **proof, elapsed=round(time.monotonic()-CLOCK, 3))))
     finally:

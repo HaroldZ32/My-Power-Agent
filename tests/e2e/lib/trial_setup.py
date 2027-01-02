@@ -16,13 +16,20 @@ def main():
         fds = ()
         if action == "launch":
             cmd = [home / ".local/bin/mpa-try", "projects"]
-        elif action in ("check", "apply", "create"):
+        elif action in ("check", "apply", "create", "fail-pty"):
             cmd = ["/usr/bin/python3", "-I", "-B"]
-            if action == "create":
-                # Supply one dedicated PTY instead of granting access to /dev/pts.
-                fds = pair
-                cmd += ["-c", f"import pty,runpy,sys; pty.openpty=lambda:{pair}; "
-                        "sys.argv.pop(0);runpy.run_path(sys.argv[0], run_name='__main__')"]
+            if action in ("create", "fail-pty"):
+                # Keep /dev/pts closed. Simulate a PTY allocation failure only
+                # on the disposable third install, after the office is staffed.
+                if action == "create":
+                    fds = pair
+                    allocate = f"return {pair}"
+                else:
+                    allocate = "raise OSError(errno.EMFILE, 'fixture')"
+                cmd += ["-c", "import errno,pty,runpy,sys\n"
+                        f"def allocate(): {allocate}\n"
+                        "pty.openpty=allocate\nsys.argv.pop(0)\n"
+                        "runpy.run_path(sys.argv[0], run_name='__main__')"]
             cmd += [home.parent / "setup.py", "--home", home]
             if action != "check":
                 cmd.append("--apply")
@@ -39,9 +46,10 @@ def main():
             except BaseException:
                 proc.kill()
                 raise
-        message = err.decode("utf-8", "replace").strip()
+        message = next((line for line in err.decode("utf-8", "replace").splitlines()
+                        if line.startswith("faststart stopped at ")), "")
         print(json.dumps(dict(status=proc.returncode, out=out.decode() if action != "launch" else "{}",
-                              error=message if message.startswith("faststart stopped at") else "")),
+                              error=message)),
               flush=True)
 
 

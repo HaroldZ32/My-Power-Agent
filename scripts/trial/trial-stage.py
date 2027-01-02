@@ -84,7 +84,15 @@ def fresh_destination(home):
                     and not st.st_mode & stat.S_IWOTH, f"unsafe directory: {directory}")
     for directory in os.environ.get("PATH", "").split(":"):
         other = Path(directory or ".") / "mpa-try"
-        require(not (other.is_file() and os.access(other, os.X_OK)), "mpa-try already on PATH")
+        try:
+            st = other.lstat()
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            # An unsearchable PATH component cannot shadow the launcher.
+            # The actual destination is checked independently above.
+            continue
+        require(not stat.S_ISLNK(st.st_mode)
+                and not (stat.S_ISREG(st.st_mode) and os.access(other, os.X_OK)),
+                "mpa-try already on PATH")
     return base, entry
 
 
@@ -125,7 +133,7 @@ def pi_sdk(explicit, pi, source):
             version = selector.read_text(encoding="ascii").strip()
             require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*", version), "invalid Pi version")
             return trusted_file(real(root / "install/releases" / version / SDK))
-    for root in [*pi.parents[:8], source, pi.parent.parent / "lib"]:
+    for root in [*tuple(pi.parents)[:8], source, pi.parent.parent / "lib"]:
         if (root / SDK).is_file():
             return trusted_file(real(root / SDK))
     raise RuntimeError("Pi SDK missing, specify --pi-sdk-path")
@@ -139,7 +147,8 @@ def login_dir(path, filename):
     file = source / filename
     st = file.lstat()
     require(stat.S_ISREG(st.st_mode) and st.st_size > 0 and st.st_uid == os.geteuid()
-            and os.access(file, os.R_OK), f"missing readable file login: {filename}")
+            and not st.st_mode & 0o077 and os.access(file, os.R_OK),
+            f"expected private readable file login: {filename}")
     return source
 
 
@@ -243,8 +252,18 @@ def install(release, launcher, hashes, clients, base, entry):
             if not os.path.lexists(directory):
                 directory.mkdir(mode=0o700)
         fresh_destination(base.parent)
+        identity = stage.lstat()
         publish(stage, base)
-        entry.symlink_to(base / "mpa-try")
+        try:
+            entry.symlink_to(base / "mpa-try")
+        except OSError:
+            # A concurrent install, an inaccessible bin directory or a full
+            # disk can prevent publication of the link. Put only our own
+            # untouched installation back, never remove a competing entry.
+            if (os.path.samestat(identity, base.lstat())
+                    and all(not any((base / root).iterdir()) for root in ("state", "data", "memory"))):
+                publish(base, stage)
+            raise
         require(real(entry) == base / "mpa-try", "entry verification failed")
     except BaseException:
         print("Stopped without deleting files. Inspect", stage if stage.exists() else base, file=sys.stderr)
@@ -278,7 +297,8 @@ def main():
         install(release, launcher, hashes, clients, base, entry)
     print(json.dumps(dict(installed=args.install, entry=str(entry), root=str(base),
                           on_path=str(entry.parent) in os.environ.get("PATH", "").split(":"),
-                          binaries=hashes, plugins=len(ASSETS), checked_tools=["pi", "dsh", "node", "Pi SDK"])))
+                          binaries=hashes, plugins=len(ASSETS), checked_tools=["pi", "dsh", "node", "Pi SDK"],
+                          tool_paths=dict(zip(("dsh", "pi", "node", "pi_sdk"), map(str, clients[:4]))))))
     if str(entry.parent) not in os.environ.get("PATH", "").split(":"):
         print("To use this command in the current shell, add the user .local/bin directory to PATH.",
               file=sys.stderr)

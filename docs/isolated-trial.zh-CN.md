@@ -47,7 +47,9 @@ RELEASE="$PWD/target/release"
 
 [启动器](../scripts/trial/mpa-try.ready)使用 `~/.mpa-try/` 内的私有 HOME、状态、数据、记忆和插件，入口为 `~/.local/bin/mpa-try`。安装拒绝覆盖旧目录或已有命令。它不会迁移原有项目，也不会把成果自动写回导入目录。此机制隔离 MPA 状态，无法替代系统级沙箱。导入文件和批准外部交付前仍需检查实际范围。
 
-已配置后，重复执行配置命令只核对运行中的服务。撤职、改组、模型变更或服务暂停都不会被脚本自动撤销。配置分多步完成。中断后若已有状态但缺少完整回执，保留原目录和失败阶段，检查安装情况。不要删除状态或手造回执。固定的宿主或 SDK 路径失效时，普通启动会停止，以下离线维护入口仍可使用。
+已配置后，重复执行配置命令只核对运行中的服务。撤职、改组、模型变更或服务暂停都不会被脚本自动撤销。首次配置失败时，脚本会尝试标记 `setup-failed`，核对进程身份并停写。强制终止可能打断这些操作。若已有状态但缺少完整回执，立即按下节核对并停写，保留原目录和失败阶段。不要删除标记、手造回执或解除停写。固定的宿主或 SDK 路径失效时，普通启动会停止，以下离线维护入口仍可使用。
+
+安装器和启动器均要求登录文件仅账号本人可读写。语言选项写作 `--lang zh` 或 `--lang en`，放在子命令之前。发布入口失败时，安装器尝试将刚创建且尚未初始化的目录移回原临时位置，保留诊断路径。先处理同名入口或目录权限冲突，再重新预检。不要覆盖原有命令或已有数据。
 
 ## 暂停、备份和恢复
 
@@ -73,3 +75,39 @@ mpa-try doctor --restore-status "$RESTORE"
 ```
 
 决定继续使用原试用实例时，把本次停写编号赋给 `PAUSE_ID`，运行 `mpa-try doctor --resume "$PAUSE_ID"`。这只解除停写。随后用 `mpa-try` 启动。若要关闭[个人交办自动恢复](continuity.zh-CN.md)，在解除停写后的第一次启动改用 `MPA_CHAT_RECOVERY=off mpa-try`。开关由新服务启动时读取，不会改变已经运行的服务。后续重启若需继续关闭，仍须传入该设置。已发送而效果未知的操作需先核对，不要重复提交。
+
+## 卸载试用版
+
+退出所有试用终端，停止新增任务，核清在途交付，按上节停写。先把项目、未取回成果、交办记录和记忆备份到 `~/.mpa-try` **以外**并核验摘要。另行保存需要的本机试用副本、导出文件、`faststart.json` 和恢复所需资料。保留现有独立备份。不要执行恢复运行的步骤。
+
+从试用目录之外运行以下命令。它只在入口是本次安装的符号链接、服务已停写且三个存储路径均相符时，撤下该链接并把试用目录移入新建的私有保留目录。若任一步失败，停止操作，核对路径和实际停写状态。
+
+```bash
+(
+  set -eu
+  base="$HOME/.mpa-try"
+  entry="$HOME/.local/bin/mpa-try"
+  test -L "$entry"
+  test "$(readlink -- "$entry")" = "$base/mpa-try"
+  test "$(readlink -e -- "$entry")" = "$base/mpa-try"
+  test -O "$base"
+  test -O "$base/mpa-try"
+  report=$("$entry" doctor --storage)
+  printf '%s' "$report" | /usr/bin/python3 -I -B -c '
+import json, sys
+from pathlib import Path
+base, report = Path(sys.argv[1]), json.load(sys.stdin)
+if report["maintenance"]["phase"] != "paused" or report["writable"] is not False:
+    sys.exit("trial is not paused")
+for name in ("state", "data", "memory"):
+    if Path(report[name]) != base / name or (base / name).resolve(strict=True) != base / name:
+        sys.exit("unexpected storage path")
+' "$base"
+  keep=$(mktemp -d "$HOME/.mpa-try-retired.XXXXXXXX")
+  unlink -- "$entry"
+  mv -T -- "$base" "$keep/installation"
+  printf '保留目录 %s\n' "$keep"
+)
+```
+
+确认备份可恢复且无需继续保留试用数据后，可在文件管理器中仅删除上一步打印的保留目录。原 `mpa`、导入来源、外部备份和共享的 DSH、Pi 登录文件都应保留。
