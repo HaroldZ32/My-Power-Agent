@@ -150,6 +150,50 @@ fn coordinated_continuation_will_not_enroll_a_private_revision_or_a_revoked_anch
 }
 
 #[test]
+fn coordinated_continuation_replay_rechecks_only_the_old_anchor_lost_access() {
+    let (mut s, t, args) = example();
+    let (original, batch) = ready_pair(&mut s, &t, &args);
+    complete(&mut s, &batch);
+    let t2 = later(&mut s, &t);
+    let a = &original["items"][0];
+    let pin = details(&mut s, &t2, a)["continue_from"].clone();
+    let mut fresh = more(&args, &pin);
+    // The new request contains only omega. Its own receipt stays visible.
+    fresh["items"].as_array_mut().unwrap().remove(0);
+    fresh["arrangement"]["additions"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let saved = register(&mut s, &t2, &fresh, true).unwrap();
+    assert_eq!(saved["arrangement"]["assignment_ref"], a["assignment_ref"]);
+    let who = field(&t2["to"], "identity").unwrap();
+    crate::store::work::assignment::check_evidence(&s.db, who, &saved).unwrap();
+    assert_eq!(
+        register(&mut s, &t2, &fresh, false).unwrap()["arrangement"],
+        saved["arrangement"]
+    );
+    scope::access(&mut s, "delta", false);
+    let only_new = json!({"items":saved["items"]});
+    crate::store::work::assignment::check_evidence(&s.db, who, &only_new).unwrap();
+    assert_eq!(
+        crate::store::work::assignment::check_evidence(&s.db, who, &saved)
+            .unwrap_err()
+            .code(),
+        "assignment_not_found"
+    );
+    let before = s.db.total_changes();
+    assert_eq!(
+        register(&mut s, &t2, &fresh, true).unwrap_err().code(),
+        "assignment_not_found"
+    );
+    assert_eq!(s.db.total_changes(), before);
+    assert_eq!(orders(&s), 2);
+    assert_eq!(count(&s, "SELECT count(*) FROM assignments"), 3);
+    assert_eq!(count(&s, "SELECT count(*) FROM arrangement_revisions"), 2);
+    verify(&s);
+}
+
+#[test]
 fn coordinated_continuation_rechecks_standalone_membership_at_registration() {
     let (mut s, t, mut args) = example();
     args.as_object_mut().unwrap().remove("arrangement");
