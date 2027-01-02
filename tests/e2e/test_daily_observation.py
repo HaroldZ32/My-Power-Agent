@@ -326,6 +326,34 @@ class Usage(unittest.TestCase):
         wait("duplicate", copies=2, stage=None)
         wait("before-start", logged=-1, stage=None)
         wait("recreated", uid="retired", stage=None)
+        array = dict(plan, single_review=dict(checks=["private", "x"], verifier="w"))
+        wait("array-failed", array, state="FAILED")
+        wait("array-independent", dict(array, independent=True))
+        wait("array-options", dict(array, options=[]))
+        wait("array-extra", dict(array, single_review=dict(array["single_review"], extra=True)))
+        verify()
+
+    def test_requested_checks_preserve_items_and_count_utf8_bytes_including_newlines(self):
+        record, verify, _ = self.stage_fixture()
+
+        def plan(run, checks, path=None):
+            request = dict(action="wait", actions=[dict(action="create", owner="w", write_paths=["private"])],
+                           single_review=dict(checks=checks, verifier="w"))
+            record(run, "o1", dict(reviews={}), request, stage="leader_plan", state="WAITING", path=path)
+
+        plan("scalar-limit", "界" * 1365 + "x", "requested")
+        plan("array-limit", ["界" * 1364, "界"], "requested")
+        plan("one", ["private"], "requested")
+        plan("repeated", ["private", "private", "x"], "requested")
+        plan("literal-escape", r"private\u0000", "requested")
+        plan("scalar-over", "界" * 1365 + "xx")
+        plan("separator-over", ["界" * 1364, "界x"])
+        plan("padding-over", ["界" * 1364, "界 "])
+        for index, checks in enumerate([
+                None, False, 42, {}, "", "\t\n", "\u3000", "private\0x", [],
+                ["private", ""], ["\t", "private"], ["private", "x\0y"],
+                ["private", None], [False], [42], [{}], [["private"]]]):
+            plan(f"invalid-{index}", checks)
         verify()
 
     def test_review_path_uses_the_exact_inputs_and_successful_finish(self):
