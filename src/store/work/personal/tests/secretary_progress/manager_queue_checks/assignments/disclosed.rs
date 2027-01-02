@@ -111,6 +111,15 @@ fn assignment_manager_intake_preserves_a_verified_member_and_rejects_disclosed_o
     let inspected = phase(&mut s, "inspect", &pending[0]).unwrap();
     assert_eq!(inspected["ticket"]["agent"], member["agent"]);
     assert_eq!(orders(&s), 0);
+    let job = &inspected["ticket"];
+    phase(&mut s, "send", job).unwrap();
+    tool(&mut s, job, "manager_submit", &submit(job)).unwrap();
+    phase(&mut s, "finish", job).unwrap();
+    let issued = view(&mut s, &rec);
+    assert_eq!(issued["assigned_to"], member["agent"]);
+    assert_eq!(issued["assigned_role_at_issue"], "project_member");
+    assert_eq!(issued["issued_via"], "manager");
+    assert_eq!(issued["leader"], "8381");
     verify(&s);
 }
 
