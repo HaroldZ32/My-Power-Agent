@@ -1490,6 +1490,7 @@ mod tests {
     mod briefing_tests;
     mod order_reports;
     mod reply_scope;
+    mod schedule_replay;
     mod secretary_progress;
 
     fn store() -> Store {

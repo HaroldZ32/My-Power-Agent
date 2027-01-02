@@ -562,6 +562,15 @@ impl Store {
                 return invalid("device_not_authorized");
             }
         }
+        if action == "coordination.replay" {
+            if generated.is_some() || req != &json!({"action":"coordination.replay"}) {
+                return invalid("invalid_coordination_action");
+            }
+            let Some(history) = &self.schedule_replay else {
+                return invalid("schedule_replay_disabled");
+            };
+            return Ok(ControlOutcome::plain(history.page(&tx)?));
+        }
         let m = appointment(&tx)?;
         if let Some(gen) = generated
             .as_mut()
