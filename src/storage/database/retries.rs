@@ -9,7 +9,7 @@ const OBJECTS: &[(&str, &str)] = &[
     (
         "work_retry_limits",
         "CREATE TABLE work_retry_limits(
-        uid TEXT NOT NULL,root_id TEXT NOT NULL,currency TEXT NOT NULL CHECK(length(currency)=3),
+        uid TEXT NOT NULL,root_id TEXT NOT NULL,currency TEXT NOT NULL CHECK(length(currency)=3 AND currency GLOB '[A-Z][A-Z][A-Z]'),
         cap_micros INTEGER CHECK(cap_micros IS NULL OR (typeof(cap_micros)='integer' AND cap_micros>=0)),
         revision INTEGER NOT NULL CHECK(typeof(revision)='integer' AND revision>0),
         operation_id TEXT NOT NULL UNIQUE,updated_ms INTEGER NOT NULL,
@@ -77,13 +77,19 @@ pub(crate) fn verify(db: &Connection, writer: i64) -> rusqlite::Result<()> {
             return Err(incompatible(&format!("invalid retry references: {table}")));
         }
     }
-    if db.prepare(
-        "SELECT 1 FROM work_retry_attempts a JOIN order_attempts o ON o.run=a.run
+    if db
+        .prepare(
+            "SELECT 1 FROM work_retry_attempts a JOIN order_attempts o ON o.run=a.run
         LEFT JOIN order_attempts p ON p.run=a.predecessor
+        LEFT JOIN work_retry_attempts prior ON prior.run=p.run
         WHERE a.uid!=o.uid OR a.step_id!=o.order_id OR
             (a.predecessor IS NOT NULL AND
-              (a.uid!=p.uid OR a.step_id!=p.order_id OR p.state!='interrupted' OR p.ended_ms IS NULL))"
-    )?.exists([])? {
+              (a.uid!=p.uid OR a.step_id!=p.order_id OR p.ended_ms IS NULL
+               OR CASE WHEN prior.run IS NULL THEN p.state!='interrupted'
+                  ELSE prior.phase!='unsent' OR p.state NOT IN ('waiting','interrupted') END))",
+        )?
+        .exists([])?
+    {
         return Err(incompatible("inconsistent retry attempt"));
     }
     Ok(())

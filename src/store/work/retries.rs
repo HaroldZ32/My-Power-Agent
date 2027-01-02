@@ -26,17 +26,30 @@ impl<'a> Attempt<'a> {
                 .map(|id| Ok(snapshots::record(db, uid, id)?.root))
                 .transpose()
         };
-        // Never use a message, an order version bump, an opaque new
-        // snapshot ID, an assignee or a profile label to refresh a budget.
+        // An approved revision can change requirements without changing
+        // a file. A reassignment merely moves a commit to its handover.
         let mut inputs = BTreeSet::new();
         for d in job["dependencies"].as_array().into_iter().flatten() {
             inputs.insert((content(&d["snapshot_id"])?, d["commit"].as_str()));
         }
+        let commit = order
+            .commit
+            .as_deref()
+            .or_else(|| order.handover.as_ref()?.get("commit")?.as_str());
+        let git = if snapshot.is_object() || commit.is_some() {
+            Value::Null
+        } else if let Some(candidate) = &order.git_check {
+            candidate["commit"].clone()
+        } else {
+            job["git_input"]["tree"].clone()
+        };
         let input = fingerprint(json!([
+            meetings::requirement(order)["revision"],
             content(&snapshot["input"])?,
             content(&snapshot["base"])?,
             inputs,
-            order.commit
+            commit,
+            git
         ]));
         let seat = &job["seat"];
         let method = fingerprint(json!([
@@ -149,9 +162,12 @@ impl<'a> Attempt<'a> {
         }
         // The claim row is already in this write transaction. Re-read the
         // immediate predecessor under that same lock before debiting it.
-        let previous: Option<(String, String, Option<String>)> = db
+        let previous: Option<(String, bool, Option<String>)> = db
             .query_row(
-                "SELECT a.run,a.state,t.input_key FROM order_attempts a
+                "SELECT a.run,a.ended_ms IS NOT NULL AND CASE WHEN t.run IS NULL
+                    THEN a.state='interrupted'
+                    ELSE t.phase='unsent' AND a.state IN ('waiting','interrupted') END,
+                 t.input_key FROM order_attempts a
              LEFT JOIN work_retry_attempts t ON t.run=a.run
              WHERE a.uid=? AND a.order_id=? AND a.run<>?
              ORDER BY a.rowid DESC LIMIT 1",
@@ -160,7 +176,7 @@ impl<'a> Attempt<'a> {
             )
             .optional()?;
         let predecessor = match previous {
-            Some((prior, state, key)) if state == "interrupted" => {
+            Some((prior, true, key)) => {
                 // Only a genuinely new input gets a fresh first attempt.
                 // Returning to a visited version resumes its earlier quota.
                 let visited = key.is_none_or(|k|k == self.input) || db.prepare(
@@ -202,6 +218,9 @@ pub(super) fn reserve(
     job: &Value,
 ) -> Result<Option<&'static str>> {
     let uid = knowledge::uid(db, &p.name)?;
+    if job.get("git_input").is_some_and(|v| !v["tree"].is_string()) {
+        return Ok(Some("git_input_unavailable"));
+    }
     // Current host adapters have no attested upper charge. A configured
     // hard monetary ceiling therefore disallows a billable automatic retry.
     Attempt::from_job(db, order, &uid, job)?.reserve(db, field(job, "run")?, None)
