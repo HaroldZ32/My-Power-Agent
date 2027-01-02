@@ -8,6 +8,8 @@ use assignment::joint::{
 };
 use personal::manager_queue::verification::test_enabled;
 
+mod member;
+
 fn preview(anchor: &Value, context: &Context, expires: i64) -> Value {
     let inputs: Vec<_> = context
         .providers
