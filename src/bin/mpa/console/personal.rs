@@ -70,7 +70,6 @@ pub(super) struct Thread {
     pub pending: Vec<Value>,
     pub ready: handoff::Notices,
     handoff: Option<handoff::Review>,
-    paused_handoff: Option<handoff::Position>,
     pub other_pending: Vec<Value>,
     pub panel: Option<requests::Panel>,
     session: Value,

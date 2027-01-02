@@ -559,7 +559,7 @@ impl App {
         // the full authorized page that can unblock or retire it.
         if out.dirty
             && !out.loading
-            && (self.dialog.is_none() || self.personal.paused_handoff.is_some())
+            && matches!(self.dialog, None | Some(Dialog::RecheckingHandoff(_)))
             && self.composer.menu.is_none()
         {
             let client = AdminClient::connect_unix(socket()?);
@@ -616,7 +616,7 @@ impl App {
                         return Err(e);
                     }
                 };
-                if (self.dialog.is_some() && self.personal.paused_handoff.is_none())
+                if !matches!(self.dialog, None | Some(Dialog::RecheckingHandoff(_)))
                     || self.composer.menu.is_some()
                     || (self.personal.outbox.dirty && !self.personal.cursor.ordered())
                 {

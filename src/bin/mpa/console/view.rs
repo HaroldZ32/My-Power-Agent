@@ -970,7 +970,7 @@ impl App {
             Dialog::Briefing(_) => Op::Briefing.label(),
             Dialog::Coordination(_) => Op::Coordination.label(),
             Dialog::Receipt(_) => tr("Read-only receipt", "只读回执"),
-            Dialog::Notice(_) => tr("Notice", "提示"),
+            Dialog::Notice(_) | Dialog::RecheckingHandoff(_) => tr("Notice", "提示"),
         };
         self.pointer.frame();
         let block = panel(title, ACCENT).bg(INK).fg(Color::White);
@@ -1210,6 +1210,10 @@ impl App {
                     "Enter 办理  ↑↓ 阅读  Esc 稍后",
                 )
             }
+            Dialog::RecheckingHandoff(_) => {
+                message(f, tr("Rechecking review", "正在重新核对验收版本").into());
+                tr("Esc Close", "Esc 关闭")
+            }
             Dialog::Notice(body) | Dialog::Receipt(body) => {
                 if message(f, body.clone()) {
                     tr("↑↓ Scroll   Esc Close", "↑↓ 滚动   Esc 关闭")
@@ -1229,6 +1233,7 @@ impl App {
                 Dialog::Briefing(..) | Dialog::Coordination(..) => {
                     tr("Enter Act ↑↓ Esc Later", "Enter 办理 ↑↓ Esc 稍后")
                 }
+                Dialog::RecheckingHandoff(_) => hint,
                 Dialog::Notice(..) | Dialog::Receipt(..) => {
                     tr("↑↓ Read  Esc Close", "↑↓ 阅读 Esc 关闭")
                 }

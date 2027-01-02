@@ -2,7 +2,7 @@
 //! Keep a locator and a private path, never an old confirmation or action.
 use super::*;
 
-pub(in crate::console::personal) struct Position {
+pub(in crate::console) struct Position {
     identity: String,
     session: String,
     project: String,
@@ -79,30 +79,37 @@ impl Position {
 
 impl App {
     pub(in crate::console::personal) fn suspend_handoff(&mut self, reload: bool) {
-        let old = self.personal.paused_handoff.take();
-        let pending = matches!(
-            self.dialog,
-            Some(Dialog::Confirm(Op::Personal(Operation::AcceptReady), _))
-        );
-        if !self.personal_home() || (!pending && old.is_none()) {
-            return;
-        }
-        if reload {
-            self.personal.paused_handoff = old.or_else(|| Position::capture(self));
-        }
-        self.popup_scroll = 0;
-        self.dialog = Some(Dialog::Notice(
-            if self.personal.paused_handoff.is_some() {
-                tr(
-                    "Rechecking review · Esc to close",
-                    "正在重新核对验收版本 · Esc 关闭",
-                )
-            } else {
-                tr(
-                    "Review expired · Reopen with F6",
-                    "验收页已失效，请按 F6 重新核对",
-                )
+        // The mask owns the locator. Closing or replacing it drops the only
+        // position, while a second wake can keep an open mask intact.
+        match self.dialog {
+            Some(Dialog::RecheckingHandoff(_)) => {
+                if !self.personal_home() {
+                    self.dialog = None;
+                    return;
+                }
+                if reload {
+                    return;
+                }
             }
+            Some(Dialog::Confirm(Op::Personal(Operation::AcceptReady), _)) => {
+                let position = Position::capture(self);
+                self.popup_scroll = 0;
+                if !self.personal_home() {
+                    self.dialog = None;
+                    return;
+                }
+                if let Some(pos) = position.filter(|_| reload) {
+                    self.dialog = Some(Dialog::RecheckingHandoff(Box::new(pos)));
+                    return;
+                }
+            }
+            _ => return,
+        }
+        self.dialog = Some(Dialog::Notice(
+            tr(
+                "Review expired · Reopen with F6",
+                "验收页已失效，请按 F6 重新核对",
+            )
             .into(),
         ));
     }
@@ -128,7 +135,10 @@ impl App {
         Ok(())
     }
 
-    async fn reopen_handoff(&mut self, pos: &Position) -> Result<Review> {
+    async fn reopen_handoff(&mut self) -> Result<Value> {
+        let Some(Dialog::RecheckingHandoff(pos)) = &self.dialog else {
+            return Err(STALE.into());
+        };
         let client = options()?.connect_client().await?;
         if !client.uses_local_socket()
             || self.personal.identity() != pos.identity
@@ -138,27 +148,49 @@ impl App {
         }
         let board = client.work(&pos.project, json!({"action":"list"})).await?;
         self.check_review_session(&client).await?;
-        pos.restore(&self.personal, &board)
+        Ok(board)
     }
 
-    pub(in crate::console::personal) async fn resume_handoff(&mut self) {
-        if self.personal.paused_handoff.is_none() {
-            return;
+    pub(in crate::console) async fn recheck_handoff(&mut self) -> Option<Result<Value>> {
+        if !matches!(self.dialog, Some(Dialog::RecheckingHandoff(_))) {
+            return None;
         }
-        if !self.personal_home() || !matches!(self.dialog, Some(Dialog::Notice(_))) {
-            self.personal.paused_handoff = None;
-            return;
+        if !self.personal_home() {
+            self.dialog = None;
+            return None;
         }
         if !self.personal.cursor.related_ready() {
-            return;
+            return None;
         }
-        let Some(pos) = self.personal.paused_handoff.take() else {
+        Some(
+            timeout(Duration::from_secs(2), self.reopen_handoff())
+                .await
+                .unwrap_or_else(|_| Err(STALE.into())),
+        )
+    }
+
+    pub(in crate::console) fn finish_handoff_recheck(
+        &mut self,
+        board: Option<Result<Value>>,
+        cancelled: bool,
+    ) {
+        let Some(Dialog::RecheckingHandoff(pos)) = &self.dialog else {
             return;
         };
-        match timeout(Duration::from_secs(2), self.reopen_handoff(&pos)).await {
-            Ok(Ok(review)) => {
+        if cancelled || !self.personal_home() {
+            self.dialog = None;
+            return;
+        }
+        // A newer epoch seen by check_review_session blocks the cursor.
+        // Leave the mask open for the next authorized full page.
+        let Some(board) = board.filter(|_| self.personal.cursor.related_ready()) else {
+            return;
+        };
+        let scroll = pos.scroll;
+        match board.and_then(|board| pos.restore(&self.personal, &board)) {
+            Ok(review) => {
                 self.show_review(Operation::AcceptReady, review);
-                self.popup_scroll = pos.scroll;
+                self.popup_scroll = scroll;
             }
             _ => {
                 self.dialog = Some(Dialog::Notice(
@@ -177,6 +209,13 @@ impl App {
 mod tests {
     use super::*;
     use crate::console::snapshot::Cursor;
+
+    fn position(app: &App) -> &Position {
+        let Some(Dialog::RecheckingHandoff(pos)) = &app.dialog else {
+            panic!("expected pending recheck");
+        };
+        pos
+    }
 
     fn setup(path: Option<String>) -> (App, Value, Value) {
         let (_, b) = trial::tests::pending();
@@ -205,18 +244,15 @@ mod tests {
                 app.personal_change(&next);
                 assert!(app.personal.handoff.is_none());
                 assert!(app.focus() != focus);
-                assert!(matches!(app.dialog, Some(Dialog::Notice(_))));
+                assert!(matches!(app.dialog, Some(Dialog::RecheckingHandoff(_))));
                 for key in ['Y', 'D', 'R', 'T'] {
                     assert!(app.key(KeyCode::Char(key).into()).is_none());
                 }
-                let pos = app.personal.paused_handoff.as_ref().unwrap();
-                assert!(pos.restore(&app.personal, &b).is_err());
+                assert!(position(&app).restore(&app.personal, &b).is_err());
             }
             assert!(app.install_page(&next, false));
-            let pos = app.personal.paused_handoff.take().unwrap();
-            let r = pos.restore(&app.personal, &b).unwrap();
-            assert_eq!(r.display_body(), prior);
-            app.show_review(Operation::AcceptReady, r);
+            app.finish_handoff_recheck(Some(Ok(b)), false);
+            assert_eq!(app.personal.handoff.as_ref().unwrap().display_body(), prior);
             assert_eq!(app.trial_offer(), path.is_none());
             assert!(app.focus() == focus);
         }
@@ -228,7 +264,9 @@ mod tests {
         next["view_epoch"] = json!(nonce().unwrap());
         app.personal_change(&next);
         assert!(app.install_page(&next, false));
-        let pos = app.personal.paused_handoff.take().unwrap();
+        let Some(Dialog::RecheckingHandoff(pos)) = app.dialog.take() else {
+            unreachable!()
+        };
         for field in [
             "/project",
             "/instance",
@@ -259,17 +297,90 @@ mod tests {
 
     #[tokio::test]
     async fn handoff_resume_respects_cancel_and_disconnect() {
-        let (mut app, _, _) = setup(None);
+        let (mut app, b, _) = setup(None);
         app.reset_personal_view(true);
-        assert!(app.personal.paused_handoff.is_some());
+        assert!(matches!(app.dialog, Some(Dialog::RecheckingHandoff(_))));
         app.key(KeyCode::Esc.into());
-        app.resume_handoff().await;
-        assert!(app.dialog.is_none() && app.personal.paused_handoff.is_none());
+        app.reset_personal_view(true);
+        assert!(app.recheck_handoff().await.is_none());
+        app.finish_handoff_recheck(Some(Ok(b)), false);
+        assert!(app.dialog.is_none() && app.personal.handoff.is_none());
 
         let (mut app, _, _) = setup(None);
         app.reset_personal_view(true);
         app.disconnect_personal_view();
-        assert!(app.personal.handoff.is_none() && app.personal.paused_handoff.is_none());
-        assert!(!matches!(app.dialog, Some(Dialog::Confirm(..))));
+        assert!(app.personal.handoff.is_none());
+        assert!(matches!(app.dialog, Some(Dialog::Notice(_))));
+
+        let (mut app, _, _) = setup(None);
+        app.reset_personal_view(true);
+        app.tab = Tab::Home;
+        assert!(app.recheck_handoff().await.is_none());
+        assert!(app.dialog.is_none());
+
+        let (mut app, _, _) = setup(None);
+        app.reset_personal_view(true);
+        let note = nonce().unwrap();
+        app.dialog = Some(Dialog::Notice(note.clone()));
+        app.reset_personal_view(true);
+        assert!(app.recheck_handoff().await.is_none());
+        assert!(matches!(app.dialog, Some(Dialog::Notice(ref s)) if s == &note));
+    }
+
+    #[test]
+    fn handoff_resume_keeps_mask_across_a_new_epoch_mid_read() {
+        let path = Some(format!("/{}", nonce().unwrap()));
+        let (mut app, board, mut next) = setup(path.clone());
+        app.popup_scroll = 12;
+        next["view_epoch"] = json!(nonce().unwrap());
+        app.personal_change(&next);
+        assert!(app.install_page(&next, false));
+        next["view_epoch"] = json!(nonce().unwrap());
+        app.personal_change(&next);
+        app.finish_handoff_recheck(Some(Err(STALE.into())), false);
+        assert!(!app.personal.cursor.related_ready());
+        assert_eq!(position(&app).path, path);
+        assert!(app.install_page(&next, false));
+        app.finish_handoff_recheck(Some(Ok(board)), false);
+        assert_eq!(app.personal.handoff.as_ref().unwrap().trial_path, path);
+        assert_eq!(app.popup_scroll, 12);
+    }
+
+    #[test]
+    fn handoff_resume_drains_both_queues_before_restoring_a_confirmation() {
+        let key = |c| Event::Key(KeyEvent::from(c));
+        let escape = key(KeyCode::Esc);
+        let yes = key(KeyCode::Char('Y'));
+        let quit = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        for (queued, raw, cancel, exit) in [
+            (yes.clone(), escape.clone(), true, false),
+            (escape, yes.clone(), true, false),
+            (yes.clone(), quit, true, true),
+            (yes.clone(), yes.clone(), false, false),
+        ] {
+            let (mut app, board, mut next) = setup(None);
+            next["view_epoch"] = json!(nonce().unwrap());
+            app.personal_change(&next);
+            assert!(app.install_page(&next, false));
+            let mut pending = std::collections::VecDeque::from([(app.focus(), queued)]);
+            let mut raw = [raw].into_iter();
+            let cancelled =
+                drain_prepaint_input(&mut app, &mut pending, || Ok(raw.next())).unwrap();
+            assert_eq!(cancelled, cancel);
+            assert_eq!(app.quit, exit);
+            assert!(pending.is_empty() && raw.next().is_none());
+            app.finish_handoff_recheck(Some(Ok(board)), cancelled);
+            if cancel {
+                assert!(app.dialog.is_none() && app.personal.handoff.is_none());
+            } else {
+                let mut repeat = KeyEvent::from(KeyCode::Char('Y'));
+                repeat.kind = KeyEventKind::Repeat;
+                assert!(app.key(repeat).is_none());
+                assert!(matches!(
+                    app.key(KeyCode::Char('Y').into()),
+                    Some((Op::Personal(Operation::AcceptReady), _))
+                ));
+            }
+        }
     }
 }

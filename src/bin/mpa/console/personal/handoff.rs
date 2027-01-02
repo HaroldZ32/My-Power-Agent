@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::{sync::watch, time::timeout};
 mod restore;
 mod trial;
-pub(super) use restore::Position;
+pub(in crate::console) use restore::Position;
 
 const STALE: &str = "Review changed · 请重新核对当前版本";
 pub(in crate::console) type Notices = Arc<Vec<Value>>;

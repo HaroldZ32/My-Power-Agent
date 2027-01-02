@@ -2,13 +2,12 @@
 import argparse
 from contextlib import ExitStack, closing
 from pathlib import Path
-import re
-import shlex
 import sqlite3
 from tempfile import TemporaryDirectory
 
 from assignment_chat import LEAD
 from first_project import PROJECT, login_workflow
+from lib.handoff_refresh import handoff_gate
 from model_meeting import CHECK, DEV, QA
 from personal_tools import setup
 from roadmap_lab import Lab, nonce
@@ -64,30 +63,53 @@ def desk(lab, stack, with_session):
     return chat
 
 
-def unrelated_write(lab, tty, other, submitted, view, with_session):
-    before = lab.board(PROJECT)
+def rotate(lab, other):
     other_before = lab.board(other)
-    if with_session:
-        # Capture the intervening masked frame, even if the next redraw wins
-        # the race with capture-pane. A match on the old trial alone is stale.
-        wire = lab.home / "screens"
-        wire.touch(mode=0o600)
-        tty.run("pipe-pane", "-O", "cat > " + shlex.quote(str(wire)))
     lab.write(other, action="automatic", on=not other_before["automatic"])
     assert lab.board(other)["version"] > other_before["version"]
-    if with_session:
-        def masked():
-            # Ratatui may reposition the cursor between wide characters.
-            plain = re.sub(rb"\x1b\[[0-9;:?]*[a-zA-Z]", b"", wire.read_bytes())
-            return "重新核对验收".encode() in plain
 
-        try:
-            lab.until(masked, bool, timeout=6)
-        finally:
-            tty.run("pipe-pane")
-        tty.wait("本机试用目录", also=(view.parent.name[:12], submitted["id"], "仍待验收", "退回"),
-                 absent=("立即交付", "验收通过"))
+
+def hold_recheck(lab, tty, other, gate):
+    gate.blocked.clear()
+    gate.release.clear()
+    gate.armed.set()
+    rotate(lab, other)
+    assert gate.blocked.wait(6), "missing review board read"
+    # The old frame must be gone before the keys are sent.
+    tty.wait("重新核对验收", timeout=1, absent=("本机试用目录", "仅验收", "待批目录交付单"))
+
+
+def cancel_recheck(lab, tty, other, gate, draft, submitted):
+    hold_recheck(lab, tty, other, gate)
+    tty.keys("Y", "Escape")
+    gate.release.set()
+    tty.wait(draft, timeout=4, also=("待你验收 1",),
+             absent=("仅验收", "重新核对验收", "验收条件已变化", "验收页已失效"))
+    # Synchronize on a fresh terminal receipt after the queued keys.
+    tty.keys("F8")
+    tty.wait("F8 恢复鼠标", also=(draft, "待你验收 1"), absent=("仅验收", "重新核对验收"))
+    assert lab.board(PROJECT)["orders"][0] == submitted
+    assert not lab.work(PROJECT, action="delivery.list")["items"]
+
+
+def unrelated_write(lab, tty, other, submitted, view, gate):
+    before = lab.board(PROJECT)
+    if gate:
+        for repeat in (False, True):
+            reads = gate.reads
+            hold_recheck(lab, tty, other, gate)
+            if repeat:
+                # Rotate again between the home-page and related board reads.
+                # Reauthorize the new epoch and retain the same private copy.
+                rotate(lab, other)
+            tty.keys("Y")
+            gate.release.set()
+            tty.wait("本机试用目录", also=(view.parent.name[:12], submitted["id"], "仍待验收", "退回"),
+                     absent=("立即交付", "验收通过", "重新核对验收"))
+            assert gate.reads >= reads + (2 if repeat else 1)
+            assert lab.board(PROJECT)["orders"][0] == submitted
     else:
+        rotate(lab, other)
         tty.wait("验收页已失效", absent=("本机试用目录", view.parent.name[:12], "立即交付"))
     after = lab.board(PROJECT)
     assert after["instance"] == before["instance"] and after["version"] == before["version"]
@@ -108,13 +130,19 @@ def exercise(lab, with_session=False):
         lab.write(other, action="join", agent=agent, harness="pi", profile_id="engineering", revision=1)
         lab.write(other, action="leader", agent=agent)
         start_goal(lab, engine, goal)
-        with Terminal(lab).open("zh", 146, 48) as tty:
+        gate = stack.enter_context(handoff_gate(lab, PROJECT)) if with_session else None
+        env = [f"MPA_ADMIN_SOCKET={gate.server_address}"] if gate else []
+        with Terminal(lab).open("zh", 146, 48, pane_env=env) as tty:
             draft = nonce()
             tty.paste(draft)
             submitted = submitted_goal(lab)
             tty.wait("待你验收 1", also=(draft,))
             tty.keys("F6")
             tty.wait("生成本机试用副本", also=("仅验收", "退回"))
+            if gate:
+                cancel_recheck(lab, tty, other, gate, draft, submitted)
+                tty.keys("F6")
+                tty.wait("生成本机试用副本", also=("仅验收", "退回"))
             tty.keys("t")
             screen = tty.wait("本机试用目录", also=("仍待验收", "退回"))
             view, = (lab.home / "data/snapshots/views").glob("*/*/login.py")
@@ -125,12 +153,14 @@ def exercise(lab, with_session=False):
             original = view.read_bytes()
             edit = nonce()
             view.write_text(edit)
-            unrelated_write(lab, tty, other, submitted, view, with_session)
+            unrelated_write(lab, tty, other, submitted, view, gate)
             assert view.read_text() == edit
-            tty.keys("Escape")
-            tty.wait(draft, also=("待你验收 1",), absent=("验收页已失效", "本机试用目录", "重新核对验收"))
-            tty.keys("F6")
-            tty.wait("待批目录交付单")
+            if not gate:
+                tty.keys("Escape")
+                tty.wait(draft, also=("待你验收 1",), absent=("验收页已失效", "本机试用目录", "重新核对验收"))
+                tty.keys("F6")
+                tty.wait("待批目录交付单")
+            # With a session the restored review itself must be actionable.
             tty.keys("d")
             tty.wait("立即交付", also=("已验收版本",))
             tty.keys("y")
@@ -148,6 +178,9 @@ def exercise(lab, with_session=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--with-session", action="store_true")
-    with TemporaryDirectory(prefix="mpa-home-trial-") as tmp:
-        exercise(Lab(Path(tmp)), parser.parse_args().with_session)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--with-session", dest="cases", action="store_const", const=(True,))
+    mode.add_argument("--without-session", dest="cases", action="store_const", const=(False,))
+    for with_session in parser.parse_args().cases or (False, True):
+        with TemporaryDirectory(prefix="mpa-home-trial-") as tmp:
+            exercise(Lab(Path(tmp)), with_session)
