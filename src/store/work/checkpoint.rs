@@ -5,6 +5,15 @@ use crate::snapshot::Snapshot;
 use crate::store::dispatch::{self, Observation};
 
 pub(super) fn eligible(db: &Connection, run: &str, actor: &str) -> Result<Value> {
+    // Writer 63 would recover an unfinished operation without requiring
+    // the authenticated interaction receipt. Check the committed fence
+    // inside both the reservation and the publication transactions.
+    let writer: i64 = db.query_row("SELECT min_writer FROM mpa_format WHERE slot=1", [], |r| {
+        r.get(0)
+    })?;
+    if writer < database::RETRY_WRITER {
+        return conflict("checkpoint_upgrade_required");
+    }
     let (p, b, id, env) = interaction::assignment(db, run, actor)?;
     let o = &b.orders[b.index(&id)?];
     if p.status != "active"

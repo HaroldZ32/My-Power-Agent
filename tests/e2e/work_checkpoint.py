@@ -1,6 +1,9 @@
 """Real Pi, local protocol fixture. A draft never commits a work result."""
+import argparse
 from contextlib import closing, ExitStack
+import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -24,7 +27,32 @@ def receipt(turn):
     return json.loads(turn)
 
 
-def collect_unpinned(lab, first, second):
+def reject_old_recovery(db, binary):
+    # The old daemon gets a separate mailbox, never the running lab.
+    with tempfile.TemporaryDirectory(prefix="draft-fence-") as temp:
+        root = Path(temp)
+        state, memory, data = [root / name for name in ("state", "memory", "data")]
+        for entry in (state, memory, data):
+            entry.mkdir(mode=0o700)
+        with closing(sqlite3.connect(state / "mailbox.sqlite3")) as copy:
+            db.backup(copy)
+
+        def snapshot():
+            return {f.name: hashlib.sha256(f.read_bytes()).digest()
+                    for f in state.glob("mailbox.sqlite3*")}
+
+        before = snapshot()
+        for action in ("storage-migrate", "serve"):
+            result = subprocess.run([binary, "--state-dir", state, action], cwd=root,
+                                    env=dict(PATH=os.environ["PATH"], HOME=temp, MPA_DATA_DIR=str(data),
+                                             AGENT_MEMORY_DIR=str(memory), MPA_HOST_MODE="off"),
+                                    capture_output=True, timeout=5, text=True)
+            assert result.returncode and "unsupported_storage_format" in result.stderr, action
+            assert before == snapshot(), action
+        print("Writer 63 refused both migration and recovery with pending bytes", flush=True)
+
+
+def collect_unpinned(lab, first, second, previous):
     def snapshots(action, **kw):
         return lab.api("snapshots", project="a", action=action, **kw)
 
@@ -45,6 +73,9 @@ def collect_unpinned(lab, first, second):
             db.execute("""INSERT INTO snapshot_operations
                 SELECT ?,uid,?,input,json_set(intent,'$.id',?),'writing',updated_ms
                 FROM snapshot_operations WHERE id=?""", (orphan, nonce(), orphan, first))
+        assert db.execute("SELECT min_writer FROM mpa_format WHERE slot=1").fetchone()[0] >= 64
+        if previous:
+            reject_old_recovery(db, previous)
         assert orphan in snapshots("reconcile")["completed"]
         assert db.execute("SELECT state FROM snapshot_operations WHERE id=?", (orphan,)).fetchone() == ("quarantined",)
         assert not db.execute("SELECT 1 FROM snapshots WHERE id=?", (orphan,)).fetchone()
@@ -59,7 +90,7 @@ def collect_unpinned(lab, first, second):
         assert ref + first not in refs and ref + orphan not in refs and ref + second in refs
 
 
-def exercise():
+def exercise(previous=None):
     with tempfile.TemporaryDirectory(prefix="draft-") as folder, ExitStack() as stack:
         lab = Lab(Path(folder))
         lead = lab.account(stack, "lead", "8191", "pi")
@@ -93,7 +124,7 @@ def exercise():
                 return "project_work", dict(action="checkpoint", request_id="second")
             if n == 6:
                 second = receipt(turns[-1])["file_checkpoint"]
-                collect_unpinned(lab, api.file["draft"], second["draft"])
+                collect_unpinned(lab, api.file["draft"], second["draft"], previous)
                 return "write", dict(path=path, content=draft)
             if n == 7:
                 return "project_work", dict(action="checkpoint", request_id="again")
@@ -150,4 +181,7 @@ def exercise():
 
 
 if __name__ == "__main__":
-    exercise()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--writer-63", type=Path, help="previous agent-channel executable")
+    writer = parser.parse_args().writer_63
+    exercise(writer.resolve(strict=True) if writer else None)
