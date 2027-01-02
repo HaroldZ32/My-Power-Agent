@@ -164,7 +164,7 @@ pub(in crate::store::work) fn owner(
                     id,
                     uid,
                     required.step_id,
-                    required.step_version,
+                    i64::try_from(required.step_version).map_err(|_| unavailable())?,
                     hash,
                     request.to_string(),
                     now,
@@ -206,7 +206,12 @@ pub(in crate::store::work) fn select(
         FROM joint_member_grants g JOIN project_instances i ON i.uid=g.consumer
         WHERE i.project=? AND g.step=? AND g.step_version=? AND g.run IS NULL
         AND g.revoked_ms IS NULL AND g.expires_ms>?",
-            params![p.name, step.id, step.version, now_ms()],
+            params![
+                p.name,
+                step.id,
+                i64::try_from(step.version).map_err(|_| unavailable())?,
+                now_ms()
+            ],
             |row| Ok((row.get(0)?, stored_json(row.get(1)?)?, row.get(2)?)),
         )
         .optional()?;
@@ -265,7 +270,11 @@ impl Grant {
                         pin: Pin {
                             uid: row.get(1)?,
                             step: row.get(2)?,
-                            version: row.get(3)?,
+                            version: {
+                                let v = row.get::<_, i64>(3)?;
+                                u64::try_from(v)
+                                    .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(3, v))?
+                            },
                             actor: actor.into(),
                             run: run.into(),
                         },
@@ -308,6 +317,10 @@ impl Grant {
     }
 
     fn verify_runtime(&self, db: &Connection) -> Result<()> {
+        let version = i64::try_from(self.pin.version)
+            .ok()
+            .and_then(|v| v.checked_add(1))
+            .ok_or_else(unavailable)?;
         if !db.prepare_cached("SELECT 1 FROM work_runs w
               JOIN run_environments e ON e.run=w.id
               JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
@@ -318,7 +331,7 @@ impl Grant {
               AND length(e.mcp_protocol)>0 AND length(e.claim->>'requested_model')>0
               AND e.session->>'model'=e.claim->>'requested_model'
               AND (e.claim->>'requested_effort' IS NULL OR e.session->>'effort'=e.claim->>'requested_effort')")?
-              .exists(params![self.pin.run,self.pin.actor,self.pin.step,self.pin.uid,self.pin.version.checked_add(1)])? {
+              .exists(params![self.pin.run,self.pin.actor,self.pin.step,self.pin.uid,version])? {
             return Err(unavailable());
         }
         Ok(())
