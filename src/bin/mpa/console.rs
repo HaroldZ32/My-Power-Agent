@@ -108,6 +108,7 @@ enum Op {
     ReleaseOrder,
     Accept,
     AcceptText,
+    CopyText,
     Promote,
     Rework,
     Retry,
@@ -190,6 +191,7 @@ impl Op {
             Self::SampleAccept | Self::Accept | Self::AcceptText => {
                 tr("Accept delivery", "验收通过")
             }
+            Self::CopyText => tr("Copy submitted text", "复制交付原文"),
             Self::Promote => tr("Approve project version", "验收为正式版本"),
             Self::SampleReturn | Self::Rework => tr("Request changes", "退回修改"),
             Self::Help => tr("Your role · Agent 0", "我的角色 · 0 号"),
@@ -805,6 +807,13 @@ impl App {
                     self.popup_scroll = 0;
                     dialog = Dialog::Write(Op::Accept, Editor::default());
                 }
+                (Dialog::Confirm(Op::AcceptText, value), Char('c' | 'C'))
+                    if (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
+                {
+                    let shown = value.clone();
+                    self.dialog = Some(dialog);
+                    return Some((Op::CopyText, shown));
+                }
                 (
                     Dialog::Confirm(Op::Personal(personal::Operation::AcceptReady), value),
                     Char('t' | 'T'),
@@ -1104,6 +1113,7 @@ impl App {
                 let receipt = edit(&client, &name, board, request.clone()).await?;
                 text_acceptance::check_receipt(&request, &receipt)?;
             }
+            Op::CopyText => return self.copy_text(&client, &value).await,
             Op::Accept | Op::Rework | Op::Answer => {
                 let cmd = match op {
                     Op::Accept => "accept",
