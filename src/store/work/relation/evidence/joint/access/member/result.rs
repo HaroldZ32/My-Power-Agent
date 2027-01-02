@@ -28,6 +28,41 @@ fn core(reply: &Value) -> Result<Value> {
     Ok(actual)
 }
 
+fn submission(reply: &Value, receipt: &Value) -> Result<Value> {
+    let submitted = core(reply)?;
+    if receipt["state"] != "observed"
+        || submitted["verification_ref"] != receipt["verification_ref"]
+        || submitted["passed"] != receipt["matches"]
+    {
+        return Err(unavailable());
+    }
+    Ok(submitted)
+}
+
+// Reconstruct the whole delivery again when the Leader opens it. The
+// observation (including individual mismatches) and evidence cannot be
+// exchanged for a different comparison with the same aggregate outcome.
+pub(super) fn delivery(
+    db: &Connection,
+    g: &Grant,
+    proof: &proof::Proof,
+    receipt: &Value,
+    parent: &Value,
+) -> Result<Value> {
+    proof.sealed(db, &proof.result)?;
+    let submitted = submission(&proof.result, receipt)?;
+    let row = &proof.row;
+    let claim = &row["claim"];
+    Ok(
+        json!({"run":g.pin.run,"actor":g.pin.actor,"order_id":g.pin.step,
+        "claim_version":claim["order_version"],"input":claim["input"],"output":row["output"],
+        "root":row["seal"]["root"],"seal_digest":sha256_hex(&row["seal"].to_string()),
+        "verification_ref":receipt["verification_ref"],"matches":receipt["matches"],
+        "observation_digest":sha256_hex(&json!(g.prior).to_string()),
+        "result_digest":sha256_hex(&submitted.to_string()),"parent":parent}),
+    )
+}
+
 pub(in crate::store::work) fn validate(
     db: &Connection,
     project: &ProjectRecord,
@@ -35,64 +70,40 @@ pub(in crate::store::work) fn validate(
     id: &str,
     completion: Completion<'_>,
     reply: &Value,
-) -> Result<()> {
+) -> Result<bool> {
     if reply["action"] != "submit" {
         if reply.get("verification_ref").is_some() {
             return Err(unavailable());
         }
-        return Ok(());
+        return Ok(false);
     }
     let run = completion.run();
     let Some(g) = Grant::load(db, run, actor)? else {
         if reply.get("verification_ref").is_some() {
             return Err(unavailable());
         }
-        return Ok(());
+        return Ok(false);
     };
-    let submitted = core(reply)?;
-    let observation = g.prior.as_ref().ok_or_else(unavailable)?;
-    let receipt = &observation["receipt"];
-    if project.snapshot_id.is_none()
-        || id != g.pin.step
-        || receipt["state"] != "observed"
-        || submitted["verification_ref"] != receipt["verification_ref"]
-        || submitted["passed"] != receipt["matches"]
-    {
+    if project.snapshot_id.is_none() || id != g.pin.step || g.delivery.is_some() {
         return Err(unavailable());
     }
-    g.verify_runtime(db)?;
-    g.current(db, &project.name)?;
+    let (_, board) = active(db, &g.pin.uid)?;
+    let proof = proof::member(db, &board, &g.pin, completion.into())?;
+    let receipt = g.observed(db, &project.name, &proof)?;
+    submission(reply, &receipt)?;
     if let Completion::Final(_) = completion {
-        let decision = interaction::decision(db, run)?;
-        let row = runs::inspect(db, &g.pin.uid, run)?;
-        if decision["confirmed"] != true
-            || decision["seal"] != sha256_hex(&row["seal"].to_string())
-            || core(&decision["result"])? != submitted
-        {
+        if proof.result != *reply {
             return Err(unavailable());
         }
-        let claim = &row["claim"];
-        let input = snapshots::record(db, &g.pin.uid, field(claim, "input")?)?;
-        if row["phase"] != "captured"
-            || row["output"] != reply["snapshot_id"]
-            || !row["artifact"].is_null()
-            || !reply["artifact_id"].is_null()
-            || claim["write_paths"] != json!([])
-            || row["seal"]["paths"] != json!([])
-            || row["seal"]["root"] != input.root
-            || claim["order_id"] != id
-        {
-            return Err(unavailable());
-        }
-        let delivery = json!({"run":run,"actor":actor,"order_id":id,"claim_version":claim["order_version"],
-            "input":claim["input"],"output":row["output"],"root":input.root,
-            "verification_ref":receipt["verification_ref"],"matches":receipt["matches"],
-            "result_digest":sha256_hex(&submitted.to_string())});
+        let parent = review::freeze(&board, &g)?;
+        let delivery = delivery(db, &g, &proof, &receipt, &parent)?;
         if db.execute("UPDATE joint_member_grants SET delivery=? WHERE id=? AND run=?
             AND observation IS NOT NULL AND delivery IS NULL AND revoked_ms IS NULL AND expires_ms>?",
             params![delivery.to_string(),g.id,run,now_ms()])?!=1 {
             return Err(unavailable());
         }
     }
-    Ok(())
+    // Keep the untrusted evidence on the sealed Run only. The caller
+    // suppresses the ordinary board copy for this exact submission.
+    Ok(true)
 }

@@ -3,7 +3,9 @@
 //! flags. A local comparison never enters the grant ledger.
 use super::*;
 
+mod proof;
 pub(in crate::store::work) mod result;
+pub(in crate::store::work) mod review;
 
 #[cfg(test)]
 thread_local! {static TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };}
@@ -39,10 +41,14 @@ pub(in crate::store::work) struct Pin {
     version: u64,
     run: String,
     actor: String,
+    inspection: Option<review::Inspection>,
 }
 
 impl Pin {
     pub(in crate::store::work) fn bind(&self, uid: &str, b: &mut Board) -> Result<()> {
+        if let Some(inspection) = &self.inspection {
+            return inspection.bind(self, uid, b);
+        }
         let i = b.index(&self.step)?;
         let o = &mut b.orders[i];
         if self.uid != uid
@@ -85,6 +91,16 @@ fn check_scope(db: &Connection, project: &str, uid: &str) -> Result<()> {
     Ok(())
 }
 
+fn runtime(b: &Board, id: &str) -> Result<Value> {
+    let seat = b.seats.get(id).ok_or_else(unavailable)?;
+    let model = seat
+        .model
+        .as_deref()
+        .and_then(crate::orchestrator::environment::model)
+        .ok_or_else(unavailable)?;
+    Ok(json!({"harness":seat.harness,"model":model,"effort":seat.effort}))
+}
+
 pub(in crate::store::work) fn owner(
     db: &Connection,
     project: &str,
@@ -120,13 +136,19 @@ pub(in crate::store::work) fn owner(
     let (effect, _) = parse(&r)?;
     let required = effect.required_verifier.as_ref().ok_or_else(unavailable)?;
     let (p, b) = active(db, uid)?;
-    let model = b.seats.get(&required.member).ok_or_else(unavailable)?;
-    if p.snapshot_id.is_none() || model.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
+    let member = runtime(&b, &required.member)?;
+    if effect.review_by_leader == Some(true) {
+        let leader = runtime(&b, &required.leader)?;
+        if preview {
+            observed["review_scope"] = json!({"leader":required.leader,"runtime":leader,
+                "disclosure":["index","matches"],"acceptance":"explicit_child_review"});
+        }
+    }
+    if p.snapshot_id.is_none() {
         return Err(unavailable());
     }
     if preview {
-        observed["runtime"] =
-            json!({"harness":model.harness,"model":model.model,"effort":model.effort});
+        observed["runtime"] = member;
         observed["disclosure"] = json!(["index", "matches"]);
         observed["authority"] = json!("one_read_only_member_run");
         return Ok(observed);
@@ -253,13 +275,15 @@ struct Grant {
     request: Value,
     hash: String,
     prior: Option<Value>,
+    delivery: Option<Value>,
 }
 
 impl Grant {
     fn load(db: &Connection, run: &str, actor: &str) -> Result<Option<Self>> {
         db.query_row(
             "SELECT id,consumer,step,step_version,request,authorization_digest,observation,
-             revoked_ms IS NULL AND expires_ms>?
+             revoked_ms IS NULL AND expires_ms>? AND expires_ms IS request->>'expires_ms'
+             AND review IS NULL,delivery
              FROM joint_member_grants WHERE run=?",
             params![now_ms(), run],
             |row| {
@@ -277,11 +301,16 @@ impl Grant {
                             },
                             actor: actor.into(),
                             run: run.into(),
+                            inspection: None,
                         },
                         request: stored_json(row.get(4)?)?,
                         hash: row.get(5)?,
                         prior: row
                             .get::<_, Option<String>>(6)?
+                            .map(stored_json)
+                            .transpose()?,
+                        delivery: row
+                            .get::<_, Option<String>>(8)?
                             .map(stored_json)
                             .transpose()?,
                     },
@@ -316,25 +345,51 @@ impl Grant {
         Ok(plans)
     }
 
-    fn verify_runtime(&self, db: &Connection) -> Result<()> {
-        let version = i64::try_from(self.pin.version)
-            .ok()
-            .and_then(|v| v.checked_add(1))
+    // Recompute the ordered flags from the original observations, including
+    // at submission and review. Never project fields from stored JSON directly.
+    fn receipt(&self, group: &Value, data: &Value, runtime_digest: &str) -> Result<Value> {
+        only(
+            data,
+            &["permit_id", "authorization_digest", "observed_digests"],
+        )?;
+        let actual = data["observed_digests"]
+            .as_array()
             .ok_or_else(unavailable)?;
-        if !db.prepare_cached("SELECT 1 FROM work_runs w
-              JOIN run_environments e ON e.run=w.id
-              JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
-              JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
-              WHERE w.id=? AND w.owner=? AND w.order_id=? AND i.uid=?
-              AND e.claim->>'order_version'=? AND e.claim->>'meeting' IS NULL
-              AND json_type(e.host,'$.compatible')='true' AND length(e.host->>'version')>0
-              AND length(e.mcp_protocol)>0 AND length(e.claim->>'requested_model')>0
-              AND e.session->>'model'=e.claim->>'requested_model'
-              AND (e.claim->>'requested_effort' IS NULL OR e.session->>'effort'=e.claim->>'requested_effort')")?
-              .exists(params![self.pin.run,self.pin.actor,self.pin.step,self.pin.uid,version])? {
+        let plans = group["plans"].as_array().ok_or_else(unavailable)?;
+        if data["permit_id"] != self.id
+            || data["authorization_digest"] != self.hash
+            || actual.len() != plans.len()
+            || !actual
+                .iter()
+                .all(|d| d.as_str().is_some_and(|v| tree::is_hex(v, 64)))
+        {
             return Err(unavailable());
         }
-        Ok(())
+        let checks:Vec<_>=actual.iter().zip(plans).enumerate()
+            .map(|(index,(digest,plan))|json!({"index":index,"matches":*digest==plan["expected_digest"]})).collect();
+        let token = match &self.prior {
+            Some(prior) => field(&prior["receipt"], "verification_ref")?.to_owned(),
+            None => mint_random_hex(16)?,
+        };
+        let receipt = json!({"state":"observed","verification_ref":token,
+            "matches":checks.iter().all(|x|x["matches"]==true),"checks":checks,
+            "reviewed":false,"accepted":false});
+        if !tree::is_hex(&token, 32)
+            || self.prior.as_ref().is_some_and(|prior| {
+                prior["data"] != *data
+                    || prior["receipt"] != receipt
+                    || prior["runtime_digest"] != runtime_digest
+            })
+            || positive(group, "expires_ms")? <= now_ms()
+        {
+            return Err(unavailable());
+        }
+        Ok(receipt)
+    }
+
+    fn observed(&self, db: &Connection, project: &str, proof: &proof::Proof) -> Result<Value> {
+        let data = &self.prior.as_ref().ok_or_else(unavailable)?["data"];
+        self.receipt(&self.current(db, project)?, data, &proof.digest)
     }
 }
 
@@ -347,64 +402,34 @@ pub(in crate::store::work) fn inspect(
     if !enabled() || db.is_autocommit() {
         return Err(unavailable());
     }
-    let (project, _, id, _) = interaction::assignment(db, run, actor).map_err(hidden)?;
+    let (project, board, id, _) = interaction::assignment(db, run, actor).map_err(hidden)?;
     let g = Grant::load(db, run, actor)?.ok_or_else(unavailable)?;
     if project.snapshot_id.is_none()
         || id != g.pin.step
+        || g.delivery.is_some()
         || db
             .prepare_cached("SELECT 1 FROM work_interactions WHERE run=? AND kind='confirm'")?
             .exists([run])?
     {
         return Err(unavailable());
     }
-    g.verify_runtime(db)?;
+    let runtime = proof::member(db, &board, &g.pin, proof::Phase::Prepared)?;
     let group = g.current(db, &project.name)?;
     let Some(data) = observed else {
         return Ok(group);
     };
-    only(
-        data,
-        &["permit_id", "authorization_digest", "observed_digests"],
-    )?;
-    let actual = data["observed_digests"]
-        .as_array()
-        .ok_or_else(unavailable)?;
-    let plans = group["plans"].as_array().ok_or_else(unavailable)?;
-    if data["permit_id"] != g.id
-        || data["authorization_digest"] != g.hash
-        || actual.len() != plans.len()
-        || !actual
-            .iter()
-            .all(|d| d.as_str().is_some_and(|v| tree::is_hex(v, 64)))
-    {
-        return Err(unavailable());
-    }
-    let checks:Vec<_>=actual.iter().zip(plans).enumerate()
-        .map(|(index,(digest,plan))|json!({"index":index,"matches":*digest==plan["expected_digest"]})).collect();
-    let token = match &g.prior {
-        Some(prior) if prior["data"] == *data => {
-            field(&prior["receipt"], "verification_ref")?.to_owned()
-        }
-        Some(_) => return Err(unavailable()),
-        None => mint_random_hex(16)?,
-    };
-    let receipt = json!({"state":"observed","verification_ref":token,
-        "matches":checks.iter().all(|x|x["matches"]==true),"checks":checks,
-        "reviewed":false,"accepted":false});
-    if let Some(prior) = g.prior {
-        if prior["receipt"] != receipt || positive(&group, "expires_ms")? <= now_ms() {
-            return Err(unavailable());
-        }
-    } else if db.execute(
-        "UPDATE joint_member_grants SET observation=? WHERE id=? AND run=? AND
+    let receipt = g.receipt(&group, data, &runtime.digest)?;
+    if g.prior.is_none()
+        && db.execute(
+            "UPDATE joint_member_grants SET observation=? WHERE id=? AND run=? AND
         observation IS NULL AND revoked_ms IS NULL AND expires_ms>?",
-        params![
-            json!({"data":data,"receipt":receipt}).to_string(),
-            g.id,
-            run,
-            now_ms()
-        ],
-    )? != 1
+            params![
+                json!({"data":data,"receipt":receipt,"runtime_digest":runtime.digest}).to_string(),
+                g.id,
+                run,
+                now_ms()
+            ],
+        )? != 1
     {
         return Err(unavailable());
     }

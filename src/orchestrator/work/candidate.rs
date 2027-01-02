@@ -272,11 +272,11 @@ impl ControlPlaneHandle {
     pub(super) async fn inspect_candidate(&self, job: &Value, r: &Value) -> Result<Value, String> {
         // Reader authorization and revalidation may both inspect a file.
         // Only a completed authorized answer advances that parent attempt.
-        Ok(self.open_candidate(job, r).await?.0)
+        Ok(self.open_candidate(job, r, false).await?.0)
     }
 
     pub(super) async fn read_candidate(&self, job: &Value, r: &Value) -> Result<Value, String> {
-        let (result, checkpoint) = self.open_candidate(job, r).await?;
+        let (result, checkpoint) = self.open_candidate(job, r, true).await?;
         if let Some(key) = checkpoint {
             let run = job["run"].as_str().ok_or("missing_run")?;
             self.observe_attempt(run, super::AttemptUpdate::Evidence(key))
@@ -289,6 +289,7 @@ impl ControlPlaneHandle {
         &self,
         job: &Value,
         r: &Value,
+        direct: bool,
     ) -> Result<(Value, Option<String>), String> {
         if r.as_object().is_none_or(|m| {
             m.keys().any(|k| {
@@ -321,6 +322,7 @@ impl ControlPlaneHandle {
             run: job["run"].as_str().unwrap_or_default().into(),
             actor: job["owner"].as_str().unwrap_or_default().into(),
             order: order.clone(),
+            direct,
             opened,
         };
         let view = self
@@ -335,6 +337,16 @@ impl ControlPlaneHandle {
             .work(inspect(Some(view)))
             .await
             .map_err(|e| e.code().to_owned())?;
+        if result.get("joint_review").is_some() {
+            if !direct || !result["review_ref"].is_string() {
+                return Err("stale_child_review".into());
+            }
+            result["review_instructions"] = json!(concat!(
+                "Review the authorized comparison by input index. It does not accept or publish another project. ",
+                "Only when matches is true and the comparison meets the assignment, put this review_ref on the child's accept action. ",
+                "For a failed comparison do not accept. Report the gap or request rework. Keep the checks private."
+            ));
+        }
         result["data"] = data;
         Ok((result, checkpoint))
     }

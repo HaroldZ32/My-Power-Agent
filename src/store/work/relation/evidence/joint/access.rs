@@ -86,6 +86,8 @@ struct Effect {
     inputs: Vec<Input>,
     #[serde(skip_serializing_if = "Option::is_none")]
     required_verifier: Option<RequiredVerifier>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_by_leader: Option<bool>,
 }
 
 fn malformed() -> Error {
@@ -189,8 +191,15 @@ fn authorize(
         if effect.required_verifier.is_none() {
             return Err(unavailable());
         }
-        "member_digest_comparison"
+        match effect.review_by_leader {
+            Some(true) => "member_digest_comparison_and_leader_review",
+            Some(false) => return Err(malformed()),
+            None => "member_digest_comparison",
+        }
     } else {
+        if effect.review_by_leader.is_some() {
+            return Err(malformed());
+        }
         "local_digest_comparison"
     };
     let scope = match &effect.required_verifier {

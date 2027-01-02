@@ -40,6 +40,49 @@ pub(super) fn validate(
     Ok(())
 }
 
+pub(super) fn validate_joint(
+    db: &Connection,
+    p: &ProjectRecord,
+    run: &str,
+    o: &Order,
+    supplied: &Value,
+    digest: &str,
+) -> Result<()> {
+    if digest.is_empty()
+        || !supplied
+            .as_str()
+            .is_some_and(|s| crate::snapshot::tree::is_hex(s, 32))
+        || receipt(db, &p.name, run, o)?
+            .is_none_or(|r| r["review_ref"] != *supplied || r["joint_digest"] != digest)
+    {
+        return conflict("stale_child_review");
+    }
+    Ok(())
+}
+
+fn record_open(
+    db: &Connection,
+    project: &str,
+    run: &str,
+    o: &Order,
+    digest: Option<&str>,
+) -> Result<Value> {
+    if let Some(saved) = receipt(db, project, run, o)? {
+        // A prior ordinary inspection cannot acquire new authority on replay.
+        if saved.get("joint_digest") != digest.map(Value::from).as_ref() {
+            return conflict("stale_child_review");
+        }
+        return Ok(saved);
+    }
+    let (key, input) = reference(run, o);
+    let mut response = json!({"review_ref":mint_random_hex(16)?,"observed_ms":now_ms()});
+    if let Some(digest) = digest {
+        response["joint_digest"] = json!(digest);
+    }
+    log(db, project, "inspection", &key, &input, &response)?;
+    Ok(response)
+}
+
 fn delivery_baseline(
     db: &Connection,
     project: &str,
@@ -104,6 +147,7 @@ pub(super) fn inspect(
     run: &str,
     actor: &str,
     order: Option<&str>,
+    direct: bool,
     opened: Option<&Value>,
 ) -> Result<ControlOutcome> {
     let tx = db.transaction()?;
@@ -136,6 +180,7 @@ pub(super) fn inspect(
     b.require_input(current)?;
     let snapshot = p.snapshot_id.is_some();
     let mut view = json!({"instance":claim["instance"],"mode":if snapshot{"snapshot"}else{"git"}});
+    let mut joint_digest = None;
     let child = match order {
         None => {
             view["order"] = json!(root);
@@ -198,6 +243,20 @@ pub(super) fn inspect(
                 .integration_check
                 .as_ref()
                 .or(child.git_check.as_ref()));
+            if let Some((projection, digest)) =
+                joint_member::review::open(&tx, &p, run, child, direct)?
+            {
+                if !direct || digest.is_empty() {
+                    return conflict("stale_child_review");
+                }
+                view["joint_review"] = projection;
+                // The two mailbox calls must also agree on facts omitted from
+                // the public projection. Only this internal round trip sees the pin.
+                view["_joint_open"] = json!(sha256_hex(
+                    &json!(["joint-open-v1", run, child.id, digest]).to_string()
+                ));
+                joint_digest = Some(digest);
+            }
             Some(child)
         }
     };
@@ -205,16 +264,10 @@ pub(super) fn inspect(
         if prior != &view {
             return conflict("stale_child_review");
         }
-        if let Some(o) = child {
-            let receipt = match receipt(&tx, &project, run, o)? {
-                Some(v) => v,
-                None => {
-                    let (key, input) = reference(run, o);
-                    let v = json!({"review_ref":mint_random_hex(16)?,"observed_ms":now_ms()});
-                    log(&tx, &project, "inspection", &key, &input, &v)?;
-                    v
-                }
-            };
+        // A reader's excerpt never proves the Leader opened a delivery.
+        if let Some(o) = child.filter(|_| direct) {
+            let receipt = record_open(&tx, &project, run, o, joint_digest.as_deref())?;
+            view.as_object_mut().unwrap().remove("_joint_open");
             view["review_ref"] = receipt["review_ref"].clone();
             view["observed_ms"] = receipt["observed_ms"].clone();
         }
@@ -408,4 +461,43 @@ pub(super) fn reopened(
     }
     Ok(supplied.is_string()
         && receipt(db, &project, run, &observed)?.is_some_and(|v| v["review_ref"] == *supplied))
+}
+
+#[test]
+fn joint_inspection_binds_the_delivery_and_rejects_ordinary_receipts() -> Result<()> {
+    let mut store = Store::open(std::path::Path::new(":memory:"), 32, Default::default())?;
+    let (_, context, _manager) = assignment::joint::tests::managed_fixture(&mut store)?;
+    let tx = store.db.transaction()?;
+    let p = Store::query_project(&tx, "review")?.unwrap();
+    let b = Board::load(&tx, &p)?;
+    let mut child = b.orders[b.index(&context.step_id)?].clone();
+    child.state = "SUBMITTED".into();
+    child.delivery_run = Some(mint_random_hex(16)?);
+    let old = mint_random_hex(16)?;
+    let run = mint_random_hex(16)?;
+    let digest = mint_random_hex(32)?;
+    let changed = mint_random_hex(32)?;
+
+    let ordinary = record_open(&tx, &p.name, &old, &child, None)?;
+    let prior = &ordinary["review_ref"];
+    validate(&tx, &p, &old, &child, prior)?;
+    assert!(validate_joint(&tx, &p, &old, &child, prior, &digest).is_err());
+    assert!(record_open(&tx, &p.name, &old, &child, Some(&digest)).is_err());
+
+    let opened = record_open(&tx, &p.name, &run, &child, Some(&digest))?;
+    let reference = &opened["review_ref"];
+    validate(&tx, &p, &run, &child, reference)?;
+    validate_joint(&tx, &p, &run, &child, reference, &digest)?;
+    assert_eq!(
+        record_open(&tx, &p.name, &run, &child, Some(&digest))?,
+        opened
+    );
+    assert!(record_open(&tx, &p.name, &run, &child, Some(&changed)).is_err());
+    assert!(record_open(&tx, &p.name, &run, &child, None).is_err());
+    assert!(validate_joint(&tx, &p, &run, &child, prior, &digest).is_err());
+    assert!(validate_joint(&tx, &p, &old, &child, reference, &digest).is_err());
+    assert!(validate_joint(&tx, &p, &run, &child, reference, &changed).is_err());
+    child.version += 1;
+    assert!(validate_joint(&tx, &p, &run, &child, reference, &digest).is_err());
+    Ok(())
 }

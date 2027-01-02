@@ -230,6 +230,7 @@ pub enum WorkCommand {
         run: String,
         actor: String,
         order: Option<String>,
+        direct: bool,
         opened: Option<Value>,
     },
     Knowledge {
@@ -3357,12 +3358,14 @@ impl Store {
                 run,
                 actor,
                 order,
+                direct,
                 opened,
             } => inspection::inspect(
                 &mut self.db,
                 &run,
                 &actor,
                 order.as_deref(),
+                direct,
                 opened.as_ref(),
             ),
             WorkCommand::Knowledge {
@@ -3542,7 +3545,7 @@ impl Board {
         let index = self.index(id)?;
         self.require_input(&self.orders[index])?;
         admission::validate_reply(db, run, &self.orders[index], reply)?;
-        joint_member::result::validate(db, p, actor, id, completion, reply)?;
+        let joint_delivery = joint_member::result::validate(db, p, actor, id, completion, reply)?;
         if !self.dispatch.permits(&self.orders[index]) {
             return conflict("write_permission_changed");
         }
@@ -3593,6 +3596,7 @@ impl Board {
         if self.leader(actor) {
             questions::validate(db, p, self, id, run, reply)?;
             composition::validate_reviews(db, p, self, id, run, reply)?;
+            joint_member::review::validate(db, p, self, id, completion, reply)?;
             composition::single_review::review(db, p, self, index, reply)?;
         }
         if reply.get("actions").is_some_and(|a| !a.is_array()) {
@@ -3786,6 +3790,11 @@ impl Board {
         }
         r["id"] = json!(id);
         self.apply(p, actor, &r)?;
+        if joint_delivery {
+            // The member saw scoped outcomes. Keep the original evidence in
+            // the sealed run, out of shared boards and downstream handovers.
+            self.orders[index].result = None;
+        }
         resolution::review(db, p, self)?;
         if reply["actions"].as_array().is_some_and(|actions| {
             actions.iter().any(|a| {

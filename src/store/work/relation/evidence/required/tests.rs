@@ -284,6 +284,7 @@ fn required_input_expiry_is_checked_at_claim_use_staged_completion_and_signoff()
                             run: id.clone(),
                             actor: "8711".into(),
                             order: None,
+                            direct: true,
                             opened: None,
                         },
                         WorkCommand::Knowledge {

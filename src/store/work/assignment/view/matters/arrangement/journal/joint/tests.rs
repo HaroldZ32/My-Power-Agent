@@ -15,7 +15,11 @@ fn key() -> String {
     mint_random_hex(16).unwrap()
 }
 
-fn intake(s: &mut Store, verifier_model: Option<&str>) -> Result<(Value, Vec<Value>)> {
+fn intake(
+    s: &mut Store,
+    verifier_model: Option<&str>,
+    leader_model: Option<&str>,
+) -> Result<(Value, Vec<Value>)> {
     s.secretary(&json!({"action":"profile","role":"secretary","version":0,
         "profile":{"harness":"pi","model":"fixture/bench"}}))?;
     s.secretary(&json!({"action":"profile","role":"manager","version":1,
@@ -39,10 +43,8 @@ fn intake(s: &mut Store, verifier_model: Option<&str>) -> Result<(Value, Vec<Val
             leader: Some(leader.into()),
             ..Default::default()
         };
-        for id in [leader, member] {
-            let model = verifier_model
-                .filter(|_| name == "review" && id == member)
-                .map(str::to_owned);
+        for (id, model) in [(leader, leader_model), (member, verifier_model)] {
+            let model = model.filter(|_| name == "review").map(str::to_owned);
             board.seats.insert(id.into(), Seat::native("codex", model));
             board.appointments.insert(id.into(), key());
         }
@@ -81,7 +83,7 @@ fn intake(s: &mut Store, verifier_model: Option<&str>) -> Result<(Value, Vec<Val
 }
 
 pub(in crate::store::work) fn issue(s: &mut Store) -> Result<Value> {
-    let (t, items) = intake(s, None)?;
+    let (t, items) = intake(s, None, None)?;
     let mut members = Vec::new();
     for item in items {
         let a = s
@@ -300,17 +302,18 @@ fn candidates(tx: &Transaction<'_>, request: &Value, expires: i64) -> Result<Con
 pub(in crate::store::work) fn managed_fixture(
     s: &mut Store,
 ) -> Result<(Value, Context, impl Drop)> {
-    managed_fixture_with_model(s, None)
+    managed_fixture_with_model(s, None, None)
 }
 
-// Configure the actual verifier seat before issuance and both adoptions.
+// Configure both verifier seats before issuance and both adoptions.
 // Editing a live seat afterwards would invalidate the approved step.
 pub(in crate::store::work) fn managed_fixture_with_model(
     s: &mut Store,
     verifier_model: Option<&str>,
+    leader_model: Option<&str>,
 ) -> Result<(Value, Context, impl Drop)> {
     let guard = test_enabled(true);
-    let (turn, items) = intake(s, verifier_model)?;
+    let (turn, items) = intake(s, verifier_model, leader_model)?;
     let members: Vec<_> = items
         .iter()
         .map(|item| json!({"item":item["item"],"required":true,"deliverable":key()}))
