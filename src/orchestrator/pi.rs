@@ -20,6 +20,7 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::time::Instant;
 
 const CAPTAIN_EXCLUDE_TOOLS_CSV: &str = "read,write,edit,bash,powershell,grep,find,ls,codemode,tool_search,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource,mcp__agent_channel_exec__*,mcp__agent-channel-exec__*";
 const MEMBER_READ_ONLY_EXCLUDE: &str =
@@ -74,8 +75,68 @@ struct RpcSessionHandle {
     waiter_task: tokio::task::JoinHandle<()>,
 }
 
+/// Only the prompt sender can register a session. Neither incoming frames
+/// nor their timestamps can create a live session or revive a closed one.
+#[derive(Default)]
+struct ModelActivity(std::sync::Mutex<HashMap<String, Option<Instant>>>);
+
+impl ModelActivity {
+    fn begin(&self, session: &str) {
+        self.0.lock().unwrap().insert(session.to_owned(), None);
+    }
+
+    fn observe(&self, session: &str) {
+        if let Some(last) = self.0.lock().unwrap().get_mut(session) {
+            *last = Some(Instant::now());
+        }
+    }
+
+    fn sdk_update(&self, frame: &Value) {
+        if frame["type"] == "event"
+            && frame["event"] == "model_activity"
+            && frame.as_object().is_some_and(|m| m.len() == 3)
+        {
+            if let Some(id) = frame["session_id"].as_str() {
+                self.observe(id);
+            }
+        }
+    }
+
+    fn rpc_update(&self, session: &str, frame: &Value) {
+        // Pi's RPC serializer validates the assistant role and omits message.
+        // The pipe belongs to this session. Ignore contradictory IDs or roles.
+        let event = &frame["assistantMessageEvent"];
+        if frame["type"] == "message_update"
+            && frame
+                .get("message")
+                .is_none_or(|m| m["role"] == "assistant")
+            && frame.get("session_id").is_none_or(|id| id == session)
+            && matches!(
+                event["type"].as_str(),
+                Some("text_delta" | "thinking_delta" | "toolcall_delta")
+            )
+            && event["delta"].as_str().is_some_and(|s| !s.is_empty())
+        {
+            self.observe(session);
+        }
+    }
+
+    fn end(&self, session: &str) {
+        self.0.lock().unwrap().remove(session);
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    fn last(&self, session: &str) -> Option<Instant> {
+        self.0.lock().ok()?.get(session).copied().flatten()
+    }
+}
+
 pub struct PiHost {
     interactions: super::host::native::Interactions,
+    activity: Arc<ModelActivity>,
     role: HostRole,
     events: broadcast::Sender<HostEvent>,
     alive: Arc<AtomicBool>,
@@ -142,6 +203,7 @@ impl PiHost {
             role,
             events: events.clone(),
             interactions: Default::default(),
+            activity: Default::default(),
             alive: Arc::new(AtomicBool::new(false)),
             intentional_stop: Arc::new(AtomicBool::new(false)),
             pid: Arc::new(StdRwLock::new(None)),
@@ -731,6 +793,7 @@ impl PiHost {
         let pending_reader = pending.clone();
         let sessions_ref = self.sessions.clone();
         let interactions = self.interactions.clone();
+        let activity = self.activity.clone();
         let ui_tx = stdin_tx.clone();
         let agent_dir_buf = agent_dir.to_path_buf();
         let reader_task = tokio::spawn(async move {
@@ -757,6 +820,7 @@ impl PiHost {
                         let ev_name = val["event"].as_str().unwrap_or("");
                         let sid = val["session_id"].as_str().unwrap_or("").to_owned();
                         match ev_name {
+                            "model_activity" => activity.sdk_update(&val),
                             "heartbeat" => {
                                 let ts = val["timestamp_ms"].as_i64().unwrap_or_else(now_ms);
                                 let _ = events.send(HostEvent::Heartbeat {
@@ -789,6 +853,7 @@ impl PiHost {
                                 });
                             }
                             "completed" => {
+                                activity.end(&sid);
                                 interactions.close(&sid);
                                 let output = val["output"].as_str().unwrap_or("").to_owned();
                                 let external_session_id =
@@ -806,6 +871,7 @@ impl PiHost {
                                 });
                             }
                             "failed" => {
+                                activity.end(&sid);
                                 interactions.close(&sid);
                                 let error = val["error"]
                                     .as_str()
@@ -824,6 +890,7 @@ impl PiHost {
                     _ => {}
                 }
             }
+            activity.clear();
             pending_reader.lock().await.clear();
         });
 
@@ -1331,6 +1398,7 @@ impl PiHost {
         let pending_reader = pending.clone();
         let cli_reply = stdin_tx.clone();
         let ext_for_reader = ext_session_id.clone();
+        let activity = self.activity.clone();
         let sessions_ref = self.sessions.clone();
         let agent_dir_buf = agent_dir.to_path_buf();
         let reader_task = tokio::spawn(async move {
@@ -1373,6 +1441,7 @@ impl PiHost {
                         });
                     }
                     Some("message_update") => {
+                        activity.rpc_update(&sid, &val);
                         let _ = events.send(HostEvent::Heartbeat {
                             session_id: sid.clone(),
                             timestamp_ms: now_ms(),
@@ -1426,6 +1495,7 @@ impl PiHost {
                         });
                     }
                     Some("agent_settled") => {
+                        activity.end(&sid);
                         let aborted = val["aborted"].as_bool().unwrap_or(false);
                         if aborted || last_stop_reason.as_deref() == Some("aborted") {
                             let _ = events.send(HostEvent::Failed {
@@ -1470,6 +1540,7 @@ impl PiHost {
                     _ => {}
                 }
             }
+            activity.end(&sid);
         });
 
         let rpc_sessions_ref = self.rpc_sessions.clone();
@@ -1501,7 +1572,8 @@ impl PiHost {
         }
 
         if !prompt.trim().is_empty() {
-            self.send_rpc_prompt(&stdin_tx, &pending, prompt).await?;
+            self.send_rpc_prompt(session_id, &stdin_tx, &pending, prompt)
+                .await?;
         }
 
         Ok(ext_session_id)
@@ -1509,6 +1581,7 @@ impl PiHost {
 
     async fn send_rpc_prompt(
         &self,
+        session_id: &str,
         stdin_tx: &mpsc::Sender<String>,
         pending: &AsyncMutex<HashMap<String, oneshot::Sender<Value>>>,
         prompt: &str,
@@ -1523,21 +1596,27 @@ impl PiHost {
         .to_string();
         let (tx, rx) = oneshot::channel();
         pending.lock().await.insert(req_id.clone(), tx);
+        self.activity.begin(session_id);
         if stdin_tx.send(line).await.is_err() {
+            self.activity.end(session_id);
             pending.lock().await.remove(&req_id);
             return Err(HostError::HostStopped("pi rpc stdin closed".into()));
         }
         match tokio::time::timeout(Duration::from_secs(10), rx).await {
             Ok(Ok(resp)) => {
                 if resp["success"].as_bool() == Some(false) {
+                    self.activity.end(session_id);
                     let msg = resp["error"].as_str().unwrap_or("pi rpc prompt error");
                     return Err(HostError::ExecutionFailed(msg.to_owned()));
                 }
                 Ok(())
             }
-            Ok(Err(_)) => Err(HostError::HostStopped(
-                "pi rpc closed while dispatching prompt".into(),
-            )),
+            Ok(Err(_)) => {
+                self.activity.end(session_id);
+                Err(HostError::HostStopped(
+                    "pi rpc closed while dispatching prompt".into(),
+                ))
+            }
             Err(_) => {
                 pending.lock().await.remove(&req_id);
                 Ok(())
@@ -1637,6 +1716,10 @@ impl HarnessHost for PiHost {
 
     fn runtime_probe(&self) -> Option<&super::environment::RunProbe> {
         Some(&self.probe)
+    }
+
+    fn last_model_activity(&self, session_id: &str) -> Option<Instant> {
+        self.activity.last(session_id)
     }
 
     fn capabilities(&self) -> HostCapabilities {
@@ -1770,6 +1853,7 @@ impl HarnessHost for PiHost {
                 // The bridge may have replaced the session even if verification fails.
                 // Keep persisted metadata for retry, but only route to a checked session.
                 self.sessions.lock().await.remove(&spec.session_id);
+                self.activity.end(&spec.session_id);
                 let resp = self
                     .send_mx_command(&stdin_tx, &pending, payload, Duration::from_secs(30))
                     .await?;
@@ -1947,6 +2031,7 @@ impl HarnessHost for PiHost {
                 // The bridge may have replaced the session even if verification fails.
                 // Keep persisted metadata for retry, but only route to a checked session.
                 self.sessions.lock().await.remove(session_id);
+                self.activity.end(session_id);
                 let resp = self
                     .send_mx_command(&stdin_tx, &pending, payload, Duration::from_secs(30))
                     .await?;
@@ -2000,7 +2085,8 @@ impl HarnessHost for PiHost {
             };
             if let Some((stdin_tx, pending, rpc_ext)) = existing_rpc {
                 if !prompt.trim().is_empty() {
-                    self.send_rpc_prompt(&stdin_tx, &pending, prompt).await?;
+                    self.send_rpc_prompt(session_id, &stdin_tx, &pending, prompt)
+                        .await?;
                 }
                 return Ok(SessionStartInfo {
                     session_id: session_id.to_owned(),
@@ -2098,8 +2184,10 @@ impl HarnessHost for PiHost {
                     "session_id": session_id,
                     "prompt": prompt,
                 });
+                self.activity.begin(session_id);
                 self.send_mx_command(&stdin_tx, &pending, payload, Duration::from_secs(10))
-                    .await?;
+                    .await
+                    .inspect_err(|_| self.activity.end(session_id))?;
                 return Ok(());
             }
 
@@ -2110,7 +2198,9 @@ impl HarnessHost for PiHost {
                     .map(|h| (h.stdin_tx.clone(), h.pending.clone()))
             };
             if let Some((stdin_tx, pending)) = rpc_entry {
-                return self.send_rpc_prompt(&stdin_tx, &pending, prompt).await;
+                return self
+                    .send_rpc_prompt(session_id, &stdin_tx, &pending, prompt)
+                    .await;
             }
 
             // Headless --mode json single-turn follow-up using resume_session
@@ -2121,6 +2211,7 @@ impl HarnessHost for PiHost {
 
     fn cancel_session<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, ()> {
         Box::pin(async move {
+            self.activity.end(session_id);
             self.interactions.close(session_id);
             let mode = self.mode.read().ok().and_then(|g| *g);
             if mode == Some(HostExecutionMode::Multiplexed) {
@@ -2160,6 +2251,7 @@ impl HarnessHost for PiHost {
     fn stop_host<'a>(&'a self) -> HostFuture<'a, ()> {
         Box::pin(async move {
             self.intentional_stop.store(true, Ordering::SeqCst);
+            self.activity.clear();
 
             let mx_opt = self.multiplexed.lock().await.take();
             if let Some(mx) = mx_opt {
@@ -2219,5 +2311,63 @@ impl HarnessHost for PiHost {
 
     fn pid(&self) -> Option<u32> {
         self.pid.read().ok().and_then(|g| *g)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn pi_model_activity_is_scoped_to_a_live_prompt_and_uses_local_time() {
+        let host = PiHost::new(HostRole::Captain);
+        let run = crate::store::mint_random_hex(12).unwrap();
+        let other = crate::store::mint_random_hex(12).unwrap();
+        let mut frame = json!({"type":"event","event":"model_activity","session_id":run});
+        host.activity.sdk_update(&frame);
+        assert_eq!(host.last_model_activity(&run), None);
+        host.activity.begin(&run);
+        host.activity.begin(&other);
+        host.activity.sdk_update(&frame);
+        let at = Instant::now();
+        assert_eq!(host.last_model_activity(&run), Some(at));
+        assert_eq!(host.last_model_activity(&other), None);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        frame["timestamp_ms"] = json!(i64::MAX);
+        host.activity.sdk_update(&frame);
+        frame["event"] = json!("heartbeat");
+        host.activity.sdk_update(&frame);
+        assert_eq!(host.last_model_activity(&run), Some(at));
+        host.activity.end(&run);
+        frame.as_object_mut().unwrap().remove("timestamp_ms");
+        frame["event"] = json!("model_activity");
+        host.activity.sdk_update(&frame);
+        assert_eq!(host.last_model_activity(&run), None);
+    }
+
+    #[test]
+    fn pi_rpc_model_activity_requires_an_assistant_delta_on_the_bound_pipe() {
+        let host = PiHost::new(HostRole::Captain);
+        let run = crate::store::mint_random_hex(12).unwrap();
+        let value = crate::store::mint_random_hex(12).unwrap();
+        let mut frame = json!({"type":"message_update","assistantMessageEvent":{"delta":value}});
+        for kind in ["thinking_delta", "text_delta", "toolcall_delta"] {
+            host.activity.begin(&run);
+            frame["assistantMessageEvent"]["type"] = json!(kind);
+            host.activity.rpc_update(&run, &frame);
+            assert!(host.last_model_activity(&run).is_some());
+        }
+        host.activity.begin(&run);
+        frame["session_id"] = json!(value);
+        host.activity.rpc_update(&run, &frame);
+        frame["session_id"] = json!(run);
+        frame["message"] = json!({"role":"user"});
+        host.activity.rpc_update(&run, &frame);
+        frame["message"]["role"] = json!("assistant");
+        frame["assistantMessageEvent"]["type"] = json!("thinking_start");
+        host.activity.rpc_update(&run, &frame);
+        frame["assistantMessageEvent"] = json!({"type":"thinking_delta","delta":""});
+        host.activity.rpc_update(&run, &frame);
+        assert_eq!(host.last_model_activity(&run), None);
     }
 }

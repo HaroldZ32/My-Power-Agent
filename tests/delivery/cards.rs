@@ -336,6 +336,12 @@ async fn assignment_private_admin_only_even_for_a_live_project_device() {
         for query in [
             json!({"action":"personal.matters"}),
             json!({"action":"personal.matter","assignment_ref":lookup,"operation_id":lookup,"revision":1}),
+            json!({"action":"personal.matter","assignment_ref":lookup,"operation_id":lookup,"revision":1,
+            "arrangement_preview":{"members":[
+                {"assignment_ref":lookup,"operation_id":lookup,"revision":1,"required":true},
+                {"assignment_ref":agent_channel::store::mint_random_hex(16).unwrap(),
+                    "operation_id":agent_channel::store::mint_random_hex(16).unwrap(),"revision":1,"required":false}
+            ]}}),
             json!({"action":"personal.notices"}),
             json!({"action":"personal.notice_ack","notice_id":lookup,"stage":"read"}),
         ] {

@@ -2,6 +2,266 @@
 // pauses only the old review. The member's second submission can still finish.
 use super::*;
 
+#[test]
+fn verified_resume_fences_old_drafts_to_one_checked_successor() {
+    for mode in [
+        "intact",
+        "changed",
+        "revision",
+        "missing_pin",
+        "empty_receipt",
+        "pending_receipt",
+        "requested_effort",
+        "requested_model",
+        "metadata",
+        "chain",
+        "revoked_after_start",
+    ] {
+        let p = TestProject::new();
+        let draft = agent_channel::store::mint_random_hex(12).unwrap();
+        p.assignment(&format!(r#"    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        return wait() if children else wait(create("code",write_paths=["src"]))
+    Path("src/data").write_text("{draft}")
+    saved=call("project_work",action="checkpoint",request_id="draft")
+    assert saved["status"]=="saved",saved
+    os._exit(7)"#));
+        let _daemon = p.start();
+        p.init("resume");
+        let board = p.until(|b| {
+            let child = &b["orders"][1];
+            child["reconciliation"].is_string()
+                || child["state"] == "FAILED"
+                || b["orders"][0]["state"] == "FAILED"
+        });
+        let child = &board["orders"][1];
+        assert_eq!(child["state"], "WAITING", "{board}");
+        let run = child["reconciliation"].as_str().unwrap();
+        let history = || p.work(json!({"action":"run.history","order_id":child["id"]}));
+        let reconcile = |current: &Value| {
+            let run = current["orders"][1]["reconciliation"].as_str().unwrap();
+            let request = json!({"action":"run.reconcile","expected_instance":current["instance"],
+                "version":current["version"],"id":child["id"],"run":run,"request_id":format!("checked-{run}"),
+                "no_effect":true,"note":run});
+            let decision = p.work(request.clone());
+            assert_eq!(decision["state"], "READY");
+            assert_eq!(decision, p.work(request));
+        };
+        let initial = history();
+        let first = &initial["items"][0];
+        assert_eq!(first["attempt"]["state"], "unknown");
+        let original_charge = &first["attempt"]["retry"];
+        assert_eq!(original_charge["phase"], "unknown");
+        assert_eq!(original_charge["extra"], false);
+        assert!(original_charge["spent_micros"].is_null());
+        let file = &first["attempt"]["file_checkpoint"];
+        assert_eq!(file["pinned"], true);
+        let db = p.db();
+        let workspace =
+            p.ws.data_dir()
+                .join("snapshots/runs")
+                .join(board["instance"].as_str().unwrap())
+                .join(run);
+        match mode {
+            "changed" => fs::write(workspace.join("src/data"), "different").unwrap(),
+            "revision" => {
+                assert_eq!(
+                    db.execute(
+                        "UPDATE snapshot_runs SET claim=json_set(claim,'$.revision',0) WHERE run=?",
+                        [run]
+                    )
+                    .unwrap(),
+                    1
+                );
+            }
+            "missing_pin" => {
+                assert_eq!(
+                    db.execute(
+                        "DELETE FROM snapshot_pins WHERE kind='checkpoint' AND binding=?",
+                        [run]
+                    )
+                    .unwrap(),
+                    1
+                );
+            }
+            "empty_receipt" | "pending_receipt" => {
+                let receipt = if mode == "empty_receipt" {
+                    ""
+                } else {
+                    r#"{"status":"reserved"}"#
+                };
+                assert_eq!(db.execute(
+                    "INSERT INTO work_interactions(run,request_id,ticket,kind,digest,body,receipt,created_ms)
+                     SELECT run,lower(hex(randomblob(16))),lower(hex(randomblob(16))),kind,digest,body,?,created_ms+1
+                     FROM work_interactions WHERE run=? AND kind='checkpoint'",
+                    [receipt,run],
+                ).unwrap(), 1);
+                assert_eq!(history()["items"][0]["attempt"]["file_checkpoint"], *file);
+            }
+            "requested_effort" | "requested_model" => {
+                let value = if mode == "requested_effort" {
+                    "high"
+                } else {
+                    draft.as_str()
+                };
+                assert_eq!(
+                    db.execute(
+                        "UPDATE run_environments SET claim=json_set(claim,?,?) WHERE run=?",
+                        rusqlite::params![format!("$.{mode}"), value, run],
+                    )
+                    .unwrap(),
+                    1
+                );
+            }
+            "metadata" => {
+                // Keep both the checkpoint pin and the immutable archive intact.
+                assert_eq!(db.execute(
+                    "UPDATE snapshots SET created_ms=created_ms+1 WHERE id=? AND purpose='checkpoint'",
+                    [file["draft"].as_str().unwrap()],
+                ).unwrap(), 1);
+                assert_eq!(
+                    history()["items"][0]["attempt"]["file_checkpoint"]["pinned"],
+                    true
+                );
+            }
+            "revoked_after_start" => {
+                db.execute_batch(
+                    "CREATE TRIGGER revoke_draft AFTER UPDATE OF host ON run_environments
+                     WHEN OLD.host IS NULL AND NEW.host IS NOT NULL
+                       AND NEW.claim->>'$.file_resume.status'='restored'
+                     BEGIN DELETE FROM snapshot_pins WHERE kind='checkpoint'
+                       AND binding=NEW.claim->>'$.file_resume.from_run'
+                       AND id=NEW.claim->>'$.file_resume.draft'; END;",
+                )
+                .unwrap();
+            }
+            "chain" => {
+                let retain = json!({"action":"retain","project":"snap","id":file["draft"]});
+                assert_eq!(
+                    p.cli(MPA_PROJECT_BIN, &["snapshots", &retain.to_string()])["manual"],
+                    true
+                );
+                p.assignment(r#"    if info["is_leader"]:return wait()
+    data=Path("src/data")
+    data.write_text(data.read_text()*2)
+    assert call("project_work",action="checkpoint",request_id=os.urandom(12).hex())["status"]=="saved"
+    os._exit(7)"#);
+                reconcile(&board);
+                let second = p.until(|b| {
+                    let order = &b["orders"][1];
+                    order["state"] == "FAILED"
+                        || order["reconciliation"].as_str().is_some_and(|v| v != run)
+                });
+                let middle = history();
+                let a = &middle["items"][0];
+                let b = &middle["items"][1];
+                assert_eq!(b["attempt"]["state"], "unknown", "{middle}");
+                assert_eq!(second["orders"][1]["reconciliation"], b["run"]);
+                assert_eq!(b["claim"]["file_resume"]["from_run"], run);
+                assert_eq!(b["claim"]["file_resume"]["draft"], file["draft"]);
+                assert_eq!(a["attempt"]["file_checkpoint"]["pinned"], true);
+                assert_eq!(b["attempt"]["file_checkpoint"]["pinned"], true);
+                assert_ne!(b["attempt"]["file_checkpoint"]["draft"], file["draft"]);
+            }
+            _ => {}
+        }
+        p.assignment(
+            r#"    if info["is_leader"]:return wait()
+    incoming=Path("src/data").read_text()
+    Path("src/data").write_text("final")
+    return dict(action="submit",evidence=incoming)"#,
+        );
+        let current = p.board();
+        let prior = current["orders"][1]["reconciliation"].as_str().unwrap();
+        reconcile(&current);
+        if mode == "revoked_after_start" {
+            // The scheduler may authorize a separate retry. Inspect the
+            // restored attempt itself, independent of that retry's timing.
+            p.until(|_| db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM order_attempts WHERE order_id=? AND run<>? AND ended_ms IS NOT NULL)",
+                [child["id"].as_str().unwrap(),run], |r| r.get(0),
+            ).unwrap());
+            let record = history();
+            let unsent = &record["items"][1];
+            assert_eq!(
+                record["items"][0]["attempt"]["file_checkpoint"]["pinned"],
+                false
+            );
+            assert_eq!(unsent["claim"]["file_resume"]["status"], "restored");
+            assert!(
+                unsent["host"].is_object() && unsent["session"].is_null(),
+                "{record}"
+            );
+            assert_eq!(unsent["attempt"]["retry"]["phase"], "unsent", "{record}");
+            assert!(unsent["attempt"]["heartbeat_ms"].is_null());
+            continue;
+        }
+        let done = p.until(|b| {
+            matches!(
+                b["orders"][1]["state"].as_str(),
+                Some("SUBMITTED" | "FAILED")
+            ) || b["orders"][1]["reconciliation"]
+                .as_str()
+                .is_some_and(|v| v != prior)
+        });
+        let record = history();
+        let attempts = record["items"].as_array().unwrap();
+        assert_eq!(
+            attempts.len(),
+            if mode == "chain" { 3 } else { 2 },
+            "{record}"
+        );
+        assert_eq!(attempts[0]["attempt"]["retry"], *original_charge);
+        let successor = attempts.last().unwrap();
+        let resumed = &successor["attempt"]["retry"];
+        assert_eq!(resumed["phase"], "finished");
+        assert_eq!(resumed["extra"], false);
+        assert_ne!(successor["run"], prior);
+        assert_eq!(successor["claim"]["input"], file["input"]);
+        let receipt = &successor["claim"]["file_resume"];
+        let expected = match mode {
+            "intact" | "empty_receipt" | "pending_receipt" | "chain" => {
+                let previous = &attempts[attempts.len() - 2];
+                assert_eq!(receipt["from_run"], prior, "{record}");
+                assert_eq!(
+                    receipt["draft"],
+                    previous["attempt"]["file_checkpoint"]["draft"]
+                );
+                assert_eq!(receipt["status"], "restored");
+                assert_eq!(attempts[0]["attempt"]["file_checkpoint"]["pinned"], false);
+                if mode == "chain" {
+                    assert_eq!(attempts[1]["attempt"]["file_checkpoint"]["pinned"], false);
+                    assert!(db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM snapshot_pins WHERE id=? AND kind='manual' AND binding='0')",
+                        [file["draft"].as_str().unwrap()], |r| r.get::<_,bool>(0),
+                    ).unwrap());
+                    draft.repeat(2)
+                } else {
+                    draft
+                }
+            }
+            "requested_effort" | "requested_model" => {
+                assert_ne!(attempts[0]["claim"][mode], successor["claim"][mode]);
+                assert!(receipt.is_null(), "{record}");
+                "old".to_owned()
+            }
+            changed => {
+                assert_eq!(receipt["status"], "original_input", "{record}");
+                assert_eq!(
+                    receipt["reason"],
+                    match changed {
+                        "changed" => "files_changed",
+                        "revision" => "input_changed",
+                        _ => "draft_unavailable",
+                    }
+                );
+                "old".to_owned()
+            }
+        };
+        assert_eq!(done["orders"][1]["result"], expected, "{mode}: {done}");
+    }
+}
+
 impl TestProject {
     fn git_assignment(&self, script: &str) {
         let (start, _) = HOST.split_once("    assert os.environ").unwrap();
@@ -474,8 +734,14 @@ fn interactive_tools_commit_the_confirmed_result_only_after_shutdown_and_recheck
             fresh=work("checkpoint",request_id="changed")
             assert fresh["file_checkpoint"]["draft"]!=saved["file_checkpoint"]["draft"]
             Path("src/data").write_text("new")
+    if "snapshot" in info:
+        missing_action={k:v for k,v in result.items() if k!="action"}
+        assert "error" in work("preview",result=missing_action)
     checked=work("preview",result=result)
     assert checked["status"]=="preflight",checked
+    if "snapshot" in info:
+        changed=dict(result,handoff=job["id"])
+        assert work("confirm",result=changed,review_id=checked["review_id"],request_id="changed_result")["error"]=="work_preview_changed"
     if "snapshot" in info and not info["is_leader"]:
         Path("src/data").write_text("between")
         assert work("confirm",result=result,review_id=checked["review_id"],request_id="once")["error"]=="work_preview_changed"

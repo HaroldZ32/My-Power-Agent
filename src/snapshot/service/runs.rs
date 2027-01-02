@@ -104,6 +104,31 @@ impl<'a> SnapshotStore<'a> {
         self.op(Op::Run(run.into(), action)).await
     }
 
+    // A retained workspace is only a witness. Never copy bytes from it.
+    // Apply the current scope to its source tree, verify the exact diff,
+    // then load the sealed archive independently from the private store.
+    async fn resume_archive(&self, claim: &Value, candidate: &Value) -> Result<Archive> {
+        let previous = text(&candidate["from_run"])?;
+        if !tree::is_hex(previous, 32) {
+            return Err(invalid());
+        }
+        let row = json!({"run":previous, "claim":claim,"identity":candidate["identity"]});
+        let file = &candidate["file"];
+        let (scan, _, changes) = self.scan_run(&row, &Value::Null, false).await?;
+        if changes.is_empty()
+            || scan["root"] != file["root"]
+            || file["changed"] != changes.len()
+            || file["manifest"] != sha256_hex(&json!(changes).to_string())
+        {
+            return Err(invalid());
+        }
+        let draft = self.read(text(&file["draft"])?).await?;
+        if file["root"] != draft.root().map_err(io_err)? {
+            return Err(invalid());
+        }
+        Ok(draft)
+    }
+
     async fn scan_run(
         &self,
         row: &Value,
@@ -353,15 +378,28 @@ impl ControlPlaneHandle {
             "artifact_excluded":files.artifact_excluded}))
     }
 
-    pub(crate) async fn prepare_snapshot_run(&self, job: &Value) -> Result<PathBuf> {
+    pub(crate) async fn prepare_snapshot_run(&self, job: &Value) -> Result<(PathBuf, bool)> {
         let _reader = self.snapshot_lock.read().await;
         let store = SnapshotStore::for_job(self, job).await?;
         let run = text(&job["run"])?;
         let path = store.workspace(run)?;
-        let input = store
-            .read(text(&job["snapshot"]["input"])?)
-            .await
-            .map_err(|_| Error::Conflict("snapshot_input_unavailable".into()))?;
+        let candidate = store.phase(run, RunOp::Resume).await?;
+        let draft = if candidate["file"].is_object() {
+            store
+                .resume_archive(&job["snapshot"], &candidate)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let restored = draft.is_some();
+        let input = match draft {
+            Some(verified) => verified,
+            None => store
+                .read(text(&job["snapshot"]["input"])?)
+                .await
+                .map_err(|_| Error::Conflict("snapshot_input_unavailable".into()))?,
+        };
         let dir = store.dir.clone();
         let review = job["order"]["integration_check"].is_object();
         let (path, id) = blocking(move || {
@@ -373,8 +411,17 @@ impl ControlPlaneHandle {
             Ok((path, id))
         })
         .await?;
-        store.phase(run, RunOp::Prepared(id)).await?;
-        Ok(path)
+        store
+            .phase(
+                run,
+                RunOp::Prepared {
+                    identity: id,
+                    candidate,
+                    restored,
+                },
+            )
+            .await?;
+        Ok((path, restored))
     }
 
     pub(crate) async fn collect_snapshot_run(

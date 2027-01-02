@@ -228,6 +228,7 @@ pub(super) fn history(db: &Connection, p: &ProjectRecord, req: &Value) -> Result
                     AND p.id=i.receipt->>'$.file_checkpoint.draft' AND p.kind='checkpoint'
                     AND p.binding=i.run) THEN 'true' ELSE 'false' END))
                 FROM work_interactions i WHERE i.run=a.run AND i.kind='checkpoint'
+                  AND CASE WHEN json_valid(i.receipt) THEN i.receipt->>'status'='saved' ELSE 0 END
                 ORDER BY i.rowid DESC LIMIT 1)),
               'last_active_command_ms',coalesce((SELECT c.observed_ms FROM run_command_activity c WHERE c.run=a.run),
                 CASE WHEN a.waiting_for='active_command' THEN a.heartbeat_ms END),

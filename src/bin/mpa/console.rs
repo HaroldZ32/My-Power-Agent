@@ -1163,9 +1163,15 @@ async fn view_input(
     }
 }
 
+fn terminal_input_pending() -> io::Result<bool> {
+    // The level-triggered Unix backend skips even buffered events with a zero
+    // timeout. Keep this probe short inside the async loop and focus checks.
+    event::poll(Duration::from_micros(250))
+}
+
 async fn terminal_input() -> io::Result<Input> {
     loop {
-        if event::poll(Duration::ZERO)? {
+        if terminal_input_pending()? {
             return event::read().map(Input::Terminal);
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
@@ -1177,7 +1183,7 @@ async fn terminal_input() -> io::Result<Input> {
 async fn read_input(app: &mut App) -> io::Result<Input> {
     if let Some(panel) = app.models.as_mut().filter(|p| p.loading()) {
         loop {
-            if event::poll(Duration::ZERO)? {
+            if terminal_input_pending()? {
                 return event::read().map(Input::Terminal);
             }
             if panel.poll_discovery() {
@@ -1230,7 +1236,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         };
     };
     loop {
-        if event::poll(Duration::ZERO)? {
+        if terminal_input_pending()? {
             return event::read().map(Input::Terminal);
         }
         tokio::select! {
@@ -1300,7 +1306,7 @@ fn discard_prepaint_input(
     loop {
         let event = if let Some((_, event)) = pending.pop_front() {
             event
-        } else if event::poll(Duration::ZERO)? {
+        } else if terminal_input_pending()? {
             event::read()?
         } else {
             break;
@@ -1532,7 +1538,7 @@ async fn session(
                         outcome = &mut result => break outcome,
                         _ = tokio::time::sleep(Duration::from_millis(50)) => {
                             for _ in 0..64{
-                                if !event::poll(Duration::ZERO)?{break}
+                                if !terminal_input_pending()?{break}
                                 let event=event::read()?;
                                 let ctrl_c=matches!(event,Event::Key(k) if k.kind!=KeyEventKind::Release && k.modifiers.contains(KeyModifiers::CONTROL) && k.code==KeyCode::Char('c'));
                                 if model && (ctrl_c || matches!(event,Event::Key(k) if k.kind==KeyEventKind::Press && k.code==KeyCode::Esc)){

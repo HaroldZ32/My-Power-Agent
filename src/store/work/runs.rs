@@ -243,7 +243,15 @@ pub(super) fn execute(db: &Connection, uid: &str, run: &str, action: RunOp) -> R
             )?;
             return Ok(reply);
         }
-        RunOp::Prepared(identity) if phase == "claimed" && result.is_none() => {
+        RunOp::Resume if phase == "claimed" && result.is_none() => {
+            return checkpoint::candidate(db, &row);
+        }
+        RunOp::Prepared {
+            identity,
+            candidate,
+            restored,
+        } if phase == "claimed" && result.is_none() => {
+            checkpoint::prepared(db, &row, &candidate, restored)?;
             db.execute(
                 "UPDATE snapshot_runs SET phase='prepared',identity=? WHERE run=?",
                 params![identity, run],
@@ -400,6 +408,7 @@ pub(super) fn finish(db: &Connection, run: &str, res: &mut Value) -> Result<()> 
         res["snapshot_id"] = json!(output);
         res["artifact_id"] = json!(artifact);
         checkpoint::retire(db, run, None)?;
+        checkpoint::release_restored(db, run)?;
     }
     Ok(())
 }

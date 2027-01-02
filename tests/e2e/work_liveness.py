@@ -1,7 +1,7 @@
 """M77 V20–V22. Real Pi, private daemons and authenticated work checkpoints.
 
 V20 --faults injects recoverable 503s before, during and beyond the old hour boundary.
-The --short path exercises the same protocol without claiming hour-long coverage.
+Without an explicit --case only the short V20 protocol runs.
 Only --legacy uses M71's explicit queue switch.
 """
 import argparse
@@ -17,8 +17,8 @@ import tempfile
 import threading
 import time
 
-from roadmap_lab import Lab
-from harness_profiles import pi_events
+from roadmap_lab import Lab, nonce
+from harness_profiles import pi_chunk
 from run_tool_profiles import RunTools
 
 
@@ -238,7 +238,10 @@ class Faults(RunTools):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            pulse = (pi_events(None, "waiting ").split("\n\n", 1)[0] + "\n\n").encode()
+            # A repeated nonempty delta is real generation. An empty SSE
+            # update only keeps the transport open.
+            content = "" if api.mode == "keepalive" else nonce()
+            pulse = pi_chunk(dict(role="assistant", content=content)).encode()
             while not api.stop.is_set():
                 self.wfile.write(pulse)
                 self.wfile.flush()
@@ -409,13 +412,20 @@ def experiment(mode):
                 signal.pidfd_send_signal(fd, signal.SIGKILL)
             finally:
                 os.close(fd)
-        if mode in ("stream", "lookup"):
+        timeout = {"keepalive": 300, "stream": 600, "lookup": 600}.get(mode)
+        if timeout:
             # Two probes occur without holding or querying the board.
             api.stop.wait(251)
             live = attempt(lab)
             assert live["state"] == "running" and live["progress_ms"] is None
             assert live["heartbeat_ms"] - live["started_ms"] >= 239000
-            api.stop.wait(52)
+            # Allow a slow probe and scheduler jitter around the 300 s check.
+            api.stop.wait(64)
+            if timeout == 600:
+                live = attempt(lab)
+                assert live["state"] == "running" and live["progress_ms"] is None
+                assert live["heartbeat_ms"] - live["started_ms"] >= 299000
+                api.stop.wait(288)
         limit = time.monotonic() + 75
         while time.monotonic() < limit:
             row = attempt(lab)
@@ -425,17 +435,20 @@ def experiment(mode):
             time.sleep(.3)
         api.stop.set()
         elapsed = (row["ended_ms"] - row["started_ms"]) / 1000 if row["ended_ms"] else None
-        expected = {"stream": "no_verified_progress", "lookup": "no_verified_progress",
-                    "limit": "provider_rate_limited", "exit": "host_lost",
-                    "crash": "delivery_unknown_verify_receipt"}[mode]
+        expected = "no_verified_progress" if timeout else {
+            "limit": "provider_rate_limited", "exit": "host_lost",
+            "crash": "delivery_unknown_verify_receipt"}[mode]
         observed = dict(mode=mode, elapsed_seconds=elapsed, state=row["state"],
                         reason=row["waiting_for"], requests=api.posts, frames=api.frames,
                         retry_seconds=[round(b-a, 2) for a, b in zip(api.retry_at, api.retry_at[1:])])
         print(json.dumps(observed), flush=True)
         assert row["state"] == "unknown" and row["waiting_for"] == expected, observed
-        if mode in ("stream", "lookup"):
-            assert 299 <= elapsed < 335 and row["progress_ms"] is None
-            assert api.frames >= 23 if mode == "stream" else api.posts >= 18
+        if timeout:
+            assert timeout - 1 <= elapsed < timeout + 35 and row["progress_ms"] is None
+            if mode == "lookup":
+                assert api.posts >= 38
+            else:
+                assert api.frames >= timeout // 12 - 2
         if mode == "limit":
             delays = observed["retry_seconds"]
             assert delays and all(d > .1 for d in delays)
@@ -450,6 +463,7 @@ def experiment(mode):
         with closing(sqlite3.connect(path, uri=True)) as db:
             assert db.execute("SELECT count(*) FROM order_dispatch").fetchone() == (1,)
             assert db.execute("SELECT count(*) FROM work_runs").fetchone() == (1,)
+            assert db.execute("SELECT count(*) FROM order_checkpoints").fetchone() == (0,)
             assert db.execute("SELECT count(*) FROM chat_requests").fetchone() == (0,)
         notices = local_results(lab, "root_reconcile")
         assert len(notices) == 1 and api.posts == before
@@ -458,14 +472,19 @@ def experiment(mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--case", choices=["V20", "V21", "V22"], default="V20")
+    parser.add_argument("--case", choices=["V20", "V21", "V22"],
+                        help="explicitly opt in to V20 (61 min), V21 (10 min) or V22")
     parser.add_argument("--legacy", action="store_true", help="old executable, reproduce interruption")
     parser.add_argument("--short", action="store_true", help="V20 protocol smoke only")
     parser.add_argument("--native", action="store_true", help="Linux V20 silent test and cancellation")
     parser.add_argument("--assistant", action="store_true", help="V20 long excerpt helpers and cancellation")
     parser.add_argument("--faults", action="store_true", help="V20: three recoverable Pi transport faults")
     args = parser.parse_args()
-    if args.faults and (not __debug__ or args.legacy or args.native or args.assistant or args.case != "V20"):
+    if not __debug__:
+        parser.error("requires assertions enabled")
+    if args.case is None:
+        args.case, args.short = "V20", True
+    if args.faults and (args.legacy or args.native or args.assistant or args.case != "V20"):
         parser.error("--faults requires V20 with assertions enabled, optionally --short")
     if args.assistant:
         assert args.case == "V20" and not args.native and not args.legacy
@@ -480,7 +499,7 @@ if __name__ == "__main__":
             long_run(Lab(Path(folder)), 3 if args.short else 3660, args.legacy, args.faults)
     else:
         assert not args.legacy and not args.short
-        modes = ["stream", "lookup", "exit", "limit"] if args.case == "V21" else ["crash"]
+        modes = ["keepalive", "stream", "lookup", "exit", "limit"] if args.case == "V21" else ["crash"]
         with ThreadPoolExecutor(len(modes)) as pool:
             results = list(pool.map(experiment, modes))
         posts = sum(n for n, _, _ in results)
