@@ -437,7 +437,59 @@ fn planning_instructions_require_an_explicit_live_grant() {
         assert!(!prompt.contains("result.plan"));
         assert!(!prompt.contains(inactive));
         assert!(!prompt.contains(INPUT_LOCATIONS));
-        assert_eq!(prompt.contains(VERIFY_LOCATIONS), verifying);
+        assert_eq!(prompt.contains(CANDIDATE_CHECKS), verifying);
+        assert_eq!(prompt.contains(SELF_CHECK), !verifying);
+    }
+}
+
+#[test]
+fn member_checks_follow_the_current_assignment_across_briefings() {
+    assert!(SELF_CHECK.contains("order.acceptance"));
+    assert!(SELF_CHECK.contains("result.evidence"));
+    for (field, value) in [
+        ("feedback", json!([{"version":2}])),
+        ("depends_on", json!(["prior"])),
+    ] {
+        let mut job = member_claim(delivery());
+        job["order"][field] = value;
+        assert!(snapshot(&job).is_none());
+        assert_eq!(member_guidance(&job["order"], false), SELF_CHECK);
+    }
+    for (field, value) in [
+        ("write_paths", json!([])),
+        ("write_paths", Value::Null),
+        ("read_only", json!(true)),
+        ("resolution", json!({})),
+        ("verifying", json!({})),
+    ] {
+        let mut order = delivery();
+        order[field] = value;
+        assert!(member_guidance(&order, false).is_empty(), "{field}");
+    }
+
+    let mut job = member_claim(verification());
+    job["order"]["integration_check"]["independent"] = json!(true);
+    assert!(snapshot(&job).is_none());
+    assert_eq!(member_guidance(&job["order"], true), CANDIDATE_CHECKS);
+}
+
+#[test]
+fn review_scope_preserves_actual_review_and_required_verification() {
+    for job in [review(), submit()] {
+        let prompt = snapshot(&job).unwrap();
+        assert!(prompt.contains(REVIEW_SCOPE));
+        assert!(prompt.contains(REVIEW));
+        assert!(!prompt.contains(SELF_CHECK));
+    }
+    let mut order = claim()["order"].clone();
+    order["require_independent"] = json!(true);
+    let guidance = leader_guidance(&order);
+    assert!(guidance.contains(REVIEW_SCOPE));
+    assert!(guidance.contains(REQUIRED_REVIEW));
+    for (field, value) in [("read_only", json!(true)), ("delivery_plan", json!({}))] {
+        let mut other = order.clone();
+        other[field] = value;
+        assert!(!leader_guidance(&other).contains(REVIEW_SCOPE));
     }
 }
 
