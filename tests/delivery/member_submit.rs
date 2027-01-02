@@ -1,7 +1,9 @@
 //! Disposable ACP peer and the real snapshot, channel, MCP and work ledgers.
 use super::*;
 
-const TRIAL: &str = r#"    enabled = os.environ["TRIAL"] != "off"
+const TRIAL: &str = r#"    reference = os.environ["TRIAL"] == "reference"
+    enabled = os.environ["TRIAL"] != "off" and not reference
+    offered = reference or os.environ["TRIAL"] == "single"
     independent = os.environ["TRIAL"] == "independent"
     test = job.get("integration_check")
     eligible = enabled and not info["is_leader"] and not (test and independent)
@@ -17,6 +19,39 @@ const TRIAL: &str = r#"    enabled = os.environ["TRIAL"] != "off"
     request = dict(action="submit_once", request_id="once", result=result)
     def work(**args):
         return call("project_work", **args)
+    def by_reference(result, writable=False):
+        field="note" if result["action"]=="wait" else "evidence"
+        other=dict(result)
+        other[field]+="-old"
+        old=work(action="preview",result=other)
+        page=work(action="preview",result=result)
+        assert page["confirm_preview"] and old["review_id"]!=page["review_id"],page
+        accept=dict(action="confirm",review_id=page["review_id"],request_id="pick")
+        assert work(**dict(accept,review_id=old["review_id"]))["error"]=="work_preview_changed"
+        assert work(**dict(accept,text=job["id"]))["error"]=="invalid_work_confirmation"
+        assert work(**dict(accept,result=None))["error"]=="invalid_work_result"
+        assert work(**dict(accept,result=other))["error"]=="work_preview_changed"
+        assert call("project_question",**accept)["error"]=="invalid_work_question"
+        if field=="note":
+            partial=dict(result)
+            del partial[field]
+            assert work(**dict(accept,result=partial))["error"]=="invalid_note"
+            assert not [o for o in work(action="read")["orders"] if o["parent"]==job["id"]]
+        if writable:
+            path=Path("src/result")
+            saved=path.read_bytes()
+            path.write_bytes(saved+b"x")
+            assert work(**accept)["error"]=="work_preview_changed"
+            path.write_bytes(saved)
+        receipt=work(**accept)
+        assert receipt["status"]=="accepted",receipt
+        if writable: path.write_bytes(saved+b"x")
+        assert work(**accept)==receipt
+        assert work(**dict(accept,result=result))==receipt
+        assert work(**dict(accept,result=other))["error"]=="request_id_conflict"
+        assert work(**dict(accept,request_id="duplicate"))["error"]=="run_submission_locked"
+        if writable: path.write_bytes(saved)
+        return receipt
     if eligible:
         for bad in [dict(request,review_id="forged"), dict(request,result=dict(result,actions=[])),
                     dict(request,result=dict(result,action="wait",note=job["id"]))]:
@@ -27,6 +62,7 @@ const TRIAL: &str = r#"    enabled = os.environ["TRIAL"] != "off"
             Path("outside").unlink()
     # A client environment alone can neither enable discovery nor authorize execution.
     os.environ["MPA_MEMBER_SUBMIT_ONCE"]="on"
+    os.environ["MPA_CONFIRM_PREVIEW"]="on"
     def discover(version, submit=False):
         frames=[("initialize",dict(protocolVersion=version)), ("tools/list",{})]
         if submit:
@@ -37,11 +73,14 @@ const TRIAL: &str = r#"    enabled = os.environ["TRIAL"] != "off"
         assert replies[0]["protocolVersion"]==version
         tool=next(t for t in replies[1]["tools"] if t["name"]=="project_work")
         assert ("submit_once" in tool["inputSchema"]["properties"]["action"]["enum"]) == eligible
+        assert ("confirm_preview" in tool["description"]) == offered
+        assert ("confirm_preview" in tool["inputSchema"]["properties"]["result"]["description"]) == offered
         return replies
     if not info["is_leader"]:
         discover("2025-03-26")
         assert call("run_protocol",protocol="2099-01-01")["error"]=="unknown_mcp_protocol"
         assert call("run_protocol",protocol="2025-06-18",member_submit_once=True)["error"]=="run_operation_denied"
+        assert call("run_protocol",protocol="2025-06-18",confirm_preview=True)["error"]=="run_operation_denied"
     # A fresh MCP process on the same Run must discover the same capabilities.
     receipt=discover("2025-06-18",submit=True)[2]["structuredContent"]
     if not eligible:
@@ -53,10 +92,14 @@ const TRIAL: &str = r#"    enabled = os.environ["TRIAL"] != "off"
                 child=create(job["id"],write_paths=["src/result"])
                 child["outcome"]=job["outcome"]
                 reply=wait(child)
-                if os.environ["TRIAL"]!="on":
+                if os.environ["TRIAL"]!="on" and not reference:
                     reply["single_review"]=dict(verifier="62",checks=job["outcome"])
                 if job.get("planning"):
                     reply["plan"]=dict(scope=job["id"],acceptance=job["id"],verification=job["id"],write_paths=child["write_paths"])
+                if reference:
+                    receipt=by_reference(reply)
+                    Path(os.environ["ACKS"],job["id"]).write_text(receipt["ticket"])
+                    return dict(action="submit",evidence=job["id"])
                 return reply
             if items[-1]["state"]!="SUBMITTED":return wait()
             review=dict(action="accept",id=items[-1]["id"],note=job["id"])
@@ -86,8 +129,13 @@ const TRIAL: &str = r#"    enabled = os.environ["TRIAL"] != "off"
                 return dict(wait(review),integrate=dict(orders=[items[0]["id"]],verifier="63" if independent else "62",
                     independent=independent,checks=job["outcome"]))
             return dict(result,actions=[review],integration_id=job["integration"]["id"])
-        preview=work(action="preview",result=result)
-        receipt=work(action="confirm",request_id="regular",review_id=preview["review_id"],result=result)
+        if reference:
+            receipt=by_reference(result,not test)
+        else:
+            preview=work(action="preview",result=result)
+            assert "confirm_preview" not in preview
+            assert work(action="confirm",request_id="regular",review_id=preview["review_id"])["error"]=="invalid_work_result"
+            receipt=work(action="confirm",request_id="regular",review_id=preview["review_id"],result=result)
     else:
         assert receipt["submission_mode"]=="submit_once" and receipt["status"]=="accepted", receipt
         if os.environ["TRIAL"]=="late": Path("src/result").write_text(job["id"])
@@ -128,7 +176,7 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
-    for mode in ["single", "on", "off", "independent", "late"] {
+    for mode in ["reference", "single", "on", "off", "independent", "late"] {
         let p = TestProject::new();
         let ws = &p.ws;
         let path = create_stub_harness_bin_dir(&ws.root, &["dsh"]);
@@ -142,6 +190,14 @@ async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
             &ws.data_dir(),
             Some(&path),
             &[
+                (
+                    "MPA_CONFIRM_PREVIEW",
+                    if matches!(mode, "reference" | "single") {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                ),
                 ("MPA_HOST_MODE", "on"),
                 ("MPA_FORCE_HEADLESS", "0"),
                 ("MPA_DSH_BIN", bin.to_str().unwrap()),
@@ -150,11 +206,19 @@ async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
                 ("ACKS", home.to_str().unwrap()),
                 (
                     "MPA_SINGLE_REVIEW",
-                    if mode == "off" { "off" } else { "on" },
+                    if matches!(mode, "off" | "reference") {
+                        "off"
+                    } else {
+                        "on"
+                    },
                 ),
                 (
                     "MPA_MEMBER_SUBMIT_ONCE",
-                    if mode == "off" { "off" } else { "on" },
+                    if matches!(mode, "off" | "reference") {
+                        "off"
+                    } else {
+                        "on"
+                    },
                 ),
                 ("TRIAL", mode),
                 ("AGENT_CHANNEL_BIN", AGENT_CHANNEL_BIN),
@@ -187,6 +251,13 @@ async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
         assert_eq!(board["project_version"]["revision"], 1, "{mode}: {board}");
         let root = &board["orders"][1];
         assert_eq!(root["id"], issued["order_id"]);
+        if mode == "reference" {
+            let ticket = fs::read_to_string(home.join(root["id"].as_str().unwrap())).unwrap();
+            let receipt = p.work(json!({"action":"run.receipt","ticket":ticket}));
+            assert_eq!(receipt["order_id"], root["id"]);
+            assert_eq!(receipt["status"], "completed");
+            assert_eq!(board["orders"].as_array().unwrap().len(), 4);
+        }
         for child in &board["orders"].as_array().unwrap()[2..] {
             let history = p.work(json!({"action":"run.history","order_id":child["id"]}));
             assert_eq!(history["items"][0]["mcp_protocol"], "2025-03-26");
@@ -213,8 +284,8 @@ async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
             let ticket = fs::read_to_string(home.join(child["id"].as_str().unwrap())).unwrap();
             let receipt = p.work(json!({"action":"run.receipt","ticket":ticket}));
             assert_eq!(receipt["order_id"], child["id"]);
-            let single =
-                mode != "off" && !(mode == "independent" && child["integration_check"].is_object());
+            let single = !matches!(mode, "off" | "reference")
+                && !(mode == "independent" && child["integration_check"].is_object());
             assert_eq!(receipt["submission_mode"] == "submit_once", single);
             if mode == "late" {
                 assert_eq!(receipt["status"], "failed");

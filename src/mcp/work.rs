@@ -2,6 +2,19 @@
 //! validation remain with the authenticated run and the current board.
 use super::{json, tool, Value};
 
+pub(super) fn offer_confirm_preview(tools: &mut [Value]) {
+    let Some(work) = tools.iter_mut().find(|t| t["name"] == "project_work") else {
+        return;
+    };
+    work["inputSchema"]["properties"]["result"]["description"] = json!(
+        "Required for preview. When the latest preflight returns confirm_preview true, omit result for confirm. Use only action confirm, that review_id and a fresh request_id."
+    );
+    let description = work["description"].as_str().unwrap_or_default();
+    work["description"] = json!(format!(
+        "If the latest preflight returns confirm_preview true, use only action confirm, that review_id and a fresh request_id to confirm the exact preview. Otherwise repeat the identical result too. {description}"
+    ));
+}
+
 // Only a live daemon response to this Run can advertise the trial. The
 // normal definition remains usable with older servers and on discovery loss.
 pub(super) fn offer_submit_once(tools: &mut [Value]) {
@@ -79,7 +92,7 @@ pub(super) fn definition(leader: bool, snapshot: bool, verification: bool) -> Va
         fields["passed"] = json!({"type":"boolean","description":"Verification outcome for the assigned candidate."});
     }
     let mut actions = vec!["read", "progress", "preview", "confirm", "receipt"];
-    let mut description = "Read the live board (after=next_after for another page, restart on stale_order_cursor). For public progress give request_id and text. Preview with result as an object. Confirm with that identical result, review_id from preview and a fresh request_id. Stop after acceptance. Query receipt with ticket later. Never submit again in the final message.".to_owned();
+    let mut description = "Read the live board (after=next_after for another page, restart on stale_order_cursor). For public progress give request_id and text. Preview with result as an object. Confirm the identical result with review_id from preview and a fresh request_id. Stop after acceptance. Query receipt with ticket later. Never submit again in the final message.".to_owned();
     if snapshot && !leader && !verification {
         actions.push("checkpoint");
         description.push_str(" With granted write paths, checkpoint plus a fresh request_id saves changed workspace files as a private draft. Finish writers first. Artifacts are excluded. Continue with preview and confirm for submission.");

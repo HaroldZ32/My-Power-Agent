@@ -474,6 +474,14 @@ impl ControlPlaneHandle {
         if job["owner"] != agent {
             return None;
         }
+        // A slow preflight on one Run must not make a queued confirmation
+        // block publication by other Runs. Lock this Run's slot first.
+        let mut preview_slot = match (&lease.work_preview, r["op"].as_str(), r["action"].as_str()) {
+            (Some(slot), Some("project_work"), Some("preview" | "confirm")) => {
+                Some(slot.lock().await)
+            }
+            _ => None,
+        };
         let _publishing = if r["op"] == "mpa_git_sync"
             || (matches!(r["op"].as_str(), Some("project_work" | "project_question"))
                 && matches!(
@@ -526,8 +534,16 @@ impl ControlPlaneHandle {
                     Err(e) => json!({"ok":false,"error":e.code()}),
                 }
             }
-            Some("run_protocol") if lease.member_submit_once => json!({"member_submit_once":true}),
-            Some("run_protocol") => json!({}),
+            Some("run_protocol") => {
+                let mut granted = json!({});
+                if lease.member_submit_once {
+                    granted["member_submit_once"] = json!(true);
+                }
+                if lease.work_preview.is_some() {
+                    granted["confirm_preview"] = json!(true);
+                }
+                granted
+            }
             Some("project_context") => self
                 .context_tool(lease, r)
                 .await
@@ -548,9 +564,13 @@ impl ControlPlaneHandle {
                     Some("submit_once") if lease.member_submit_once => {
                         self.member_submit_once(lease, &request).await
                     }
-                    Some(
-                        "read" | "receipt" | "preview" | "confirm" | "progress" | "checkpoint",
-                    ) => self.interact(job, &request).await,
+                    Some("preview" | "confirm") => {
+                        self.preview_or_confirm(lease, request, preview_slot.as_deref_mut())
+                            .await
+                    }
+                    Some("read" | "receipt" | "progress" | "checkpoint") => {
+                        self.interact(job, &request).await
+                    }
                     _ => return Some(json!({"ok":false,"error":"invalid_work_tool_action"})),
                 };
                 outcome
