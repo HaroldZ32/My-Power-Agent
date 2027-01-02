@@ -271,6 +271,14 @@ fn snapshot_brief_requires_bound_checks_and_revisions() {
 fn planning_instructions_require_an_explicit_live_grant() {
     let active = planning(&claim()["order"]);
     assert!(active.contains("include result.plan"));
+    for field in [
+        "project_candidate",
+        "meeting.open",
+        "order.meeting_first",
+        "order.decisions",
+    ] {
+        assert!(INPUT_LOCATIONS.contains(field));
+    }
     assert!(snapshot(&claim()).unwrap().contains(INPUT_LOCATIONS));
     assert!(snapshot(&claim()).unwrap().contains(active));
     let inactive = planning(&json!({}));

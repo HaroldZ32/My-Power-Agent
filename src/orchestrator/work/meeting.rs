@@ -10,14 +10,29 @@ fn instructions(stage: &str) -> &'static str {
             r#"After authenticating return only {"action":"ready"}. Do not wait for anyone or give your opinion yet."#
         }
         "opinion" => {
-            r#"Give one independent contribution. Address focus and the cited prior material. Use {"action":"opinion","position":"...","fact":"...","basis":"...","assumption":"...","question":"...","impact":"how this changes the plan or acceptance","reserved":false}. Omit optional empty fields. Use reserved true with question and impact to flag a possible change to the user’s goal for the chair. Only the chair can escalate it with alternatives. Implementation, test choices, interface details and scheduling stay with the team. You have no authority to approve it."#
+            r#"Give one independent contribution. Address focus and the cited prior material. Distinguish supplied facts from checks still required in a work session. Never claim to have inspected a referenced file. Use {"action":"opinion","position":"...","fact":"...","basis":"...","assumption":"...","question":"...","impact":"how this changes the plan or acceptance","reserved":false}. Omit optional empty fields. Use reserved true with question and impact to flag a possible change to the user’s goal for the chair. Only the chair can escalate it with alternatives. Implementation, test choices, interface details and scheduling stay with the team. You have no authority to approve it."#
         }
         "summary" => {
             r#"Check facts, evidence, consensus, conflicting alternatives, assumptions and unknowns. Which missing answer would change implementation or acceptance? Cite opinion seq values. Output {"action":"summary","summary":"...","sources":[1,2]} optionally adding followup, agent and impact. Do not decide, approve or assign work."#
         }
         _ => {
-            r#"Independently review opinions and the draft. Cite source seq values. Ask the right person the question whose answer would change the plan. For a new round use {"action":"round","agent":"participant id","question":"...","impact":"...","sources":[1]}. Decide implementation, tests, interface details and schedules within scope. The authorized manager coordinates resources. For a genuine product or acceptance conflict present alternatives and impact using {"action":"ask","question":"...","options":["...","..."],"impact":"...","sources":[1]}. Preserve any current invitation. If settled, return {"action":"conclude","kind":"technical","conclusion":"...","basis":"...","conditions":"...","sources":[1]} with optional dissent and unresolved. If question.decision exists, apply it, add decision_source with its source number and include it in sources. Only conclude within the existing scope and acceptance. Changes require the user. Do not delegate or deliver."#
+            concat!(
+                "Another meeting round cannot read project files. When a safe technical approach is settled within scope, conclude that approach and put outstanding inspections in conditions for the original work session. Keep required meetings, independent checks and reserved decisions. Never ask the user to repost available material because this session lacks access. ",
+                r#"Independently review opinions and the draft. Cite source seq values. Ask the right person the question whose answer would change the plan. For a new round use {"action":"round","agent":"participant id","question":"...","impact":"...","sources":[1]}. Decide implementation, tests, interface details and schedules within scope. The authorized manager coordinates resources. For a genuine product or acceptance conflict present alternatives and impact using {"action":"ask","question":"...","options":["...","..."],"impact":"...","sources":[1]}. Preserve any current invitation. If settled, return {"action":"conclude","kind":"technical","conclusion":"...","basis":"...","conditions":"...","sources":[1]} with optional dissent. An unresolved field pauses for owner review without a decision. Reserve it for a real blocker. If question.decision exists, apply it, add decision_source with its source number and include it in sources. Only conclude within the existing scope and acceptance. Changes require the user. Do not delegate or deliver."#
+            )
         }
+    }
+}
+
+#[test]
+fn meeting_review_preserves_the_path_back_to_authorized_work() {
+    let review = instructions("review");
+    assert!(review.contains("inspections in conditions"));
+    assert!(review.contains("reserved decisions"));
+    assert!(review.contains("decision_source"));
+    assert!(review.contains("unresolved field pauses"));
+    for stage in ["ready", "opinion", "summary"] {
+        assert!(!instructions(stage).contains(r#""action":"conclude""#));
     }
 }
 
