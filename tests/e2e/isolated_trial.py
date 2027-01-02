@@ -650,6 +650,9 @@ class Trial:
             self.log('interrupt console creation after staffing and verify automatic pause')
             error = setup('fail-pty', reject=True)
             report = json.loads(self.run('doctor', '--storage'))
+            if self.fast_path:
+                require((self.base / 'faststart.pending').is_file(),
+                        'provisional choice vanished before terminal setup completed')
             require(f'OSError errno={errno.EMFILE}' in error and (self.base / 'setup-failed').is_file()
                     and not (self.base / 'faststart.json').exists() and report['writable'] is False
                     and report['maintenance']['phase'] == 'paused' and 'studio' in report['maintenance']['projects']
@@ -745,18 +748,19 @@ class Trial:
 
     def verify(self, scenario):
         configure = scenario != 'plain'
-        self.fast_path = scenario == 'dsh-fast'
+        self.fast_path = scenario in ('dsh-fast', 'interrupted-fast')
+        interrupted = scenario in ('interrupted', 'interrupted-fast')
         self.prepare(discover=configure)
         self.install(discover=configure)
         if not configure:
             self.check_inputs()
         installation = snapshot(self.base / 'release')
         if configure:
-            self.verify_setup(fail_pty=scenario == 'interrupted',
-                              team=scenario if scenario in ('dsh', 'dsh-fast') else None)
+            self.verify_setup(fail_pty=interrupted,
+                              team='dsh-fast' if self.fast_path else 'dsh' if scenario == 'dsh' else None)
         else:
             self.verify_plain()
-        if scenario != 'interrupted':
+        if not interrupted:
             self.paused()
         require(snapshot(self.source) == self.source_before, 'source was modified')
         require(snapshot(self.base / 'release') == installation, 'installed release changed')
@@ -789,7 +793,7 @@ def main():
         require(not file.is_symlink() and file.is_file() and os.access(file, os.X_OK),
                 f'missing regular executable {name}')
     require(not (release / 'runtime').is_symlink(), 'runtime cannot be a symlink')
-    for scenario in ('plain', 'configured', 'interrupted', 'dsh', 'dsh-fast'):
+    for scenario in ('plain', 'configured', 'interrupted', 'dsh', 'dsh-fast', 'interrupted-fast'):
         root = Path(tempfile.mkdtemp(prefix='mpa-trial-', dir='/tmp'))
         trial = Trial(root, release)
         try:

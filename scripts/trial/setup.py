@@ -192,9 +192,23 @@ class Office:
             fcntl.flock(marker, fcntl.LOCK_EX)
             marker.write(str(os.getpid()))
             marker.flush()
+            os.fsync(marker.fileno())
+            self.sync_directory()
+            # configure returns only after the console and identity checks
+            # and the fsynced final receipt. Persist its directory entry
+            # before allowing any ordinary client to open the office.
             proof = self.configure()
+            self.sync_directory()
             self.pending.unlink()
+            self.sync_directory()
             return proof
+
+    def sync_directory(self):
+        fd = os.open(self.base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def configure(self):
         global LABEL
