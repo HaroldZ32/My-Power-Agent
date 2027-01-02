@@ -83,6 +83,40 @@ pub(super) fn bind(db: &Connection, scope: &str, b: &Board, req: &Value) -> Resu
     Ok(adoption)
 }
 
+// Only the consumer's durable reference. A record with no permanent
+// invalidation is not evidence that the current step or source is usable.
+pub(super) fn status(db: &Connection, scope: &str, id: &str) -> Result<Value> {
+    let (order, version, expires, invalid) = db
+        .query_row(
+            "SELECT order_id,order_version,expires_ms,invalid
+         FROM publication_adoptions WHERE consumer=? AND id=?",
+            params![scope, id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(unavailable)?;
+    let (state, reason) = match invalid.as_deref() {
+        Some("cancelled") => ("cancelled", None),
+        Some(reason @ ("relation_revoked" | "version_revoked" | "revision_inactive")) => {
+            ("needs_review", Some(reason))
+        }
+        Some(_) => return Err(unavailable()),
+        None if expires <= now_ms() => ("needs_review", Some("expired")),
+        None => ("recorded", None),
+    };
+    Ok(
+        json!({"id":id,"order_id":order,"order_version":version,"expires_ms":expires,
+        "state":state,"reason":reason}),
+    )
+}
+
 pub(super) fn saved(db: &Connection, scope: &str, id: &str) -> Result<Value> {
     db.query_row(
         "SELECT link,provider,kind,purpose,entry,revision,grant_id,order_id,order_version,

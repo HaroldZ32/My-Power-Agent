@@ -1795,6 +1795,15 @@ async fn work_request(
         {
             return Err(ControlError::Invalid("version_evidence_disabled".into()).into());
         }
+        if request["action"] == "relation.adoption.status" && request.get("wait_ms").is_some() {
+            let mut stop = state.shutdown.clone();
+            let control = require_control(&state)?;
+            let result = tokio::select! {
+                result = control.adoption_status(project, request) => result?,
+                _ = wait_for_shutdown(&mut stop) => return Err(ApiError::Unavailable("shutting_down".into())),
+            };
+            return Ok(Json(with_ok(result)));
+        }
     }
     if matches!(
         request["action"].as_str(),

@@ -509,7 +509,7 @@ fn create_project(s: &mut Store, name: &str) {
     .unwrap();
 }
 
-fn add_project(s: &mut Store, name: &str) {
+pub(in crate::store::work::personal::tests) fn add_project(s: &mut Store, name: &str) {
     create_project(s, name);
     for op in [
         json!({"action":"enable"}),

@@ -405,6 +405,9 @@ fn bind(
         AND (u.request_id=s.request OR (u.body->>'parent_turn'=s.request AND u.body->>'root_question_id'=m.question_id))
       RETURNING source",params![limits.to_string(),field(limits,"project")?,uid,operation,spec.item,field(origin,"request_id")?],|r|r.get::<_,String>(0)).optional()?
       .ok_or_else(||Error::Conflict("unbound_dispatch_item".into()))?;
+    if !spec.after.is_empty() {
+        effective_waits::check_dispatch(tx, operation)?;
+    }
     if !dependencies::ready(tx, &source, &spec.after)? {
         return Ok(ControlOutcome::plain(
             json!({"operation_id":operation,"item":spec.item,"state":"blocked","reason":"waiting_for_dependency"}),
@@ -880,16 +883,17 @@ pub(in crate::store::work) fn tool_tx(
     if t["staffing_resume"].is_object() && t["status"] == "done" {
         return items::staffing::replay(tx, &t, req).map(ControlOutcome::plain);
     }
-    let mut outcome = tool_inner(tx, req, capacity, &t)?;
+    let mut outcome = tool_inner(tx, req, capacity, &t, arrangements_enabled())?;
     progress::monitor(tx, req, &t, &mut outcome.value)?;
     Ok(outcome)
 }
 
-pub(super) fn tool_inner(
+pub(in crate::store::work::personal) fn tool_inner(
     tx: &Transaction<'_>,
     req: &Value,
     capacity: i64,
     t: &Value,
+    arrangements_enabled: bool,
 ) -> Result<ControlOutcome> {
     let manager_action = direct::is_direct(t)
         && matches!(
@@ -984,6 +988,7 @@ pub(super) fn tool_inner(
                     live: &goal_snapshot(tx, t)?,
                     call: &call.id,
                     source: source.as_deref(),
+                    arrangements_enabled,
                 },
                 call.tool,
                 args,

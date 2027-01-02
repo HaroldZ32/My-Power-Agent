@@ -163,10 +163,25 @@ fn publication_candidate_and_independently_supported_release_are_not_interchange
     check = json!({"action":"relation.adoption.check","id":reference["id"],
         "expected_instance":step["expected_instance"]});
     assert_eq!(caller(&p, &check)["entry"], json!({"revision":2}));
+    let mut status = json!({"action":"relation.adoption.status","id":reference["id"],
+        "expected_instance":step["expected_instance"],"wait_ms":0});
+    let registered = caller(&p, &status);
+    assert_eq!(registered["state"], "recorded");
+    assert!(registered.get("entry").is_none());
     p.work(
         json!({"action":"relation.version.revoke","request_id":"revoke",
         "expected_instance":board["instance"],"version":p.board()["version"],"id":release["id"]}),
     );
     assert_eq!(caller(&p, &binding), reference);
     unavailable(&p, &check);
+    status["wait_ms"] = json!(300);
+    let revoked = caller(&p, &status);
+    assert_eq!(revoked["state"], "needs_review");
+    assert_eq!(revoked["reason"], "version_revoked");
+    assert_eq!(revoked["order_id"], step["order_id"]);
+    for field in [
+        "entry", "digest", "revision", "provider", "source", "relation",
+    ] {
+        assert!(revoked.get(field).is_none());
+    }
 }

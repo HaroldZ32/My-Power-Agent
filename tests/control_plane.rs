@@ -2163,12 +2163,13 @@ async fn publication_preview_is_closed_by_default_even_on_the_local_socket() {
     }
 }
 
-const VERSION_EVIDENCE_ACTIONS: [&str; 5] = [
+const VERSION_EVIDENCE_ACTIONS: [&str; 6] = [
     "relation.version.publish",
     "relation.version.revoke",
     "relation.adoption.bind",
     "relation.adoption.cancel",
     "relation.adoption.check",
+    "relation.adoption.status",
 ];
 
 #[tokio::test]

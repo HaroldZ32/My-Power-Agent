@@ -131,6 +131,24 @@ mpa_project relation --name A '{"action":"adoption.cancel","expected_instance":"
 
 可复查[到期、撤权和换版回归](../src/store/work/relation/evidence/required/tests.rs)与[升级和部分恢复回归](../tests/storage/required_input_writer.rs)。
 
+### 查看原采用是否需要复核
+
+在原使用方项目中，用采用回执的 `id` 查询。沿用上述两个隔离开关及本机 Unix 套接字限制。省略 `wait_ms` 时立即返回，指定 0 到 30000 毫秒时最多等待该时长。重连或重启后用相同的实例和采用编号重新查询。
+
+```sh
+mpa_project relation --name A '{"action":"adoption.status","expected_instance":"使用方实例","id":"PA-替换","wait_ms":15000}'
+```
+
+返回原采用编号、使用方工单及修订、截止时间、状态和原因。查询不读取上游正文，不显示提供方、其他使用者或授权明细。
+
+| 状态 | 本机用户可以据此做什么 |
+| --- | --- |
+| `recorded` | 已登记，尚无永久失效标记且未到期。读取前仍须用 `adoption.check` 核对当前来源、步骤和权限。提供方暂停、候选发生变化或改派等情况仍可能使核对失败 |
+| `needs_review` | 原因包括关系撤回 `relation_revoked`、版本授权撤回 `version_revoked`、知识修订失效 `revision_inactive` 和到期 `expired`。停止沿用原引用，在本方工单核对影响。需要其他版本时重新选择并明确绑定 |
+| `cancelled` | 本方已取消这条采用。其他引用独立保留 |
+
+失效写入提交后，守护进程只唤醒等待该实例和采用编号的本机查询。到期按记录的期限唤醒，超时也会重查。断开时不会排队转发通知或正文。撤权生效无需等待提醒送达。历史回执、已发送材料和用户选定的正式版本保持原状。参见[撤权与隔离回归](../tests/work_queue/projects/adoption/revocation.rs)。
+
 ## 有限委托
 
 不任命总经理也能走完以上流程。L1 可以提议 `issue.authorize`，需本机管理权限确认。单项目设备不能批准跨项目目标。L3 默认关闭，启用时需给出两个项目、有效关系、类别及当前任期。可以按需要指定截止时间。一次任期只委托一条定向关系。仅允许为已报告或重开的对应问题创建修复目标，记录实际操作者和委托人。没有 Git 合并权限。

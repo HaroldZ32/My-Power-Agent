@@ -1,3 +1,4 @@
+mod adoptions;
 mod git_operations;
 mod project_imports;
 pub(crate) mod roles;
@@ -107,6 +108,7 @@ pub struct EventBus {
     // invalidation watermarks into a model's internal wakeup stream.
     home: watch::Sender<Value>,
     assignments: watch::Sender<()>,
+    adoptions: adoptions::AdoptionWaiters,
     briefings: tokio::sync::watch::Sender<()>,
     seq: Arc<AtomicU64>,
 }
@@ -123,6 +125,7 @@ impl EventBus {
             personal: broadcast::channel(256).0,
             home: watch::channel(Value::Null).0,
             assignments: watch::channel(()).0,
+            adoptions: Default::default(),
             briefings: tokio::sync::watch::channel(()).0,
         }
     }

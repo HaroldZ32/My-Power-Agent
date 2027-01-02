@@ -987,6 +987,13 @@ impl ControlPlaneHandle {
                     "MPA_CHAT_SCOPE".into(),
                     if context["staffing_resume"].is_object() {
                         "staffing_resume"
+                    } else if (role == ServiceRole::Manager
+                        && context["manager_queue"]["tickets"].is_array())
+                        || (role == ServiceRole::Secretary
+                            && context["dispatch_protocol"] == 2
+                            && context["assignments"]["arrangement_format"] == 1)
+                    {
+                        "coordinated"
                     } else if role == ServiceRole::Secretary
                         && context["dispatch_protocol"] == 2
                         && !context["assignments"].is_object()
@@ -1275,8 +1282,9 @@ impl ControlPlaneHandle {
                 self.event_bus()
                     .personal_event(json!({"request_id":personal,"slow":true}));
             } else {
-                let assignment =
-                    role == ServiceRole::Manager && queued_manager["assignment_ref"].is_string();
+                let assignment = role == ServiceRole::Manager
+                    && (queued_manager["assignment_ref"].is_string()
+                        || queued_manager["tickets"].is_array());
                 let current = if assignment {
                     // Live checks the assignment and resolves its launch
                     // seat in one mailbox transaction.
