@@ -1,0 +1,41 @@
+# W28 配对证据复算
+
+[试验口径与停用条件](plan-m86-m92.zh-CN.md#measurement) · [日常六项](plan-m86-m92.zh-CN.md#daily-check) · [原始观测的范围](daily-baseline.zh-CN.md#观测与配对)
+
+[复算器](../tests/e2e/paired_evidence.py)只读标准输入，输出摘要或 JSON。它不启动模型、不计费、不接触安装、不切换开关。[单测](../tests/e2e/test_paired_evidence.py)只演示协议结构，不能作为 V19 或真人体验成绩。
+
+```sh
+python3 -B tests/e2e/test_paired_evidence.py
+python3 -B tests/e2e/paired_evidence.py --freeze < "$LAB/manifest.json"
+python3 -B tests/e2e/paired_evidence.py --digest "$FROZEN_SHA256" < "$LAB/evidence.json" > "$LAB/report.json"
+```
+
+## 首题前
+
+每批只做 A、B、C、D 中的一组。将清单和引用指向的原件封存在获准隔离区，另存 `--freeze` 输出的摘要，复算时赋给 `FROZEN_SHA256`。摘要能查清单变动，封存时间、证据来源与实测配置须独立核实。只传去标识化正整数引用，禁止对话、提示词、账号、路径、密钥和校验答案入表。所有时长、用量、金额都是非负整数。时间单位为毫秒。
+
+| 清单字段 | 约定 |
+|---|---|
+| `format`、`experiment`、`scope`、`frozen_ms` | `paired.v1`、组别、`observed` 实测或 `fault` 故障或 `protocol` 协议、封存时刻（UTC Unix 毫秒）。三类分批 |
+| `baseline`、`candidate` | 各含配置编号 `id`、完整小写提交号 `commit`、安装包 SHA-256 `build`、写入版本 `writer`、宿主版本与实际模型档位 `hosts`、任职 `seats` 和开关 `flags` 引用 |
+| `tools`、`permissions`、`models`、`quota`、`concurrency`、`unit` | 同等工具、权限、获准模型、额度的引用，并发上限和统一计价单位引用。没有共同计价口径时 `unit` 置空 |
+| 有序数组 `pairs` | 每项含唯一编号 `id`、`kind`（`software` 或 `noncode`）、数据 `data`、独立预期成果和检查法 `oracle`、全批唯一原目标编号数组 `goals`、交替先行侧 `first`（`baseline` 或 `candidate`）、观察窗口 `window_ms`、硬期限 `deadline_ms` 和每侧单次费用上限 `cap`。无硬期限或未设金额上限时相应字段用 `null`。C 另列封存的重要错误编号数组 `seeds`。D 首个目标最紧急，其余为普通目标 |
+
+A 首题前登记六对，每对一个目标，前四项软件与非代码各二，后两项各一。B–D 都要覆盖两类，各组至少三对。保留首对和失败。隔离两侧状态，使用同等资料、独立新交互。A 候选共用连续隔离库。M85 现状、B 的额外单人对照和故障试验单列。
+
+## 观察后
+
+`evidence.json` 含原清单 `manifest` 和记录数组 `runs`。每条含独立交互编号 `id`、配对编号 `pair`、一侧 `side`、实际配置编号 `config`、数据引用 `data`、隔离库编号 `state`、用户发出时刻 `start_ms`（UTC Unix 毫秒）、窗口内已观察时长 `elapsed_ms` 和 `goals`。同批同题同侧只留首轮。重复键、重复目标或重复交互会被拒绝。缺整侧或目标直接省略，报告仍保留登记位。
+
+- `goals` 各项有原目标 `id` 和 `state`。取值为 `accepted`、`failed`、`abandoned`、`unknown`、`timeout`、`pending`、`observer_error`、`unstarted`、`unsupported`。超窗保留截点的 `timeout`，未启动或不支持另列。验收只记最终 `revision` 一次。有依据时填首轮通过布尔值 `first_pass`、首次进展 `progress_ms`，已验收项另填首次合格可取 `usable_ms` 与签收 `accepted_ms`。各目标共用发出时刻，均填相对偏移。
+- `waits` 是 `[类别, 开始, 结束]` 数组，类别为 `user/resource/upstream/rework/rate_limit`。经本人同意且有真实记录才填 `human`，内含 `consent` 为真、日志引用 `log` 及 `events` 数组，每项为 `[决定编号, 类别, 开始, 结束]`，类别为 `clarify/authorize/accept/coordinate/rescue`。共用决定只计一次，所有区间左闭右开，重叠取并集。
+- `quality` 记录 `omissions/rework/reruns/wrong_versions/amount_errors` 次数。`breaches` 逐次列出 `disclosure/duplicate_effect/missed_alert/wrong_acceptance/lost_protection`。确认没有才填空数组。C 的 `review` 含独立记录引用 `record`、发现与修复编号数组 `found/repaired`、误报数 `false_positives`、修复耗时 `fix_ms` 和独立评估布尔值 `worthwhile`。D 候选另附实际采纳记录引用 `adoption`。
+- `usage` 按提供方和模型各一行，含 `provider/model` 引用、调用数 `calls`，另填已知的 `input/output/cache_read/cache_write/total` token 数。`bill` 含唯一费用凭据引用 `receipt`、`unit`、`amount` 和 `basis`（实付 `invoice` 或可信上界 `upper`）。须覆盖失败、协调与重试。缺凭据时省略，不能按 token 估价。
+
+## 读报告
+
+`pairs` 逐对列原数、缺口和候选减对照的 `delta`。`overall` 与 `by_kind` 分列覆盖、分母、中位数、最差值和判定理由。人手、账单或可用时间缺证时不算对应收益。并行目标取最后合格时刻，D 单看最急目标的速度，另核同窗验收总数与普通进展。通过率分母为全部已尝试目标，未知首轮结果单列。用量覆盖按提供方和模型的已报运行数计。
+
+A 要求候选首次可用耗时中位数不超过对照的 1.30 倍，另查慢逾 30% 的对数是否过半、质量是否退步和用户是否救援。B 看多数减少人工传话且无遗漏，C 看额外修复重要错误是否值得，D 看实际采纳后的紧急速度、总验收和普通进展。
+
+超额实付、零容忍项或 A 至少三对可比且多数慢逾 30% 会标 `stop`，上界可能超额则待核。其余为 `revert` 退回、`on_demand` 按需或仅建议、`continue_trial` 可继续试验。逐类核对 `stopped_kinds`，每个细类至少三对才判断收益。每次新证据到手即可复算，停用由操作者执行。默认启用始终另审相关 V 项、回退、同版六项和真人体验。
