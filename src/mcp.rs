@@ -907,15 +907,23 @@ fn tools_for_env(
                 chat_plans_enabled,
             ));
             if let Ok(protocol) = std::env::var("MPA_CHAT_PROTOCOL") {
+                let scope = std::env::var("MPA_CHAT_SCOPE").unwrap_or_default();
                 if !matches!(role, "delegated_manager" | "planning_manager")
                     && matches!(protocol.as_str(), "2" | "2-bound")
                 {
-                    let scope = std::env::var("MPA_CHAT_SCOPE").unwrap_or_default();
-                    configure_personal_v2(&mut available, role, &protocol, scope.is_empty());
+                    configure_personal_v2(
+                        &mut available,
+                        role,
+                        &protocol,
+                        scope.is_empty() || scope == "coordinated",
+                    );
                     if role == "personal_secretary" && protocol == "2" && scope == "staffing_resume"
                     {
                         configure_staffing_resume(&mut available);
                     }
+                }
+                if scope == "coordinated" {
+                    agent_channel::store::configure_coordinated_tools(role, &mut available);
                 }
             }
             return available;
@@ -1748,7 +1756,7 @@ pub async fn serve_fs_read(root: &Path) -> MainResult<()> {
 
 async fn serve_rpc_stdio(
     server_name: &str,
-    tools: Vec<Value>,
+    mut tools: Vec<Value>,
     backend: McpBackend,
 ) -> MainResult<()> {
     let output = Arc::new(Mutex::new(async_io::stdout()));
@@ -1817,11 +1825,15 @@ async fn serve_rpc_stdio(
                     if let McpBackend::Channel(client) = &backend {
                         // An older server may not support version observations.
                         // A missing diagnostic must not block tool discovery.
-                        let _ = tokio::time::timeout(
+                        let observation = tokio::time::timeout(
                             Duration::from_secs(1),
                             client.call("run_protocol", json!({"protocol":protocol})),
                         )
                         .await;
+                        if matches!(observation, Ok(v) if v["ok"] == true && v["member_submit_once"] == true)
+                        {
+                            work::offer_submit_once(&mut tools);
+                        }
                     }
                 }
                 if tools.iter().any(|t| t["name"] == "project_lookup") {
