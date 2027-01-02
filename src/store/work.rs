@@ -77,6 +77,13 @@ pub(super) use snapshots::{
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
+    // Constructed only by the local admin comparison. Neither WorkCommand::User
+    // nor a Run or an MCP tool may request this internal list of read plans.
+    #[non_exhaustive]
+    JointAuthorization {
+        project: String,
+        request: Value,
+    },
     DirectRun {
         run: String,
         actor: String,
@@ -2913,6 +2920,17 @@ impl Store {
 
     pub(super) fn work_control(&mut self, command: WorkCommand) -> Result<ControlOutcome> {
         match command {
+            WorkCommand::JointAuthorization { project, request } => {
+                if !personal::readiness_enabled()
+                    || std::env::var("MPA_JOINT_MATERIAL").as_deref() != Ok("on")
+                {
+                    return invalid("joint_material_disabled");
+                }
+                let tx = self.db.transaction()?;
+                let result = relation::evidence::joint::access::approve(&tx, &project, &request)?;
+                tx.commit()?;
+                Ok(ControlOutcome::plain(result))
+            }
             WorkCommand::Models { request } => self.models(&request),
             WorkCommand::RoleModels { request, installed } => {
                 roles::request(&mut self.db, &request, &installed)

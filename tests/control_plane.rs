@@ -2226,6 +2226,18 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
     let queue = http.work_queue("proj-rest").await.unwrap();
     assert_eq!(queue.project_name, "proj-rest");
     assert_eq!(queue.revision, 0);
+    for action in ["relation.joint.preview", "relation.joint.compare"] {
+        assert!(http
+            .work("proj-rest", json!({"action":action}))
+            .await
+            .unwrap_err()
+            .contains("joint_material_local_only"));
+        assert!(unix
+            .work("proj-rest", json!({"action":action}))
+            .await
+            .unwrap_err()
+            .contains("joint_material_disabled"));
+    }
     for action in VERSION_EVIDENCE_ACTIONS {
         assert!(http
             .work("proj-rest", json!({"action":action}))

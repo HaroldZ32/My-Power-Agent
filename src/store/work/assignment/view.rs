@@ -5,7 +5,9 @@ use aws_lc_rs::hmac;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use facts::Record;
 mod matters;
-pub(in crate::store::work) use matters::{arrangement_request as arrangement, request as matters};
+pub(in crate::store::work) use matters::{
+    arrangement_request as arrangement, joint, request as matters,
+};
 const SIZE: usize = 8;
 const CHARS: usize = 160;
 

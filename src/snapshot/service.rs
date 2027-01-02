@@ -1,6 +1,7 @@
 use super::git::{private, BareGit};
 mod composition;
 mod import;
+mod joint;
 mod migration;
 mod runs;
 use super::tree::{self, Archive, Scan};

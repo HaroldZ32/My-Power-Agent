@@ -1718,6 +1718,18 @@ async fn work_request(
     AxumPath(project): AxumPath<String>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if matches!(
+        request["action"].as_str(),
+        Some("relation.joint.preview" | "relation.joint.compare")
+    ) {
+        if state.mode != "live-unix" || state.bearer_token.is_some() {
+            return Err(ControlError::Invalid("joint_material_local_only".into()).into());
+        }
+        let result = require_control(&state)?
+            .compare_material(&project, &request)
+            .await?;
+        return Ok(Json(with_ok(result)));
+    }
     if (matches!(
         request["action"].as_str(),
         Some("runtime.preview" | "runtime.batch" | "runtime.forget")
