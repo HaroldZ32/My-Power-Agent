@@ -21,6 +21,7 @@ pub enum RunUpdate {
 #[derive(Clone, Debug)]
 pub enum AttemptUpdate {
     Authorize,
+    Discover(String),
     Tool,
     Prepared(u32),
     Sending(Option<u32>),
