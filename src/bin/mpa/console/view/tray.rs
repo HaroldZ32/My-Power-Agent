@@ -317,10 +317,15 @@ impl Tray {
         let writing = self.note.is_some() && self.confirm.is_none();
         if self.refreshing() {
             f.render_widget(
-                Paragraph::new(tr(
-                    "Refreshing assignments · Esc to close",
-                    "正在重新核对交办 · Esc 返回",
-                )),
+                Paragraph::new(format!(
+                    "{}\n{}",
+                    tr(
+                        "Refreshing assignments · R reconnect · Esc to close",
+                        "正在重新核对交办 · R 重连 · Esc 返回",
+                    ),
+                    visible(message)
+                ))
+                .wrap(Wrap { trim: true }),
                 area,
             );
             return;

@@ -8,6 +8,29 @@ fn stale() -> String {
     .into()
 }
 
+#[cfg(test)]
+#[test]
+fn tray_order_activity_checks_the_version_on_the_fresh_room_board() {
+    let id = mint_random_hex(12).unwrap();
+    let board = json!({"orders":[{"id":id,"version":4}]});
+    assert!(check_order_link(&board, &json!({"id":id,"order_version":4})).is_ok());
+    assert!(check_order_link(&board, &json!({"id":id,"order_version":3})).is_err());
+    assert!(check_order_link(&board, &json!({"id":id,"order_version":null})).is_err());
+}
+
+fn check_order_link(board: &Value, link: &Value) -> Result<()> {
+    if let Some(version) = link.get("order_version") {
+        if !version.is_u64()
+            || !items(&board["orders"])
+                .iter()
+                .any(|o| o["id"] == link["id"] && o["version"] == *version)
+        {
+            return Err(stale());
+        }
+    }
+    Ok(())
+}
+
 impl App {
     // An overview decision may be older than the inbox's first page. Resolve
     // its stable ID once, without walking all intervening pages or reusing
@@ -122,6 +145,9 @@ impl App {
                 .insert(tr("Add a project member", "给这个工程加一名成员")),
             "activity" => {
                 let id = link["id"].as_str().ok_or_else(stale)?;
+                if link["kind"] == "order" {
+                    check_order_link(&next.data["board"], link)?;
+                }
                 Self::focus_decision(client, name, &mut next.data, text(&link["kind"]), id).await?;
                 if link["kind"] == "matter"
                     && !next.room.matters.iter().any(|m| m["matter_id"] == id)

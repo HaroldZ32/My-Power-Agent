@@ -589,6 +589,24 @@ impl App {
         None
     }
 
+    fn operation_failed(&mut self, message: String) {
+        self.notice.clear();
+        if let Some(tray) = &mut self.personal.tray {
+            // The tray owns the whole frame and keyboard. Keep the error
+            // with the draft and require a new preview before any retry.
+            tray.confirm = None;
+            self.notice = message;
+        } else if let Some(panel) = &mut self.models {
+            panel.message = message;
+        } else if let Some(panel) = &mut self.staffing {
+            panel.failed(message);
+        } else if let Some(panel) = &mut self.intake {
+            panel.message = message;
+        } else {
+            self.dialog = Some(Dialog::Notice(message));
+        }
+    }
+
     fn key(&mut self, key: KeyEvent) -> Option<(Op, String)> {
         use KeyCode::*;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == Char('c') {
@@ -1418,6 +1436,7 @@ async fn session(
                         || app.conference.is_some()
                         || matches!(app.tab, Tab::Work | Tab::People)));
             let focus = app.focus();
+            let had_tray = app.personal.tray.is_some();
             let closing_native = app
                 .personal
                 .panel
@@ -1470,7 +1489,9 @@ async fn session(
             // Events already buffered by the terminal predate any newly
             // displayed request. They must not confirm a different revision.
             if focus != app.focus()
-                && (closing_native
+                && (had_tray
+                    || app.personal.tray.is_some()
+                    || closing_native
                     || app.personal.panel.is_some()
                     || matches!(app.dialog, Some(Dialog::Confirm(..))))
             {
@@ -1505,22 +1526,11 @@ async fn session(
                     e
                 };
                 if op == Op::Refresh {
-                    app.personal.stream = None;
-                    app.reset_personal_view(false);
+                    app.disconnect_views();
                     app.nav.stream = None;
                     app.room.stream = None;
-                    app.composer.disconnected = true;
                 }
-                app.notice.clear();
-                if let Some(panel) = &mut app.models {
-                    panel.message = e;
-                } else if let Some(panel) = &mut app.staffing {
-                    panel.failed(e);
-                } else if let Some(panel) = &mut app.intake {
-                    panel.message = e;
-                } else {
-                    app.dialog = Some(Dialog::Notice(e));
-                }
+                app.operation_failed(e);
             }
         }
     }

@@ -43,16 +43,31 @@ impl Tray {
         } else {
             "list"
         };
-        (
-            format!(
-                "{}:{}:{}:{}",
-                mode,
-                self.lane,
-                text(&self.chosen()["assignment_ref"]),
-                self.checking
-            ),
-            self.index,
-        )
+        // Queued keys belong to the exact target the user saw. The same
+        // screen and index can refer to a different occurrence on refresh.
+        let row = self.chosen();
+        let check = self.checks.get(self.checking).unwrap_or(&Value::Null);
+        let target = &row["target"];
+        let key = json!([
+            mode,
+            self.lane,
+            row["assignment_ref"],
+            row["revision"],
+            row["operation_id"],
+            row["state"],
+            target["project"],
+            target["instance"],
+            target["order_id"],
+            target["order_version"],
+            self.notice()["notice_id"],
+            self.pending()["id"],
+            self.pending()["revision"],
+            self.checking,
+            check["id"],
+            check["run"],
+            check["version"]
+        ]);
+        (key.to_string(), self.index)
     }
     pub fn chosen(&self) -> &Value {
         if self.detail.is_object() {
@@ -204,6 +219,8 @@ impl App {
         if tray.refreshing() {
             if key.code == Esc {
                 self.personal.tray = None;
+            } else if matches!(key.code, Char('r' | 'R')) && key.kind == KeyEventKind::Press {
+                return Some((Op::Refresh, String::new()));
             }
             return None;
         }
@@ -430,7 +447,7 @@ impl App {
     }
 
     pub(super) async fn tray_action(&mut self, client: &AdminClient, command: &str) -> Result<()> {
-        if !self.personal.secretary() {
+        if !self.personal.secretary() || !self.capability("personal.matters.v1") {
             return Err(STALE.into());
         }
         let mut tray = if command == "open" {

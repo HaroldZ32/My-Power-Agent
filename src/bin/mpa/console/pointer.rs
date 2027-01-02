@@ -234,10 +234,18 @@ impl App {
         if !self.pointer.enabled {
             return None;
         }
-        if self.personal.tray.is_some() {
+        if let Some(tray) = &mut self.personal.tray {
+            if tray.note.is_some() {
+                match m.kind {
+                    ScrollUp => tray.scroll = tray.scroll.saturating_sub(1),
+                    ScrollDown => tray.scroll = tray.scroll.saturating_add(1),
+                    _ => {}
+                }
+                return None;
+            }
             return match m.kind {
-                ScrollUp => self.key(KeyCode::Up.into()),
-                ScrollDown => self.key(KeyCode::Down.into()),
+                ScrollUp => self.tray_key(KeyCode::Up.into()),
+                ScrollDown => self.tray_key(KeyCode::Down.into()),
                 _ => None,
             };
         }

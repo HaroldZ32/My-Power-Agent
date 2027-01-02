@@ -230,6 +230,10 @@ impl App {
 
     pub(super) fn invalidate_views(&mut self, hint: Option<&Value>) {
         self.reset_personal_view(false);
+        self.invalidate_project_views(hint);
+    }
+
+    fn invalidate_project_views(&mut self, hint: Option<&Value>) {
         self.direct.invalidate(hint);
         self.clear_room(hint);
         self.nav.invalidate();
@@ -240,7 +244,8 @@ impl App {
     pub(super) fn disconnect_views(&mut self) {
         self.view_signals = None;
         self.personal.stream = None;
-        self.invalidate_views(None);
+        self.disconnect_personal_view();
+        self.invalidate_project_views(None);
         self.composer.disconnected = true;
     }
 

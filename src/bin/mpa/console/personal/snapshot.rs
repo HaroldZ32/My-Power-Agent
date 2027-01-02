@@ -3,6 +3,16 @@ use crate::console::snapshot::{now, Cursor, Decision};
 
 impl App {
     pub(in crate::console) fn reset_personal_view(&mut self, reload: bool) {
+        self.reset_personal(reload, reload);
+    }
+
+    pub(in crate::console) fn disconnect_personal_view(&mut self) {
+        // No automatic queue restart while disconnected. A suspended
+        // position cannot display data or authorize a decision.
+        self.reset_personal(false, true);
+    }
+
+    fn reset_personal(&mut self, reload: bool, keep_position: bool) {
         let thread = &mut self.personal;
         thread.revision += 1;
         thread.cursor = Cursor::blocked(None);
@@ -17,7 +27,7 @@ impl App {
         thread.assignment_alerts.clear();
         thread.notices = Value::Null;
         thread.tray = thread.tray.take().and_then(|tray| {
-            if reload && thread.secretary() {
+            if keep_position && thread.secretary() {
                 tray.suspend(thread.identity(), &thread.session)
             } else {
                 None

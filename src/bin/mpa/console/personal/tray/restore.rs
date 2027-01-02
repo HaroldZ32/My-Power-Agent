@@ -218,6 +218,36 @@ mod tests {
     }
 
     #[test]
+    fn tray_disconnect_keeps_only_lookup_and_draft_until_authorized_reconnect() {
+        let mut app = App::default();
+        app.personal.peer = json!({"address":{"role":"secretary","identity":opaque()}});
+        app.personal.session = json!(opaque());
+        let draft = opaque();
+        let mut note = Editor::default();
+        note.insert(&draft);
+        app.personal.tray = Some(Tray {
+            detail: json!({"assignment_ref":opaque(),"revision":1,"operation_id":opaque()}),
+            result: Some(opaque()),
+            note: Some(note),
+            confirm: Some(json!({"run":opaque()})),
+            ..Default::default()
+        });
+        app.disconnect_views();
+        app.disconnect_views();
+        let hidden = app.personal.tray.as_ref().unwrap();
+        assert!(hidden.confirm.is_none() && hidden.result.is_none() && hidden.detail.is_null());
+        let pos = hidden.paused.as_ref().unwrap();
+        assert!(pos.query.is_some());
+        assert_eq!(pos.note.as_ref().unwrap().text, draft);
+        assert!(matches!(
+            app.key(KeyCode::Char('r').into()),
+            Some((Op::Refresh, _))
+        ));
+        app.invalidate_views(None);
+        assert!(app.personal.tray.is_none());
+    }
+
+    #[test]
     fn tray_restores_draft_only_for_the_same_unknown_run_never_the_confirm() {
         let run = opaque();
         let target =

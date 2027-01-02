@@ -114,7 +114,9 @@ impl App {
         tray: &mut Tray,
         command: &str,
     ) -> Result<bool> {
-        if command == "pending" || command == "go" && tray.pending().is_object() {
+        if command == "pending"
+            || command == "go" && tray.result.is_none() && tray.pending().is_object()
+        {
             self.open_tray_request(client, tray).await?;
             return Ok(true);
         }
@@ -187,7 +189,7 @@ impl App {
             self.review_ready(client, &scope.to_string()).await?;
         } else {
             let req = json!({"view":"activity","project":project,"instance":target["instance"],
-                "kind":"order","id":target["order_id"]});
+                "kind":"order","id":target["order_id"],"order_version":target["order_version"]});
             self.project_decisions(client, &req.to_string()).await?;
         }
         Ok(true)
@@ -211,6 +213,59 @@ mod tests {
             "lane":"decision","handler":"human","actions":["history","inspect_run"],"target":target,"pending":[],
             "notices":{"items":[{"notice_id":opaque(),"kind":"root_reconcile","created_ms":42}]},
             "history":{"revisions":[{"revision":3,"kind":"revise","created_ms":33}]}})
+    }
+
+    #[test]
+    fn tray_focus_changes_when_a_notice_request_or_version_is_replaced_in_place() {
+        let t = target();
+        let mut tray = Tray {
+            detail: detail(&t),
+            ..Default::default()
+        };
+        tray.detail["pending"] = json!([{"id":opaque(),"revision":1}]);
+        tray.detail["notices"] = json!({"items":[{"notice_id":opaque()}]});
+        let initial = tray.focus();
+        for pointer in [
+            "/revision",
+            "/operation_id",
+            "/target/order_version",
+            "/target/instance",
+            "/target/order_id",
+            "/pending/0/id",
+            "/pending/0/revision",
+            "/notices/items/0/notice_id",
+        ] {
+            let mut fresh = tray.clone();
+            *fresh.detail.pointer_mut(pointer).unwrap() = json!(opaque());
+            assert_ne!(initial, fresh.focus(), "{pointer}");
+        }
+    }
+
+    #[test]
+    fn tray_errors_are_visible_in_place_and_never_leave_a_hidden_dialog() {
+        let mut app = home();
+        app.personal.tray = Some(Tray {
+            detail: detail(&target()),
+            note: Some(Editor::default()),
+            confirm: Some(json!({"run":opaque()})),
+            ..Default::default()
+        });
+        let error = opaque();
+        app.operation_failed(error.clone());
+        let tray = app.personal.tray.as_ref().unwrap();
+        assert!(tray.confirm.is_none() && tray.note.is_some() && app.dialog.is_none());
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(90, 26)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let symbols = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(symbols.contains(&error));
+        app.key(KeyCode::F(7).into());
+        assert!(app.personal.tray.is_none() && app.dialog.is_none());
     }
 
     #[test]
