@@ -92,6 +92,25 @@ impl Sample {
     }
 }
 
+// A fresh dependency can account for both the wait and its missing
+// snapshot. An independent lock means completing this order is not enough.
+// Return the orders so a scoped reader can filter before counting.
+pub(super) fn direct_waits<'a>(
+    p: &'a ProjectRecord,
+    b: &'a Board,
+    o: &'a Order,
+) -> impl Iterator<Item = &'a Order> {
+    let blocker = format!("dependency:{}", o.id);
+    let snapshot = format!("missing_snapshot:{}", o.id);
+    b.orders.iter().filter(move |d| {
+        if d.state != "READY" || !d.depends_on.contains(&o.id) || !b.dispatch.order(b, d) {
+            return false;
+        }
+        let reasons = b.blockers(d, p);
+        reasons == [blocker.as_str()] || reasons == [blocker.as_str(), snapshot.as_str()]
+    })
+}
+
 impl Head {
     fn capture(
         db: &Connection,
@@ -118,23 +137,6 @@ impl Head {
         let source = seat
             .and_then(|s| s.source_ref.as_ref())
             .map(|s| sha256_hex(&json!([s.kind, s.source_id, s.revision]).to_string()));
-        // Count only direct, otherwise unblocked prerequisites. Never inspect
-        // goals, prose, cross-project payloads, or infer a due date.
-        let blocker = format!("dependency:{}", o.id);
-        let snapshot = format!("missing_snapshot:{}", o.id);
-        let waits = b
-            .orders
-            .iter()
-            .filter(|d| {
-                d.state == "READY" && d.depends_on.contains(&o.id) && b.dispatch.order(b, d)
-            })
-            .filter(|d| {
-                // A fresh dependency has no snapshot yet. Both blockers
-                // describe this one prerequisite, never an unrelated lock.
-                let reasons = b.blockers(d, p);
-                reasons == [blocker.as_str()] || reasons == [blocker.as_str(), snapshot.as_str()]
-            })
-            .count();
         Self {
             key,
             instance: uid.into(),
@@ -143,7 +145,7 @@ impl Head {
             version: o.version,
             owner: o.owner.clone(),
             source,
-            waits,
+            waits: direct_waits(p, b, o).count(),
             rank,
             // The queue scan cannot attest to a Git probe, composition or
             // scope change, or reserve a retry budget for a different head.

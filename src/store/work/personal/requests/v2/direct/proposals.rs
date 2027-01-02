@@ -62,8 +62,7 @@ fn preview(db: &Connection, turn: &Value, tool: &str, a: &Value) -> Result<Value
         "chat_coordination" => {
             models::check_fields(a, &["action", "project_ref", "conflict_ref", "item"])?;
             let key = field(a, "conflict_ref")?;
-            let mut row = scope
-                .rows(db, uid, "coordination")?
+            let mut row = conflicts(db, &scope.manager, &scope.refs, Some(uid), false)?
                 .into_iter()
                 .find(|row| row["conflict_ref"] == key)
                 .ok_or_else(|| Error::Conflict("coordination_changed".into()))?;
