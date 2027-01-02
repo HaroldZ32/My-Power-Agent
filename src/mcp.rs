@@ -907,15 +907,23 @@ fn tools_for_env(
                 chat_plans_enabled,
             ));
             if let Ok(protocol) = std::env::var("MPA_CHAT_PROTOCOL") {
+                let scope = std::env::var("MPA_CHAT_SCOPE").unwrap_or_default();
                 if !matches!(role, "delegated_manager" | "planning_manager")
                     && matches!(protocol.as_str(), "2" | "2-bound")
                 {
-                    let scope = std::env::var("MPA_CHAT_SCOPE").unwrap_or_default();
-                    configure_personal_v2(&mut available, role, &protocol, scope.is_empty());
+                    configure_personal_v2(
+                        &mut available,
+                        role,
+                        &protocol,
+                        scope.is_empty() || scope == "coordinated",
+                    );
                     if role == "personal_secretary" && protocol == "2" && scope == "staffing_resume"
                     {
                         configure_staffing_resume(&mut available);
                     }
+                }
+                if scope == "coordinated" {
+                    agent_channel::store::configure_coordinated_tools(role, &mut available);
                 }
             }
             return available;

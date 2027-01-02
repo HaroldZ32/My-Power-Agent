@@ -987,6 +987,13 @@ impl ControlPlaneHandle {
                     "MPA_CHAT_SCOPE".into(),
                     if context["staffing_resume"].is_object() {
                         "staffing_resume"
+                    } else if (role == ServiceRole::Manager
+                        && context["manager_queue"]["tickets"].is_array())
+                        || (role == ServiceRole::Secretary
+                            && context["dispatch_protocol"] == 2
+                            && context["assignments"]["arrangement_format"] == 1)
+                    {
+                        "coordinated"
                     } else if role == ServiceRole::Secretary
                         && context["dispatch_protocol"] == 2
                         && !context["assignments"].is_object()

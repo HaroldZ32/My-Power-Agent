@@ -2,6 +2,7 @@
 //! and receiving advice does not itself authorize a work order.
 use super::*;
 use crate::store::dispatch::{Action::Manager, Binding};
+mod coordinated;
 
 // Older workbench, chat-plan and structured API operations share this ledger.
 // Join either the exact chat call or the sealed project API request. Both
@@ -461,7 +462,22 @@ impl Job {
     // No live reads or disclosure here. Reconstruct precisely the ticket
     // checked by the send fence from its immutable assignment proposal.
     fn assignment_ticket(&self, id: &str) -> Result<Value> {
-        let limits = &self.constraints;
+        Self::frozen_ticket(
+            id,
+            &self.binding.uid,
+            &self.operation,
+            &self.attempt,
+            &self.constraints,
+        )
+    }
+
+    fn frozen_ticket(
+        id: &str,
+        uid: &str,
+        operation: &str,
+        attempt: &str,
+        limits: &Value,
+    ) -> Result<Value> {
         let selected = &limits["resolved_assignee"];
         let (agent, identity, term) = if selected.is_object() {
             (
@@ -476,10 +492,8 @@ impl Job {
                 &limits["appointment"],
             )
         };
-        let reference = sha256_hex(
-            &json!([self.operation, self.binding.uid, agent, identity, term]).to_string(),
-        );
-        Ok(json!({"operation_id":self.operation,"attempt":self.attempt,
+        let reference = sha256_hex(&json!([operation, uid, agent, identity, term]).to_string());
+        Ok(json!({"operation_id":operation,"attempt":attempt,
             "manager":limits["manager"],"epoch":limits["manager_epoch"],"version":limits["manager_version"],
             "assignee_ref":reference,"agent":agent,"identity":identity,"appointment":term,
             "assignment_ref":id,"assignment_revision":limits["assignment_revision"]}))
@@ -491,6 +505,19 @@ impl Job {
             return conflict("manager_context_changed");
         }
         Ok(fresh["context"].clone())
+    }
+
+    fn check_advice(ticket: &Value, args: &Value) -> Result<()> {
+        models::check_fields(args, &["operation_id", "assignee_ref", "recommendation"])?;
+        if args["assignee_ref"] != ticket["assignee_ref"]
+            || !matches!(
+                args["recommendation"].as_str(),
+                Some("as_requested" | "needs_review")
+            )
+        {
+            return invalid("invalid_manager_advice");
+        }
+        Ok(())
     }
 
     fn tool(&self, db: &Connection, req: &Value) -> Result<Value> {
@@ -521,15 +548,7 @@ impl Job {
                 _ => invalid("invalid_chat_view"),
             };
         }
-        models::check_fields(args, &["operation_id", "assignee_ref", "recommendation"])?;
-        if args["assignee_ref"] != ticket["assignee_ref"]
-            || !matches!(
-                args["recommendation"].as_str(),
-                Some("as_requested" | "needs_review")
-            )
-        {
-            return invalid("invalid_manager_advice");
-        }
+        Self::check_advice(ticket, args)?;
         let reply = json!({"ticket":ticket,"submission":args});
         let replay = self.receipt.as_ref() == Some(&reply);
         if !replay {
@@ -699,11 +718,18 @@ pub(in crate::store::work) fn handle(tx: &Transaction<'_>, req: &Value) -> Resul
             req["after"].as_i64().unwrap_or_default(),
         )?));
     }
+    if req["ticket"].get("tickets").is_some() {
+        return coordinated::handle(tx, req, phase).map(ControlOutcome::plain);
+    }
+    single(tx, req, phase)
+}
+
+fn single(tx: &Transaction<'_>, req: &Value, phase: &str) -> Result<ControlOutcome> {
     let job = Job::load(tx, &req["ticket"])?;
     let mut out = match phase {
         "finish" => job.finish(tx)?,
         "inspect" if job.state == "reserved" => match job.inspect(tx) {
-            Ok(value) => ControlOutcome::plain(value),
+            Ok(value) => ControlOutcome::plain(coordinated::inspect(tx, &job, value)?),
             Err(e) => job.blocked(tx, e)?,
         },
         "send" if job.state == "reserved" => {
