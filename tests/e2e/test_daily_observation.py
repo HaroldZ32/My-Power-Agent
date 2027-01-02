@@ -335,9 +335,11 @@ class Usage(unittest.TestCase):
         def submit(run, actions, *, joint=False, delivery=None, composition="c", implementation="m",
                    verification="v", stage="leader_submit", refs=None, **options):
             m = dict(run=implementation, state="SUBMITTED" if joint else "ACCEPTED")
-            v = dict(run=verification, state="SUBMITTED", **(delivery or {}))
+            v = {"run": verification, "state": "SUBMITTED", **(delivery or {})}
             claim = dict(reviews=dict(o2=m, o3=v))
             request = dict(action="submit", actions=actions, integration_id=composition)
+            if actions is None:
+                del request["actions"]
             if refs is not None:
                 request["review_refs"] = refs
             record(run, "o1", claim, request, stage=stage, **options)
@@ -347,6 +349,15 @@ class Usage(unittest.TestCase):
         submit("wrong-mapping", [check], refs={"o3": member["review_ref"]})
         submit("mapped-null", [implicit], refs={"o3": None}, delivery=seen)
         submit("claim-bound", [implicit], delivery=seen, path="standard")
+        prior = dict(seen, state="ACCEPTED", version=4)
+        submit("previously-accepted", [], delivery=prior, path="standard")
+        submit("previously-accepted-no-actions", None, delivery=prior, path="standard")
+        submit("previously-accepted-failed", [], delivery=prior, state="FAILED")
+        submit("previously-accepted-wrong-instance", [], delivery=prior, verification="v2")
+        submit("previously-accepted-wrong-version", [], delivery=dict(prior, version=3))
+        submit("previously-accepted-other-output", [], delivery=dict(prior, snapshot_id="another"))
+        submit("previously-accepted-twice", [check], delivery=prior)
+        submit("previously-accepted-not-joint", [member, check], delivery=prior, joint=True)
         submit("changed", [implicit], delivery=dict(seen, version=4))
         submit("missing", [implicit])
         submit("explicit-null", [dict(implicit, review_ref=None)], delivery=seen)

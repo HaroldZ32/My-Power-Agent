@@ -116,18 +116,30 @@ def _stages(db):
             AND coalesce(n.type,'text')='text' AND coalesce(a.action->>'review_ref'=n.value,1)),
         accepts AS (
           -- inspection::validate authenticates supplied references at finish.
-          SELECT * FROM supplied WHERE ref IS NULL OR (length(ref)=32 AND ref NOT GLOB '*[^0-9a-f]*')),
+          SELECT * FROM supplied WHERE ref IS NULL OR (length(ref)=32 AND ref NOT GLOB '*[^0-9a-f]*')
+          GROUP BY run,child HAVING count(*)=1),
         submissions AS (
           SELECT l.run,
-            CASE WHEN m.value->>'state'='SUBMITTED' AND json_array_length(l.request,'$.actions')=2
+            CASE WHEN m.value->>'state'='SUBMITTED' AND v.value->>'state'='SUBMITTED'
+                      AND json_array_length(l.request,'$.actions')=2
                       AND ma.direct AND va.direct AND ma.ref<>va.ref THEN 'single_review'
-                 WHEN m.value->>'state'='ACCEPTED' AND json_array_length(l.request,'$.actions')=1
-                      AND (va.ref IS NOT NULL OR (
-                        -- validate_reviews also permits the exact delivery seen at claim.
+                 WHEN m.value->>'state'='ACCEPTED' AND (
+                      (v.value->>'state'='SUBMITTED' AND json_array_length(l.request,'$.actions')=1
+                       AND va.ref IS NOT NULL)
+                      OR (
+                        -- validate_reviews and promotion::verify permit an exact delivery
+                        -- seen at claim. A previously accepted check needs no second action.
                         v.value->>'owner'=vr.owner AND json_type(v.value,'$.commit')='null'
                         AND json_type(v.value,'$.version')='integer'
                         AND json_type(vr.claim,'$.order_version')='integer'
-                        AND v.value->>'version'=(vr.claim->>'order_version')+1
+                        AND ((v.value->>'state'='SUBMITTED' AND va.child=v.key
+                              AND json_array_length(l.request,'$.actions')=1
+                              AND v.value->>'version'=(vr.claim->>'order_version')+1)
+                             OR (v.value->>'state'='ACCEPTED'
+                              AND (json_type(l.request,'$.actions') IS NULL OR
+                                   (json_type(l.request,'$.actions')='array' AND json_array_length(l.request,'$.actions')=0))
+                              AND NOT EXISTS (SELECT 1 FROM json_each(l.request,'$.review_refs'))
+                              AND v.value->>'version'=(vr.claim->>'order_version')+2))
                         AND v.value->>'snapshot_id'=vr.result->>'snapshot_id'
                         AND vr.result->>'action'='submit' AND json_type(vr.result,'$.passed')='true'
                         AND vr.ended_ms BETWEEN vr.started_ms AND l.started_ms))
@@ -143,9 +155,10 @@ def _stages(db):
             AND mr.owner=c.plan->>'$.members[0].owner' AND json_array_length(mr.claim,'$.write_paths')>0
           JOIN checks vr ON vr.project=l.project AND vr.uid=l.uid AND vr.composition=c.id
             AND vr.run=v.value->>'run' AND vr.order_id=v.key
-          JOIN accepts va ON va.run=l.run AND va.child=v.key
+          LEFT JOIN accepts va ON va.run=l.run AND va.child=v.key
           LEFT JOIN accepts ma ON ma.run=l.run AND ma.child=m.key
-          WHERE json_array_length(c.plan,'$.members')=1 AND m.key<>v.key AND v.value->>'state'='SUBMITTED')
+          WHERE json_array_length(c.plan,'$.members')=1 AND m.key<>v.key AND l.settled='SUBMITTED'
+            AND coalesce(json_type(l.request,'$.review_refs'),'object')='object')
         SELECT l.run,l.stage,
           CASE WHEN l.stage='leader_plan' AND l.settled='WAITING'
                  AND json_array_length(l.request,'$.actions')=1
