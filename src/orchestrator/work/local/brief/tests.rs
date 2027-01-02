@@ -7,7 +7,8 @@ fn claim() -> Value {
         "dispatch_scope":{"exclude":[],"local_only":true}});
     json!({"leader":true, "order":root,
         "snapshot":{"input":"baseline","revision":1,"write_paths":[]},
-        "board":{"seats":{"lead":{},"member":{}},"total_orders":1,"orders":[root]}})
+        "board":{"leader":"lead","seats":{"lead":{"harness":"pi"},"member":{"harness":"pi"}},
+            "total_orders":1,"orders":[root]}})
 }
 
 fn delivery() -> Value {
@@ -21,6 +22,21 @@ fn verification() -> Value {
         "dispatch_scope":{"exclude":[],"local_only":true},
         "integration_check":{"composition":"group","target":"root","verifier":"member",
             "snapshot_id":"integrated","revision":1,"independent":false,"passed":true}})
+}
+
+// Work claims include the current member's orders and seats, not the
+// Leader's private root. Empty write_paths are omitted on the order.
+fn member_claim(mut order: Value) -> Value {
+    let mut job = claim();
+    order["state"] = json!("RUNNING");
+    job["leader"] = json!(false);
+    job["snapshot"]["write_paths"] = order.get("write_paths").cloned().unwrap_or(json!([]));
+    if let Some(check) = order.get("integration_check") {
+        job["snapshot"]["input"] = check["snapshot_id"].clone();
+    }
+    job["board"]["orders"] = json!([order]);
+    job["order"] = order;
+    job
 }
 
 fn review() -> Value {
@@ -46,23 +62,19 @@ fn submit() -> Value {
 
 #[test]
 fn snapshot_brief_follows_the_bound_stage_and_ignores_prose() {
-    let mut worker = claim();
-    worker["leader"] = json!(false);
-    worker["order"] = delivery();
-    worker["snapshot"]["write_paths"] = json!(["out"]);
-    let mut verifier = worker.clone();
-    verifier["order"] = verification();
-    verifier["snapshot"]["write_paths"] = json!([]);
-    verifier["snapshot"]["input"] = json!("integrated");
     for (mut job, expected, fields) in [
         (claim(), Phase::Plan, ["result.plan", "result.actions"]),
         (
-            worker,
+            member_claim(delivery()),
             Phase::Implement,
             ["snapshot.write_paths", "scope.request"],
         ),
         (review(), Phase::Review, ["result.integrate", "review_ref"]),
-        (verifier, Phase::Verify, ["result.passed", "snapshot.input"]),
+        (
+            member_claim(verification()),
+            Phase::Verify,
+            ["result.passed", "snapshot.input"],
+        ),
         (
             submit(),
             Phase::Submit,
@@ -99,6 +111,7 @@ fn snapshot_brief_preserves_specialized_or_incomplete_workflows() {
         ("feedback", json!([{}])),
         ("delivery_plan", json!({})),
         ("delivery_requests", json!([{}])),
+        ("delivery_requests", json!({})),
         ("verifying", json!({})),
         ("scope_request", json!({})),
         ("resolution", json!({})),
@@ -138,11 +151,74 @@ fn snapshot_brief_keeps_failed_stale_and_independent_checks_on_full_guidance() {
         job["board"]["orders"][0]["integration_check"][key] = value;
         assert!(snapshot(&job).is_none(), "{key}");
     }
-    let mut job = claim();
-    job["leader"] = json!(false);
-    job["order"] = verification();
+    let mut job = member_claim(verification());
+    job["snapshot"]["input"] = json!("baseline");
     assert!(snapshot(&job).is_none());
     job["snapshot"]["input"] = json!("integrated");
     job["order"]["integration_check"]["independent"] = json!(true);
+    assert!(snapshot(&job).is_none());
+}
+
+#[test]
+fn snapshot_brief_checks_live_seats_and_empty_delivery_requests() {
+    let mut job = claim();
+    job["order"]["delivery_requests"] = json!([]);
+    job["order"]["dispatch_scope"]["local_only"] = json!(false);
+    assert_eq!(phase(&job), Some(Phase::Plan));
+    for assignee in [json!("lead"), json!("departed"), json!(""), json!(42)] {
+        job["order"]["dispatch_scope"]["assignee"] = assignee;
+        assert!(snapshot(&job).is_none());
+    }
+    let mut job = review();
+    job["board"]["seats"]["member"] = Value::Null;
+    assert!(snapshot(&job).is_none());
+    let mut job = member_claim(delivery());
+    job["board"]["seats"]["other"] = json!({"harness":"pi"});
+    job["order"]["dispatch_scope"]["assignee"] = json!("other");
+    assert!(snapshot(&job).is_none());
+}
+
+#[test]
+fn snapshot_brief_rejects_nested_and_specialized_children() {
+    for (field, value) in [("planning", json!(true)), ("integration", json!({}))] {
+        let mut job = review();
+        job["board"]["orders"][1][field] = value.clone();
+        assert!(snapshot(&job).is_none());
+        let mut worker = member_claim(delivery());
+        worker["order"][field] = value;
+        assert!(snapshot(&worker).is_none());
+    }
+    let mut job = review();
+    job["board"]["orders"][1]["id"] = json!("branch");
+    let mut descendant = delivery();
+    descendant["parent"] = json!("branch");
+    job["board"]["orders"]
+        .as_array_mut()
+        .unwrap()
+        .push(descendant.clone());
+    job["board"]["total_orders"] = json!(3);
+    assert!(snapshot(&job).is_none());
+    job["order"] = descendant;
+    job["snapshot"]["write_paths"] = json!(["out"]);
+    job["leader"] = json!(false);
+    assert!(snapshot(&job).is_none());
+}
+
+#[test]
+fn snapshot_brief_requires_bound_checks_and_revisions() {
+    let mut job = member_claim(verification());
+    job["snapshot"]["revision"] = Value::Null;
+    job["order"]["integration_check"]["revision"] = Value::Null;
+    assert!(snapshot(&job).is_none());
+    let mut job = submit();
+    job["order"]["integration"]["revision"] = Value::Null;
+    job["board"]["orders"][0]["integration_check"]["revision"] = Value::Null;
+    assert!(snapshot(&job).is_none());
+    let mut job = submit();
+    job["board"]["orders"][0]["owner"] = Value::Null;
+    job["board"]["orders"][2]["owner"] = Value::Null;
+    assert!(snapshot(&job).is_none());
+    let mut job = submit();
+    job["board"]["orders"][0]["integration_check"]["verifier"] = json!("other");
     assert!(snapshot(&job).is_none());
 }

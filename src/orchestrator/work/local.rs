@@ -622,7 +622,7 @@ impl ControlPlaneHandle {
                 };
                 if let Some(focus) = brief::snapshot(job) {
                     format!(
-                        "{SNAPSHOT_RULES} {SNAPSHOT_FILES}\n{focus}{checkpoint}{recovery}\n{}",
+                        "{SNAPSHOT_RULES} {SNAPSHOT_FILES}\n{focus}{delivery}{checkpoint}{recovery}\n{}",
                         brief::SUBMISSION
                     )
                 } else {

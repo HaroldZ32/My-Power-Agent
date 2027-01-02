@@ -14,7 +14,6 @@ enum Phase {
 fn ordinary(order: &Value) -> bool {
     ![
         "delivery_plan",
-        "delivery_requests",
         "resolution",
         "verifying",
         "scope_request",
@@ -37,7 +36,8 @@ fn ordinary(order: &Value) -> bool {
         ]
         .iter()
         .any(|k| order[*k] == true)
-        && ![
+        && [
+            "delivery_requests",
             "feedback",
             "issues",
             "decisions",
@@ -47,7 +47,21 @@ fn ordinary(order: &Value) -> bool {
             "staffing_waits",
         ]
         .iter()
-        .any(|k| order[*k].as_array().is_some_and(|a| !a.is_empty()))
+        .all(|k| order[*k].is_null() || order[*k].as_array().is_some_and(Vec::is_empty))
+}
+
+fn identifier(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| !id.is_empty())
+}
+
+fn simple_child(order: &Value, orders: &[Value]) -> bool {
+    let Some(id) = identifier(&order["id"]) else {
+        return false;
+    };
+    ordinary(order)
+        && order["planning"] != true
+        && order["integration"].is_null()
+        && !orders.iter().any(|other| other["parent"] == id)
 }
 
 fn phase(job: &Value) -> Option<Phase> {
@@ -55,30 +69,57 @@ fn phase(job: &Value) -> Option<Phase> {
     let scope = &order["dispatch_scope"];
     let snapshot = &job["snapshot"];
     let paths = snapshot["write_paths"].as_array()?;
-    if !scope.is_object() || !ordinary(order) {
+    let input = identifier(&snapshot["input"])?;
+    let revision = snapshot["revision"].as_u64().filter(|r| *r > 0)?;
+    let board = &job["board"];
+    let orders = board["orders"].as_array()?;
+    let seats = board["seats"].as_object()?;
+    let leader = identifier(&board["leader"])?;
+    let owner = identifier(&order["owner"])?;
+    let member = |id: &str| id != leader && seats.get(id).is_some_and(Value::is_object);
+    let assignee = match &scope["assignee"] {
+        Value::Null => None,
+        Value::String(id) if !id.is_empty() && member(id) => Some(id.as_str()),
+        _ => return None,
+    };
+    if !scope["local_only"].is_boolean() || !seats.get(leader)?.is_object() {
         return None;
     }
     if !job["leader"].as_bool()? {
-        let parent = order["parent"].as_str()?;
+        let parent = identifier(&order["parent"])?;
+        // The store only delegates from roots. Member pages may omit the
+        // parent, so reject visible contradictions without reading other seats.
+        if !member(owner)
+            || !simple_child(order, orders)
+            || orders
+                .iter()
+                .any(|o| o["id"] == parent && !o["parent"].is_null())
+        {
+            return None;
+        }
         let check = &order["integration_check"];
-        if check.is_object() {
+        if !check.is_null() {
             return (paths.is_empty()
+                && identifier(&check["composition"]).is_some()
                 && check["target"] == parent
-                && check["verifier"] == order["owner"]
+                && check["verifier"] == owner
                 && check["independent"] == false
-                && check["snapshot_id"] == snapshot["input"].as_str()?
-                && check["revision"] == snapshot["revision"])
+                && check["snapshot_id"] == input
+                && check["revision"] == revision)
                 .then_some(Phase::Verify);
         }
-        return (!paths.is_empty() && snapshot["write_paths"] == order["write_paths"])
+        return (!paths.is_empty()
+            && assignee.is_none_or(|id| id == owner)
+            && snapshot["write_paths"] == order["write_paths"])
             .then_some(Phase::Implement);
     }
 
     // The first page alone cannot establish the absence of another branch.
-    let board = &job["board"];
-    let orders = board["orders"].as_array()?;
-    let root = order["id"].as_str()?;
-    if !order["parent"].is_null()
+    let root = identifier(&order["id"])?;
+    if !ordinary(order)
+        || owner != leader
+        || !order["parent"].is_null()
+        || !order["integration_check"].is_null()
         || !paths.is_empty()
         || !board["next_after"].is_null()
         || board["total_orders"] != orders.len()
@@ -94,36 +135,45 @@ fn phase(job: &Value) -> Option<Phase> {
         // No named implementer and several eligible seats may call for parallel work.
         return (group.is_null()
             && order["planning"] == true
-            && (scope["assignee"].is_string() || board["seats"].as_object()?.len() == 2))
-            .then_some(Phase::Plan);
+            && (assignee.is_some() || (seats.len() == 2 && seats.keys().any(|id| member(id)))))
+        .then_some(Phase::Plan);
     }
-    if order["planning"] == true || children.iter().any(|c| !ordinary(c)) {
+    if order["planning"] == true || children.iter().any(|c| !simple_child(c, orders)) {
         return None;
     }
     let source = children
         .iter()
         .find(|c| c["write_paths"].as_array().is_some_and(|p| !p.is_empty()))?;
-    if !source["snapshot_id"].is_string() || !source["delivery_run"].is_string() {
+    let author = identifier(&source["owner"])?;
+    if !member(author)
+        || assignee.is_some_and(|id| id != author)
+        || !source["integration_check"].is_null()
+        || identifier(&source["snapshot_id"]).is_none()
+        || identifier(&source["delivery_run"]).is_none()
+    {
         return None;
     }
     if group.is_null() {
         return (children.len() == 1 && source["state"] == "SUBMITTED").then_some(Phase::Review);
     }
-    let check = children.iter().find(|c| c["id"] == group["check_id"])?;
+    let check_id = identifier(&group["check_id"])?;
+    let check = children.iter().find(|c| c["id"] == check_id)?;
     let proof = &check["integration_check"];
     (children.len() == 2
         && source["state"] == "ACCEPTED"
         && check["state"] == "SUBMITTED"
         && group["kind"] == "goal"
         && group["state"] == "ready"
-        && group["snapshot_id"] == snapshot["input"].as_str()?
-        && proof["composition"] == group["id"].as_str()?
+        && group["snapshot_id"] == input
+        && group["revision"] == revision
+        && proof["composition"] == identifier(&group["id"])?
         && proof["target"] == root
         && proof["snapshot_id"] == group["snapshot_id"]
-        && proof["revision"] == group["revision"]
+        && proof["revision"] == revision
+        && proof["verifier"] == author
         && proof["passed"] == true
         && proof["independent"] == false
-        && check["owner"] == source["owner"])
+        && check["owner"] == author)
         .then_some(Phase::Submit)
 }
 
