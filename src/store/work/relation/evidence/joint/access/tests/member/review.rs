@@ -343,3 +343,33 @@ fn joint_leader_review_cannot_accept_failed_checks_or_bypass_confirmation() -> R
     }
     Ok(())
 }
+
+#[test]
+fn joint_leader_review_requires_the_leaders_exact_confirmation_key() -> Result<()> {
+    let _enabled = testing();
+    for missing in [true, false] {
+        let (mut review, _manager) = delivered(true, true)?;
+        let mut reply = review.acceptance()?;
+        reply["actions"][0]["review_ref"] = review.inspect()?;
+        let confirm = review.preview(&reply)?;
+        let mut receipt = review.confirm(confirm.clone())?;
+        assert_eq!(receipt["status"], "accepted");
+        assert_eq!(receipt["request_id"], confirm["request_id"]);
+        review.stage(reply)?;
+        if missing {
+            receipt.as_object_mut().unwrap().remove("request_id");
+        } else {
+            receipt["request_id"] = json!(mint_random_hex(16)?);
+        }
+        assert_eq!(
+            review.store.db.execute(
+                "UPDATE work_interactions SET receipt=? WHERE run=? AND kind='confirm'",
+                params![receipt.to_string(), review.run],
+            )?,
+            1
+        );
+        assert_eq!(review.finish()?["error"], unavailable().code());
+        review.check_state(false)?;
+    }
+    Ok(())
+}

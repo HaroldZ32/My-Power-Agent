@@ -200,17 +200,23 @@ impl Proof {
         let decision = interaction::decision(db, run)?;
         // At Finish this Run has an accepted intention. A later review
         // additionally needs the completed receipt for this exact child.
-        let receipt = db
+        let (request_id, receipt) = db
             .query_row(
-                "SELECT receipt FROM work_interactions WHERE run=? AND kind='confirm'
-             AND ticket=receipt->>'ticket' AND request_id=receipt->>'request_id'
+                "SELECT request_id,receipt FROM work_interactions WHERE run=? AND kind='confirm'
+             AND ticket=receipt->>'ticket'
              AND run=receipt->>'run' AND receipt->>'submission_mode' IS NULL",
                 [run],
-                |r| stored_json(r.get(0)?),
+                |r| Ok((r.get::<_, String>(0)?, stored_json(r.get(1)?)?)),
             )
             .optional()?
             .ok_or_else(unavailable)?;
-        if receipt["order_id"] != claim["order_id"] {
+        // Mirror interaction::handle. A bound member's key stays in the
+        // ledger, while the Leader's receipt must echo the exact key.
+        validate_request_id(&request_id).map_err(hidden)?;
+        let public_id = (!bound(db, run)?).then_some(Value::String(request_id));
+        if receipt["order_id"] != claim["order_id"]
+            || receipt.get("request_id") != public_id.as_ref()
+        {
             return Err(unavailable());
         }
         if row["phase"] == "captured" {

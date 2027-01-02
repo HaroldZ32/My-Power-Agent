@@ -598,6 +598,8 @@ fn joint_member_final_delivery_requires_a_live_confirmed_observation() -> Result
         "unconfirmed",
         "revoked",
         "different_seal",
+        "exposed_key",
+        "invalid_key",
         "wait",
         "direct_wait",
         "revoked_wait",
@@ -639,6 +641,17 @@ fn joint_member_final_delivery_requires_a_live_confirmed_observation() -> Result
         let output = capture(&mut s, &c, &run, reply.clone(), seal)?;
         if case == "revoked" {
             assert_eq!(local(&mut s, &revoke(&c, &grant))?["state"], "revoked");
+        }
+        if matches!(case, "exposed_key" | "invalid_key") {
+            // Even the matching idempotency key must stay off a member
+            // receipt. The private ledger still needs a valid key.
+            let sql = if case == "exposed_key" {
+                "UPDATE work_interactions SET receipt=json_set(receipt,'$.request_id',request_id)
+                 WHERE run=? AND kind='confirm'"
+            } else {
+                "UPDATE work_interactions SET request_id='' WHERE run=? AND kind='confirm'"
+            };
+            assert_eq!(s.db.execute(sql, [&run])?, 1);
         }
         let finished = s
             .work_control(WorkCommand::Finish { run: run.clone() })?
