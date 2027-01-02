@@ -197,18 +197,30 @@ fn lost_receipt_reconciles_only_matching_publications() {
     reject(&p, &request(&approved, "execute"));
     assert!(dest.is_file());
     let inode = std::os::unix::fs::MetadataExt::ino(&dest.metadata().unwrap());
+    p.write(json!({"action":"automatic","on":true}));
     daemon.stop();
     db.execute("DROP TRIGGER lose_receipt", []).unwrap();
-    let _daemon = p.start();
-    let current = p.work(request(&order, "get"));
-    assert!(matches!(
-        current["state"].as_str(),
-        Some("UNCERTAIN" | "SUCCEEDED")
-    ));
-    let done = p.work(request(&current, "reconcile"));
+    let mut daemon = p.start();
+    // No reconcile or execute request. The startup observer must recover
+    // the receipt itself without minting another execution attempt.
+    p.until(|_| p.work(request(&order, "get"))["state"] == "SUCCEEDED");
+    let done = p.work(request(&order, "get"));
     assert_eq!(done["state"], "SUCCEEDED", "{done}");
     assert_eq!(done["receipt"]["reconciled"], true);
+    assert_eq!(done["attempt"], 1);
     assert_eq!(done["operation_id"], order["operation_id"]);
+    daemon.stop();
+    let _daemon = p.start();
+    assert_eq!(p.work(request(&order, "reconcile")), done);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM delivery_events WHERE event='reconciled' AND id=?",
+            [order["id"].as_str().unwrap()],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
     assert_eq!(
         std::os::unix::fs::MetadataExt::ino(&dest.metadata().unwrap()),
         inode
@@ -217,6 +229,56 @@ fn lost_receipt_reconciles_only_matching_publications() {
         p.work(request(&approved, "execute"))["receipt"],
         done["receipt"]
     );
+}
+
+#[test]
+fn startup_observation_pages_past_revoked_and_changed_directories_without_republishing() {
+    let (p, mut daemon, v) = ready();
+    let db = p.db();
+    db.execute_batch(
+        "CREATE TRIGGER lose_batch BEFORE UPDATE ON delivery_orders
+         WHEN new.state='SUCCEEDED' BEGIN SELECT RAISE(ABORT,'receipt lost'); END;",
+    )
+    .unwrap();
+    let mut uncertain = Vec::new();
+    // The last row is the completion barrier for all earlier observations.
+    for index in 0..=16 {
+        let path = p.ws.root.join(format!("export-{index}"));
+        let o = create(&p, &v, "directory", &path);
+        let authorized = p.write(authorization(&p, &o));
+        reject(&p, &request(&authorized, "execute"));
+        assert!(path.is_dir());
+        let issued = p.work(request(&o, "get"));
+        assert_eq!(issued["state"], "ISSUED");
+        if index == 0 {
+            let revoked = p.write(request(&issued, "revoke"));
+            assert!(revoked["revoked"].is_string());
+        } else if index < 16 {
+            fs::write(path.join("added"), index.to_string()).unwrap();
+        }
+        uncertain.push(issued);
+    }
+    p.write(json!({"action":"automatic","on":true}));
+    daemon.stop();
+    db.execute("DROP TRIGGER lose_batch", []).unwrap();
+    let _daemon = p.start();
+    let last = uncertain.pop().unwrap();
+    p.until(|_| p.work(request(&last, "get"))["state"] == "SUCCEEDED");
+    let done = p.work(request(&last, "get"));
+    assert_eq!(done["attempt"], 1);
+    assert_eq!(done["receipt"]["reconciled"], true);
+    for (i, o) in uncertain.iter().enumerate() {
+        let current = p.work(request(o, "get"));
+        assert_eq!(current["state"], "UNCERTAIN");
+        assert_eq!(current["attempt"], 1);
+        assert!(current["receipt"].is_null());
+        if i > 0 {
+            assert_eq!(
+                fs::read_to_string(p.ws.root.join(format!("export-{i}/added"))).unwrap(),
+                i.to_string()
+            );
+        }
+    }
 }
 
 #[test]
@@ -318,6 +380,12 @@ fn retry_and_reconcile_never_take_ownership_of_an_unrelated_copy() {
     )
     .unwrap();
     reject(&p, &request(&approved, "execute"));
+    // Wait for a later row on this same startup pass before checking
+    // that the observer rejected the replaced directory.
+    let barrier = create(&p, &v, "directory", &p.ws.root.join("barrier"));
+    let granted = p.write(authorization(&p, &barrier));
+    reject(&p, &request(&granted, "execute"));
+    p.write(json!({"action":"automatic","on":true}));
     daemon.stop();
     db.execute("DROP TRIGGER lose_directory", []).unwrap();
     let saved = p.ws.root.join("previous");
@@ -333,6 +401,7 @@ fn retry_and_reconcile_never_take_ownership_of_an_unrelated_copy() {
         .unwrap()
         .success());
     let _daemon = p.start();
+    p.until(|_| p.work(request(&barrier, "get"))["state"] == "SUCCEEDED");
     let unknown = p.work(request(&order, "reconcile"));
     assert_eq!(unknown["state"], "UNCERTAIN");
     let mut retry = request(&unknown, "retry");
@@ -792,4 +861,87 @@ fn independent_snapshot_check_refuses_authors_and_records_the_verified_identity(
     assert_eq!(proof["owner"], "63");
     assert!(proof["verifier_identity"].is_string());
     assert_eq!(proof["independent"], true);
+}
+
+#[tokio::test]
+async fn snapshot_assignment_requires_the_verified_child_tree_before_submission() {
+    let opaque = || agent_channel::store::mint_random_hex(12).unwrap();
+    let mut p = TestProject::new();
+    p.ws.root = p.ws.root.canonicalize().unwrap();
+    p.assignment(
+        r#"    path = Path("src/result")
+    if job.get("integration_check"):
+        assert not snap["write_paths"] and path.read_text() == job["acceptance"]
+        return dict(action="submit", passed=True, evidence=path.read_text())
+    token = job["outcome"]
+    submit = dict(action="submit", evidence=token)
+    if not info["is_leader"]:
+        if snap["write_paths"]:
+            path.write_text(token)
+        return submit
+    if not job.get("dispatch_scope"):
+        return submit
+    def children():
+        return [o for o in call("project_plan", action="queue")["orders"] if o["parent"] == job["id"]]
+    items = children()
+    child = dict(action="create", owner="62", scope=token, outcome=token, acceptance=token)
+    if not items:
+        return dict(action="wait", note=token, actions=[dict(child, write_paths=[])])
+    assert items[-1]["state"] == "SUBMITTED"
+    review = dict(action="accept", id=items[-1]["id"], note=token)
+    submit["actions"] = [review]
+    def reject(result, error):
+        reply = call("project_work", action="preview", result=result)
+        assert reply.get("error") == error, reply
+        assert children() == items
+    if len(items) == 1:
+        report = dict(orders=[items[0]["id"]], verifier="62", checks=token)
+        reject(dict(action="wait", note=token, actions=[review], integrate=report),
+               "snapshot_delivery_required")
+        return dict(action="wait", note=token, actions=[review, dict(child, write_paths=[str(path)])])
+    if not job.get("integration"):
+        assert not path.exists()
+        reject(submit, "snapshot_delivery_required")
+        group = dict(orders=[items[-1]["id"]])
+        pending = dict(action="wait", note=token, actions=[review], integrate=group)
+        reject(pending, "snapshot_delivery_required")
+        group.update(verifier=items[-1]["owner"], checks=token)
+        return pending
+    assert path.read_text() == token
+    reject(submit, "integration_not_selected")
+    return dict(submit, integration_id=job["integration"]["id"])"#,
+    );
+    let _daemon = p.start();
+    p.setup(&opaque());
+    let (local, mut dispatch) = enable_dispatch(&p).await;
+    // The manually created root can still submit without a candidate.
+    assert!(submitted(&p, 0)["orders"][0]["integration"].is_null());
+    let payload = opaque();
+    dispatch["request_id"] = json!(opaque());
+    dispatch["operation"] = json!({"kind":"create","work_kind":"change",
+        "write_scope":{"mode":"restricted","allow":["src"]},
+        "outcome":payload,"scope":opaque(),"acceptance":opaque(),"verification":opaque()});
+    let issued = local.conversation(dispatch).await.unwrap();
+    assert!(issued["order_id"].is_string(), "{issued}");
+    let board = submitted(&p, 1);
+    let root = &board["orders"][1];
+    assert_eq!(root["id"], issued["order_id"]);
+    assert_eq!(root["integration"]["state"], "ready");
+    assert_eq!(board["project_version"]["revision"], 1);
+    p.write(json!({"action":"automatic","on":false}));
+    let version = p.work(approve(&p.board(), 1));
+    assert_eq!(version["snapshot_id"], root["integration"]["snapshot_id"]);
+    assert_eq!(version["verification"]["owner"], "62");
+    assert_eq!(version["verification"]["independent"], false);
+    assert_eq!(version["verification"]["evidence"], payload);
+    let dest = p.ws.root.join("export");
+    let order = create(&p, &version, "directory", &dest);
+    let approved = p.write(authorization(&p, &order));
+    let done = p.work(request(&approved, "execute"));
+    assert_eq!(done["state"], "SUCCEEDED", "{done}");
+    assert_eq!(
+        fs::read_to_string(dest.join("src/result")).unwrap(),
+        payload
+    );
+    assert!(!p.source.join("src/result").exists());
 }

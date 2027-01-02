@@ -105,11 +105,15 @@ fn check_parents(db: &Connection, snap: &Snapshot) -> Result<()> {
     Ok(())
 }
 
-fn publish(db: &Connection, uid: &str, id: &str) -> Result<Value> {
+pub(super) fn publish(db: &Connection, uid: &str, id: &str, draft: bool) -> Result<Value> {
     let intent:String=db.query_row("SELECT intent FROM snapshot_operations WHERE uid=? AND id=? AND state IN ('writing','quarantined')",
         params![uid,id],|r|r.get(0))?;
     let snap: Snapshot = decode(intent)?;
-    if snap.uid != uid || snap.id != id || snap.format != FORMAT {
+    if snap.uid != uid
+        || snap.id != id
+        || snap.format != FORMAT
+        || (snap.purpose == "checkpoint") != draft
+    {
         return conflict("snapshot_mismatch");
     }
     check_parents(db, &snap)?;
@@ -160,7 +164,8 @@ fn publish(db: &Connection, uid: &str, id: &str) -> Result<Value> {
 fn gc_plan(db: &Connection, uid: &str) -> Result<Value> {
     let mut stmt = db.prepare(
         "SELECT id,updated_ms FROM snapshot_operations o
-        WHERE uid=? AND state='available' AND updated_ms<=?
+        WHERE uid=? AND updated_ms<=? AND (state='available' OR
+            (state='quarantined' AND intent->>'purpose'='checkpoint'))
         AND NOT EXISTS(SELECT 1 FROM snapshot_pins p WHERE p.uid=o.uid AND p.id=o.id)
         AND NOT EXISTS(SELECT 1 FROM snapshot_operations a,json_each(a.intent,'$.parents') parent
             WHERE a.uid=o.uid AND a.state='writing' AND parent.value=o.id) ORDER BY id",
@@ -322,23 +327,34 @@ impl Store {
                 if snapshot.uid != uid || snapshot.format != FORMAT {
                     return invalid("snapshot_mismatch");
                 }
+                if snapshot.purpose == "checkpoint" {
+                    checkpoint::validate(&tx, &snapshot)?;
+                }
                 check_parents(&tx, &snapshot)?;
                 snapshot.id = mint_random_hex(16)?;
                 snapshot.created_ms = now_ms();
+                // A draft has no independent publication step. Keep it
+                // unreadable and reclaimable until its receipt takes the pin.
+                let state = if snapshot.purpose == "checkpoint" {
+                    "quarantined"
+                } else {
+                    "writing"
+                };
                 tx.execute(
-                    "INSERT INTO snapshot_operations VALUES(?,?,?,?,?,'writing',?)",
+                    "INSERT INTO snapshot_operations VALUES(?,?,?,?,?,?,?)",
                     params![
                         snapshot.id,
                         uid,
                         key,
                         input,
                         json!(snapshot).to_string(),
+                        state,
                         snapshot.created_ms
                     ],
                 )?;
                 json!(snapshot)
             }
-            Op::Publish(id) => publish(&tx, &uid, &id)?,
+            Op::Publish(id) => publish(&tx, &uid, &id, false)?,
             Op::Quarantine(id) => {
                 tx.execute("UPDATE snapshot_operations SET state='quarantined',updated_ms=? WHERE uid=? AND id=? AND state='writing'",
                     params![now_ms(),uid,id])?;
@@ -361,15 +377,27 @@ impl Store {
                 }
                 if tx.query_row("SELECT EXISTS(SELECT 1 FROM snapshot_operations WHERE uid=? AND state IN ('collecting','writing'))",
                     [&uid],|r|r.get::<_,bool>(0))?{return conflict("snapshot_recovery_pending")}
+                // Retire the internal content key before removing any refs.
+                // A new save can then claim the same bytes under a fresh id
+                // even if cleanup stops before Collected. User keys stay put.
                 for id in plan["ids"].as_array().unwrap() {
-                    tx.execute("UPDATE snapshot_operations SET state='collecting',updated_ms=? WHERE uid=? AND id=? AND state='available'",
-                        params![now_ms(),uid,id.as_str()])?;
+                    if tx.execute(
+                        "UPDATE snapshot_operations SET state='collecting',updated_ms=?,
+                        request_id=CASE WHEN intent->>'purpose'='checkpoint' THEN 'collected:checkpoint:'||id ELSE request_id END
+                        WHERE uid=? AND id=? AND (state='available' OR (state='quarantined' AND intent->>'purpose'='checkpoint'))",
+                        params![now_ms(),uid,id.as_str()],
+                    )? != 1 {
+                        return conflict("snapshot_gc_plan_changed");
+                    }
                 }
                 plan
             }
             Op::Collected(ids) => {
                 for id in &ids {
-                    if tx.execute("UPDATE snapshot_operations SET state='collected',updated_ms=? WHERE uid=? AND id=? AND state='collecting'",
+                    // Older interrupted collections still hold the key.
+                    if tx.execute("UPDATE snapshot_operations SET state='collected',updated_ms=?,
+                        request_id=CASE WHEN intent->>'purpose'='checkpoint' THEN 'collected:checkpoint:'||id ELSE request_id END
+                        WHERE uid=? AND id=? AND state='collecting'",
                         params![now_ms(),uid,id])?!=1{return conflict("snapshot_gc_plan_changed")}
                 }
                 json!({"ids":ids})

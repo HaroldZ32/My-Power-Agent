@@ -202,7 +202,10 @@ fn canonicalize_local_git_remote(remote_url: &str, workspace: &Path) -> Result<P
     })
 }
 
-fn verify_origin_matches_hub(workspace: &Path, hub_git: &Path) -> Result<PathBuf, String> {
+pub(super) fn verify_origin_matches_hub(
+    workspace: &Path,
+    hub_git: &Path,
+) -> Result<PathBuf, String> {
     let canon_hub = std::fs::canonicalize(hub_git).map_err(|e| {
         format!(
             "failed to canonicalize hub.git path '{}': {e}",

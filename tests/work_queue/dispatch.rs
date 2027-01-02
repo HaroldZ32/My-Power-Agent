@@ -951,18 +951,27 @@ fn v10_current_project_permissions_fence_running_and_queued_writes() {
 fn v10_missing_host_is_a_blocker_until_the_host_is_installed() {
     let (f, mut s) = setup();
     write(&mut s, "a", task("wait for host"));
-    let schedule = |installed| W::Schedule {
+    let schedule = |installed, git_input| W::Schedule {
         installed,
         deferred: vec![],
         reserved: None,
+        git_input,
     };
-    assert!(internal(&mut s, schedule(vec!["pi"])).is_null());
+    assert!(internal(&mut s, schedule(vec!["pi"], None)).is_null());
     assert_eq!(
         board(&mut s)["orders"][0]["blockers"],
         json!(["host_unavailable"])
     );
     assert_eq!(count(&f, "SELECT count(*) FROM work_runs"), 0);
-    assert_eq!(internal(&mut s, schedule(vec!["codex"]))["owner"], "1");
+    let probe = internal(&mut s, schedule(vec!["codex"], None));
+    assert_eq!(probe["probe_git"]["owner"], "1");
+    assert_eq!(count(&f, "SELECT count(*) FROM work_runs"), 0);
+    let input =
+        json!({"target":probe["probe_git"],"input":{"head":null,"base":null,"tree":"unborn"}});
+    assert_eq!(
+        internal(&mut s, schedule(vec!["codex"], Some(input)))["owner"],
+        "1"
+    );
 }
 
 #[test]

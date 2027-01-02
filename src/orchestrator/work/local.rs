@@ -380,6 +380,11 @@ impl ControlPlaneHandle {
                     json!({"action":"wait","note":format!("Missing accepted dependency commit {sha} in workspace. Restore the branch before resuming.")}),
                 );
             }
+            if let Some(input) = job.get("git_input") {
+                if input["head"] != json!(head) || input["base"] != json!(base) {
+                    return Err(self.attempt_failure(run, AttemptFault::Startup).await);
+                }
+            }
             let permission = &job["order"]["scope_request"];
             if permission["status"] == "approved"
                 && permission["resumed"] == job["run"]
@@ -566,7 +571,12 @@ impl ControlPlaneHandle {
             } else {
                 ""
             };
-            format!("{role} Enforce order.dispatch_scope.exclude on every write, including new files. Use its assignee for implementation.{delivery}")
+            let candidate = if leader && snapshot && job["order"]["read_only"] != true {
+                " This assignment requires a verified goal integration for file delivery. Accepting a child leaves your own tree unchanged. With wait, include integrate selecting the implementation and a member to check the assembled files, even for one file. The author may check their own work unless independent review is required. Submit only after accepting the successful check, citing integration_id."
+            } else {
+                ""
+            };
+            format!("{role} Enforce order.dispatch_scope.exclude on every write, including new files. Use its assignee for implementation.{delivery}{candidate}")
         } else {
             role
         };
@@ -590,8 +600,18 @@ impl ControlPlaneHandle {
                 } else {
                     ""
                 };
+                let checkpoint = if !leader
+                    && job["order"]["integration_check"].is_null()
+                    && job["order"]["write_paths"]
+                        .as_array()
+                        .is_some_and(|v| !v.is_empty())
+                {
+                    " For long tasks, finish a useful draft early. When writers have stopped, project_work action checkpoint with a fresh request_id saves authorized workspace changes only. Artifacts are separate. A saved draft does not submit or approve the work."
+                } else {
+                    ""
+                };
                 format!(
-                    "{SNAPSHOT_INSTRUCTIONS}\n{role}\n{delegation}{delivery}\n{}",
+                    "{SNAPSHOT_INSTRUCTIONS}\n{role}\n{delegation}{delivery}{checkpoint}\n{}",
                     interaction::INSTRUCTIONS
                 )
             } else {

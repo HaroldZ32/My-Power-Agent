@@ -57,7 +57,7 @@ impl ControlPlaneHandle {
             request: r.clone(),
             observed,
         };
-        if action == "confirm" {
+        if matches!(action, "confirm" | "checkpoint") {
             let saved = self
                 .work(invoke(json!({"retry_only":true})))
                 .await
@@ -66,7 +66,20 @@ impl ControlPlaneHandle {
                 return Ok(saved);
             }
         }
+        // Protect both the staged bytes and the transaction that takes the
+        // pin. An older, unpinned copy can already be eligible for GC.
+        let _draft = if action == "checkpoint" {
+            Some(self.snapshot_lock.read().await)
+        } else {
+            None
+        };
         let mut observed = Value::Null;
+        if action == "checkpoint" {
+            observed = self
+                .stage_checkpoint(job)
+                .await
+                .map_err(|e| e.code().to_string())?;
+        }
         if matches!(action, "preview" | "confirm") {
             let result = &r["result"];
             if !result.is_object() {

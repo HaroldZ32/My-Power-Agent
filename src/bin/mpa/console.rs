@@ -1394,7 +1394,12 @@ async fn session(
             app.pointer.release()
         }
         let size = terminal.size()?;
-        let (width, height) = if app.modern() { (32, 12) } else { (44, 14) };
+        // The tray owns the whole screen, regardless of the tab beneath it.
+        let (width, height) = if app.personal.tray.is_some() || app.modern() {
+            (32, 12)
+        } else {
+            (44, 14)
+        };
         // A key can beat the expiry timer after waiting for a display
         // receipt. Retire the tray before handling it or painting "Working".
         let expired_tray =

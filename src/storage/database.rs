@@ -109,7 +109,11 @@ pub(crate) const PROJECT_WRITER: i64 = 62;
 // A roster decision can now include a separate execution choice. Older
 // writers cannot preserve it when approving or recovering the same card.
 pub(crate) const CONSENT_WRITER: i64 = 63;
-pub(crate) const MAILBOX_WRITER: i64 = CONSENT_WRITER;
+// Old schedulers cannot honor outstanding retry reservations or distinguish
+// a file checkpoint from a submission when recovering interactive Runs.
+pub(crate) mod retries;
+pub(crate) const RETRY_WRITER: i64 = 64;
+pub(crate) const MAILBOX_WRITER: i64 = RETRY_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -391,6 +395,7 @@ impl Database {
             assignments::verify(db, min_writer)?;
             dispatch::verify(db, min_writer)?;
             staffing::verify(db, min_writer)?;
+            retries::verify(db, min_writer)?;
             // Writer 54 may predate the optional, independent draft table.
             if has_table(db, "secretary_deferred_drafts")? && (
                 min_writer < PROPOSAL_WRITER

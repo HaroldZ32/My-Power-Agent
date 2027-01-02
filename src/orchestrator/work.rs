@@ -2,6 +2,7 @@
 //! the resident watchdog registry, so an expected stop cannot respawn one.
 mod candidate;
 mod continuation;
+mod git_input;
 mod interaction;
 mod local;
 mod meeting;
@@ -157,6 +158,7 @@ impl ControlPlaneHandle {
     > {
         let mut deferred = Vec::new();
         let mut reserved = None;
+        let mut git_input = None;
         let mut guard = None;
         loop {
             let job = self
@@ -164,8 +166,25 @@ impl ControlPlaneHandle {
                     installed: Self::installed_harnesses(),
                     deferred: deferred.clone(),
                     reserved: reserved.take(),
+                    git_input: git_input.take(),
                 })
                 .await?;
+            if let Some(target) = job.get("probe_git") {
+                drop(guard.take());
+                let paths = self.orchestrator().paths.clone();
+                let target = target.clone();
+                git_input = Some(
+                    tokio::task::spawn_blocking(move || {
+                        let input = git_input::read(&paths, &target).ok();
+                        json!({"target":target, "input":input})
+                    })
+                    .await
+                    .map_err(|_| {
+                        crate::control_plane::ControlError::Internal("git_probe_stopped".into())
+                    })?,
+                );
+                continue;
+            }
             let Some(owner) = job["idle_candidate"].as_str() else {
                 if !job["dialogue"].is_object() {
                     guard = None;
@@ -236,9 +255,44 @@ impl ControlPlaneHandle {
         }
         tokio::join!(
             self.capture_loop(stop.clone()),
+            self.recover_local_receipts(stop.clone()),
             self.schedule_work(stop, tokio::task::JoinSet::new()),
             async { while draining.join_next().await.is_some() {} }
         );
+    }
+
+    // One read-only pass per startup, independent of model and work
+    // capacity. An unresolved publication never enters the send queue.
+    // Maintenance drains the whole daemon. main joins this task *before*
+    // completing the pause. The next daemon scans again from row zero,
+    // so never wait here for a release or persist a partial cursor.
+    async fn recover_local_receipts(&self, stop: watch::Receiver<bool>) {
+        let drain = self.memory().maintenance();
+        let (mut after, mut through) = (0, None);
+        while !*stop.borrow() && !*drain.borrow() {
+            let Ok(page) = self.work(W::LocalReceipts { after, through }).await else {
+                return;
+            };
+            through = page["through"].as_i64();
+            let Some(rows) = page["items"].as_array().filter(|r| !r.is_empty()) else {
+                return;
+            };
+            for reference in rows {
+                if *stop.borrow() || *drain.borrow() {
+                    return;
+                }
+                let Some(cursor) = reference["cursor"].as_i64().filter(|v| *v > after) else {
+                    return;
+                };
+                if let Err(error) = self.check_local_delivery(reference).await {
+                    if error.code() == "maintenance_active" {
+                        return;
+                    }
+                    eprintln!("local delivery remains uncertain: {}", error.code());
+                }
+                after = cursor;
+            }
+        }
     }
 
     async fn schedule_work(
@@ -420,7 +474,7 @@ impl ControlPlaneHandle {
         }
         let _publishing = if r["op"] == "mpa_git_sync"
             || (matches!(r["op"].as_str(), Some("project_work" | "project_question"))
-                && r["action"] == "confirm")
+                && matches!(r["action"].as_str(), Some("confirm" | "checkpoint")))
         {
             Some(self.submission_lock.lock().await)
         } else {
@@ -499,13 +553,20 @@ impl ControlPlaneHandle {
                 }
                 if !matches!(
                     request["action"].as_str(),
-                    Some("read" | "receipt" | "preview" | "confirm" | "progress")
+                    Some("read" | "receipt" | "preview" | "confirm" | "progress" | "checkpoint")
                 ) {
                     return Some(json!({"ok":false,"error":"invalid_work_tool_action"}));
                 }
                 self.interact(job, &request)
                     .await
-                    .unwrap_or_else(|e| json!({"ok":false,"error":e}))
+                    .unwrap_or_else(|e| {
+                        if e == "snapshot_delivery_required" {
+                            json!({"ok":false,"error":e,
+                                "next":"Preview wait with a note and integrate containing orders, verifier and checks. Include the child accept actions if still pending. Review the resulting check before submitting with integration_id."})
+                        } else {
+                            json!({"ok":false,"error":e})
+                        }
+                    })
             }
             Some("project_candidate") => match self.read_candidate(job, r).await {
                 Ok(v) => v,

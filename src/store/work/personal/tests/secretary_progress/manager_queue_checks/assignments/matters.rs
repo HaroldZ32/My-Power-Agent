@@ -179,3 +179,59 @@ fn assignment_matters_revision_can_change_session_without_losing_its_origin() {
     assert!(detail(&mut s, &rec).is_err());
     verify(&s);
 }
+
+// Reproducible developer probe, not a wall-clock CI assertion.
+#[test]
+#[ignore = "manual local scale check"]
+fn assignment_matters_cold_and_warm_pages_at_scale() {
+    use std::time::Instant;
+    let (mut s, mut t) = lab(false, false);
+    let db_id = knowledge::uid(&s.db, "delta").unwrap();
+    let mut refs = Vec::new();
+    let start = Instant::now();
+    for i in 1..=1000 {
+        let mut req = dispatch_v2::tool(
+            &t,
+            &json!({"item":1,"goal":mint_random_hex(10).unwrap(),
+            "project_ref":db_id,"intent":"record","constraints":{"work_kind":"read_only"}}),
+        );
+        req["tool"] = json!("assignment_create");
+        let item = s.secretary(&req).unwrap().value;
+        assert!(item["assignment_ref"].is_string(), "{item}");
+        refs.push(item);
+        t = next(&mut s, &t);
+        if [10, 100, 500, 1000].contains(&i) {
+            let built = start.elapsed();
+            let mut samples = Vec::new();
+            for _ in 0..3 {
+                let begin = Instant::now();
+                let current = page(&mut s);
+                let elapsed = begin.elapsed();
+                assert_eq!(current["counts"]["closed"], i);
+                assert_eq!(
+                    current["items"][0]["assignment_ref"],
+                    refs[i - 1]["assignment_ref"]
+                );
+                assert_eq!(current["items"].as_array().unwrap().len(), 8);
+                let begin = Instant::now();
+                let more = s
+                    .secretary(&json!({"action":"personal.matters","after":current["cursor"]}))
+                    .unwrap()
+                    .value;
+                let next_time = begin.elapsed();
+                assert_eq!(
+                    more["items"][0]["assignment_ref"],
+                    refs[i - 9]["assignment_ref"]
+                );
+                let begin = Instant::now();
+                let one = detail(&mut s, &refs[0]).unwrap();
+                assert_eq!(one["assignment_ref"], refs[0]["assignment_ref"]);
+                samples.push((elapsed, next_time, begin.elapsed()));
+            }
+            eprintln!("matter samples n={i} total_setup={built:?} first/next/detail={samples:?}");
+        }
+    }
+    s.db.execute("DELETE FROM chat_sessions", []).unwrap();
+    assert_eq!(page(&mut s)["items"], json!([]));
+    assert!(detail(&mut s, &refs[0]).is_err());
+}
