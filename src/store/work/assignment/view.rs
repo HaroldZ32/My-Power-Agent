@@ -60,7 +60,7 @@ enum Projection {
     Matter,
 }
 
-fn project_with_step(db: &Connection, r: &Record, mode: Projection) -> Result<(Value, Step)> {
+fn project_with_step(db: &Connection, r: &Record, mode: Projection) -> Result<(Value, Step, bool)> {
     let detail = matches!(mode, Projection::Detail);
     let f = r.facts(db)?;
     let next = decide::decide(&f);
@@ -167,7 +167,7 @@ fn project_with_step(db: &Connection, r: &Record, mode: Projection) -> Result<(V
         entry["sources"] = json!(r.sources);
         entry["sources_ready"] = json!(f.sources_ready);
     }
-    Ok((entry, next))
+    Ok((entry, next, f.unknown))
 }
 
 fn opt(args: &Value, key: &str) -> Result<Option<String>> {

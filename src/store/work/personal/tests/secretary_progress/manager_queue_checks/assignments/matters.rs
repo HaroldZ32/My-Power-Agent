@@ -1,4 +1,5 @@
 use super::*;
+mod arrangement;
 
 pub(super) fn detail(s: &mut Store, r: &Value) -> Result<Value> {
     Ok(s.secretary(
