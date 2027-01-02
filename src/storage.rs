@@ -425,6 +425,7 @@ impl Report {
             .chain(database::retries::TABLES)
             .chain(database::arrangements::TABLES)
             .chain(database::evidence::TABLES)
+            .chain(database::joint_members::TABLES)
         {
             let count = if has_table(db, table)? {
                 let filter = if matches!(table, "order_dispatch" | "project_pauses") {

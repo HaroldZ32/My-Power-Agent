@@ -96,6 +96,7 @@ const MIGRATION_SECTIONS: &[(&str, &[&str])] = &[
     ("migration_counts_v64", database::retries::TABLES),
     ("migration_counts_v65", database::arrangements::TABLES),
     ("migration_counts_v66", database::evidence::TABLES),
+    ("migration_counts_v68", database::joint_members::TABLES),
 ];
 
 impl Facts {

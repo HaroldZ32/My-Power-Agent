@@ -1,4 +1,4 @@
-"""Exercise a real previous writer (60–66) against an upgraded fixture.
+"""Exercise a real previous writer (60–67) against an upgraded fixture.
 
 Only the disposable M16 fixture is populated by SQL. No configured mailbox,
 harness, model or installed agent is used. Pass the previous agent-channel
@@ -95,6 +95,16 @@ def pin_withdrawn_input(path):
             """).fetchall() == [("PA-x", "relation_revoked", "req-x", "R-1")]
 
 
+def revoked_member_grant(path):
+    """Add one expired, explicitly revoked grant without claiming a Run."""
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("""INSERT INTO joint_member_grants
+            (id,consumer,step,step_version,authorization_digest,request,created_ms,expires_ms,revoked_ms)
+            VALUES(lower(hex(zeroblob(16))),'app-instance','WO-1',2,
+                   lower(hex(zeroblob(32))),'{}',20,90,30)""")
+
+
 def verify(previous, current, target=CURRENT_WRITER, expected_previous=None):
     with tempfile.TemporaryDirectory(prefix="mpa-upgrade-") as temp:
         lab = Rehearsal(Path(temp))
@@ -144,15 +154,22 @@ def verify(previous, current, target=CURRENT_WRITER, expected_previous=None):
         pinned = prior == 66 and target == 67
         if pinned:
             pin_withdrawn_input(db)
+        revoked = prior == 67 and target == 68
+        if revoked:
+            revoked_member_grant(db)
+            check_mailbox(db, target, populated=dict(populated, joint_member_grants=1))
         check = lab.storage(current)
         check_report(check, target)
         check_pending(check)
+        if revoked:
+            assert check["counts"]["joint_member_grants"] == 1
         assert check["writable"] is True
         refused(lab, previous)
         before = digest(db)
         assert lab.storage(current) == check and digest(db) == before
         print(json.dumps(dict(writer=prior, upgrade=target, refused=["storage-migrate", "serve"],
-                              mailbox_unchanged=True, preserved=populated, pinned_input=pinned)))
+                              mailbox_unchanged=True, preserved=populated, pinned_input=pinned,
+                              revoked_member_grant=revoked)))
 
 
 def main():

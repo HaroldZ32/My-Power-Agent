@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from assignment_upgrade import FIXTURE, history, pin_withdrawn_input, seed_history
+from assignment_upgrade import FIXTURE, history, pin_withdrawn_input, revoked_member_grant, seed_history
 from writer_checks import GUARDS, LEDGERS, check_counts, check_mailbox, check_report
 from writer_rehearsal import Rehearsal, backup, isolated, refused, snapshots
 
@@ -40,25 +40,48 @@ class WriterChecks(unittest.TestCase):
                 intent,project,project_uid,goal,constraints_json,sources,review_refs,authority,paused,created_ms);
             CREATE TABLE dispatch_call_items(source_id,protocol,op_kind,item,operation_id,assignment_ref);
         """)
-        for tables in LEDGERS.values():
-            for name, fields in tables.items():
-                self.db.execute(f"CREATE TABLE {name}({','.join(fields.split())})")
-        for guards in GUARDS.values():
-            for kind, name, table in guards:
-                if kind == "trigger":
-                    self.db.execute(f"CREATE TRIGGER {name} BEFORE DELETE ON {table} BEGIN SELECT 1; END")
-                else:
-                    field = self.db.execute(f"PRAGMA table_info({table})").fetchone()[1]
-                    self.db.execute(f"CREATE INDEX {name} ON {table}({field})")
+        for version in range(64, 68):
+            self.install(version)
+
+    def install(self, version):
+        for name, fields in LEDGERS.get(version, {}).items():
+            self.db.execute(f"CREATE TABLE {name}({','.join(fields.split())})")
+        for kind, name, table in GUARDS[version]:
+            if kind == "trigger":
+                self.db.execute(f"CREATE TRIGGER {name} BEFORE DELETE ON {table} BEGIN SELECT 1; END")
+            elif name == "joint_member_active":
+                self.db.execute(f"CREATE UNIQUE INDEX {name} ON {table}(consumer,step) WHERE revoked_ms IS NULL")
+            else:
+                field = self.db.execute(f"PRAGMA table_info({table})").fetchone()[1]
+                self.db.execute(f"CREATE INDEX {name} ON {table}({field})")
+        self.db.execute("UPDATE mpa_format SET min_writer=?", (version,))
 
     def test_version_boundaries_follow_removal_fixtures(self):
-        for version in range(67, 63, -1):
+        self.install(68)
+        for version in range(68, 63, -1):
             check_mailbox(self.path, version)
             self.db.executescript((FIXTURE.parent / f"remove-writer-{version}.sql").read_text())
             with self.assertRaises((AssertionError, KeyError)):
                 check_mailbox(self.path, version)
             self.db.execute("UPDATE mpa_format SET min_writer=?", (version - 1,))
         check_mailbox(self.path, 63)
+
+    def test_member_grant_is_counted_only_after_explicit_insertion(self):
+        populated = seed_history(self.path, 67)
+        self.install(68)
+        check_mailbox(self.path, 68, populated=populated)
+        revoked_member_grant(self.path)
+        with self.assertRaisesRegex(AssertionError, "joint_member_grants"):
+            check_mailbox(self.path, 68, populated=populated)
+        populated["joint_member_grants"] = 1
+        check_mailbox(self.path, 68, populated=populated)
+        self.assertEqual(self.db.execute(
+            "SELECT revoked_ms,run,observation,delivery,review FROM joint_member_grants"
+        ).fetchall(), [(30, None, None, None, None)])
+        self.db.execute("DROP INDEX joint_member_active")
+        self.db.execute("CREATE INDEX joint_member_active ON joint_member_grants(consumer,step)")
+        with self.assertRaisesRegex(AssertionError, "joint_member_active"):
+            check_mailbox(self.path, 68, populated=populated)
 
     def test_downgraded_marker_and_incomplete_columns(self):
         self.db.execute("UPDATE mpa_format SET min_writer=66")
@@ -89,7 +112,7 @@ class WriterChecks(unittest.TestCase):
             check_mailbox(self.path, 67, populated=populated)
 
     def test_backup_must_account_for_empty_ledgers_and_correct_database(self):
-        expected = {name: 0 for tables in LEDGERS.values() for name in tables}
+        expected = {name: 0 for first, tables in LEDGERS.items() if first <= 67 for name in tables}
         check_counts(67, expected, expected.copy())
         with self.assertRaises(KeyError):
             check_counts(67, expected, {})
@@ -151,7 +174,7 @@ class WriterChecks(unittest.TestCase):
         with sqlite3.connect(copy) as saved:
             self.db.backup(saved)
         saved.close()
-        counts = {name: 0 for tables in LEDGERS.values() for name in tables}
+        counts = {name: 0 for first, tables in LEDGERS.items() if first <= 67 for name in tables}
         audit = dict(writable=False, checked_snapshots={}, counts=counts, records={copy.name: counts})
         report = dict(phase="isolated", digest="checksum", id="restore", audit=audit)
         status = dict(writable=False, databases=[dict(kind="mailbox", min_writer=67)],
