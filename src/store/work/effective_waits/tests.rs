@@ -215,6 +215,23 @@ fn effective_waits_tracks_the_verification_order_then_releases_only_the_resolved
         )
         .unwrap();
         assert!(!Check::new(&s.db).cyclic(&reverse(&b, &repair)).unwrap());
+        // A subsequent edit of the provider's order must not revive the
+        // delivered repair as a wait during a dispute about that release.
+        let tx = s.db.transaction().unwrap();
+        assert_eq!(
+            tx.execute(
+                "UPDATE project_issues SET body=json_set(body,'$.state','DISPUTED') WHERE id=?",
+                [delivered["id"].as_str().unwrap()],
+            )
+            .unwrap(),
+            1
+        );
+        provider.orders[i].state = "READY".into();
+        provider.orders[i].version += 1;
+        provider.version += 1;
+        provider.save(&tx, "beta").unwrap();
+        assert!(!Check::new(&tx).cyclic(&reverse(&b, &repair)).unwrap());
+        tx.rollback().unwrap();
         let review = request(
             &mut s,
             "alpha",
