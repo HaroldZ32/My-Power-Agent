@@ -10,6 +10,8 @@ pub(super) struct Navigation {
     pub(super) stream: Option<agent_channel::admin_client::ProjectEventStream>,
     pub(super) seq: u64,
     pub(super) origin: Option<Box<App>>,
+    // Only the secretary's F6 shortcut returns straight from a text review.
+    pub(super) text_home: bool,
     pub(super) picker: Editor,
     back: Vec<Page>,
     positions: [Position; 4],
@@ -33,6 +35,7 @@ struct Page {
 
 impl Navigation {
     pub(super) fn invalidate(&mut self) {
+        self.text_home = false;
         self.back.clear();
         self.positions = Default::default();
         self.stream = None;
