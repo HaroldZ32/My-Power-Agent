@@ -281,7 +281,7 @@ fn projection(
         params![uid,root.id,if root.state=="RUNNING"{2}else{1},version,
             root.integration.as_ref().and_then(|g|g["id"].as_str()),root.owner,
             b.appointments.get(&root.owner),b.owner_identity(root)],
-        |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,stored_json(r.get(3)?)?)))
+        |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?.map(stored_json).transpose()?,stored_json(r.get(3)?)?)))
         .optional()?;
     let Some((id, bound, frozen, intent)) = reservation else {
         return Ok(None);
@@ -310,7 +310,7 @@ fn projection(
             o.parent.as_ref() == Some(&root.id) && o.id != id && Some(o.id.as_str()) != check
         })
         || binding(b, root, source) != bound
-        || frozen.is_some_and(|s| s != reviewed(source).to_string())
+        || frozen.is_some_and(|s| s != reviewed(source))
     {
         return Ok(None);
     }
