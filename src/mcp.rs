@@ -1863,13 +1863,8 @@ async fn serve_rpc_stdio(
                             client.call("run_protocol", json!({"protocol":protocol})),
                         )
                         .await;
-                        if let Ok(granted) = observation {
-                            if granted["ok"] == true && granted["confirm_preview"] == true {
-                                work::offer_confirm_preview(&mut tools);
-                            }
-                            if granted["ok"] == true && granted["member_submit_once"] == true {
-                                work::offer_submit_once(&mut tools);
-                            }
+                        if let Ok(response) = observation {
+                            work::offer_run_protocol(&mut tools, &response);
                         }
                     }
                 }
@@ -1910,9 +1905,10 @@ async fn serve_rpc_stdio(
                 };
                 let definition = tools.iter().find(|tool| tool["name"] == name);
                 if let Some((definition, args)) = definition.zip(args.as_object()) {
-                    if !args
-                        .keys()
-                        .all(|key| definition["inputSchema"]["properties"].get(key).is_some())
+                    if (name == "project_work" && !work::allowed_call(definition, args))
+                        || !args
+                            .keys()
+                            .all(|key| definition["inputSchema"]["properties"].get(key).is_some())
                     {
                         let message = if name == "assignment_create"
                             && args.contains_key("project_ref")

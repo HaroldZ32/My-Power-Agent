@@ -1759,6 +1759,22 @@ async fn work_request(
 ) -> Result<Json<Value>, ApiError> {
     if matches!(
         request["action"].as_str(),
+        Some(
+            "relation.joint.member.preview"
+                | "relation.joint.member.grant"
+                | "relation.joint.member.revoke"
+        )
+    ) {
+        if state.mode != "live-unix" || state.bearer_token.is_some() {
+            return Err(ControlError::Invalid("joint_material_local_only".into()).into());
+        }
+        let result = require_control(&state)?
+            .joint_authorization(&project, &request)
+            .await?;
+        return Ok(Json(with_ok(result)));
+    }
+    if matches!(
+        request["action"].as_str(),
         Some("relation.joint.preview" | "relation.joint.compare")
     ) {
         if state.mode != "live-unix" || state.bearer_token.is_some() {

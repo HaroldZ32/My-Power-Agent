@@ -53,6 +53,11 @@ fn parse_work_result(output: &str) -> Result<Value, String> {
     };
     let mut reply: Value = serde_json::from_str(body).map_err(|_| invalid())?;
     let fields = reply.as_object_mut().ok_or_else(invalid)?;
+    // A comparison reference is valid only in an authenticated preview
+    // and confirmation. The legacy final-message path cannot consume one.
+    if fields.contains_key("verification_ref") {
+        return Err(invalid());
+    }
     // A diagnostic turn may explicitly state that it produced no commit.
     // Never coerce a partial SHA or a branch name into a missing commit.
     if fields
@@ -477,7 +482,9 @@ impl ControlPlaneHandle {
         // A slow preflight on one Run must not make a queued confirmation
         // block publication by other Runs. Lock this Run's slot first.
         let mut preview_slot = match (&lease.work_preview, r["op"].as_str(), r["action"].as_str()) {
-            (Some(slot), Some("project_work"), Some("preview" | "confirm")) => {
+            (Some(slot), Some("project_work"), Some("preview" | "confirm"))
+                if lease.job["joint_member"] != true =>
+            {
                 Some(slot.lock().await)
             }
             _ => None,
@@ -509,6 +516,9 @@ impl ControlPlaneHandle {
         if !lease.live() {
             return Some(json!({"ok":false,"error":"stale_run"}));
         }
+        if local::joint::blocks(lease, r) {
+            return Some(json!({"ok":false,"error":"run_operation_denied"}));
+        }
         match self.observe_attempt(job["run"].as_str()?, signal).await {
             Ok(_) if lease.live() => {}
             Err(e) if e == "unknown_mcp_protocol" => return Some(json!({"ok":false,"error":e})),
@@ -534,16 +544,7 @@ impl ControlPlaneHandle {
                     Err(e) => json!({"ok":false,"error":e.code()}),
                 }
             }
-            Some("run_protocol") => {
-                let mut granted = json!({});
-                if lease.member_submit_once {
-                    granted["member_submit_once"] = json!(true);
-                }
-                if lease.work_preview.is_some() {
-                    granted["confirm_preview"] = json!(true);
-                }
-                granted
-            }
+            Some("run_protocol") => local::joint::protocol(lease),
             Some("project_context") => self
                 .context_tool(lease, r)
                 .await
@@ -560,8 +561,26 @@ impl ControlPlaneHandle {
                 for field in ["op", "token", "agent_id"] {
                     request.as_object_mut()?.remove(field);
                 }
+                if request["result"].get("verification_ref").is_some()
+                    && (!local::joint::eligible(lease)
+                        || !matches!(request["action"].as_str(), Some("preview" | "confirm"))
+                        || request["result"]["action"] != "submit")
+                {
+                    return Some(json!({"ok":false,"error":"invalid_work_result"}));
+                }
                 let outcome = match request["action"].as_str() {
-                    Some("submit_once") if lease.member_submit_once => {
+                    Some("joint_compare") if local::joint::allows(lease, &request) => {
+                        let result = self
+                            .compare_joint_member(job["run"].as_str()?, job["owner"].as_str()?)
+                            .await;
+                        if !lease.live() {
+                            return Some(json!({"ok":false,"error":"stale_run"}));
+                        }
+                        // No mailbox notice, source plan or adapter error may
+                        // be attached to the comparison receipt.
+                        return Some(local::joint::receipt(result.ok().as_ref()));
+                    }
+                    Some("submit_once") if local::joint::submit_once(lease) => {
                         self.member_submit_once(lease, &request).await
                     }
                     Some("preview" | "confirm") => {
@@ -660,6 +679,7 @@ impl ControlPlaneHandle {
         };
         if payload.is_object()
             && payload["ok"] != false
+            && job["joint_member"] != true
             && !matches!(r["op"].as_str(), Some("direct" | "run_protocol"))
         {
             if let Ok(pending) = self.work(mailbox("notice", Value::Null)).await {

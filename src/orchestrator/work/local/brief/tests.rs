@@ -77,6 +77,9 @@ fn member_submit_once_uses_only_ordinary_dsh_snapshot_claims() {
     for mut job in [member_claim(delivery()), member_claim(verification())] {
         job["seat"] = json!({"harness":"dsh"});
         assert!(member_submit_once(&job, true, false));
+        let mut joint = job.clone();
+        joint["joint_member"] = json!(true);
+        assert!(!member_submit_once(&joint, true, false));
         assert!(!member_submit_once(&job, false, false));
         assert!(!member_submit_once(&job, true, true));
         for v in [json!("codex"), json!("pi"), json!("agy"), Value::Null] {
