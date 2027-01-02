@@ -280,7 +280,7 @@ fn receipt_publishes_a_version_but_only_reviewed_loaded_bytes_unlock_one_issue()
 
 #[test]
 fn only_a_revision_approved_for_the_bound_repair_can_supply_the_offer() {
-    let (p, _daemon, v, fixing) = repair();
+    let (p, mut daemon, v, fixing) = repair();
     let mut offer = issue(&fixing, "deliver");
     offer["tests"] = json!("regression");
     p.write(json!({"action":"create","outcome":"b","scope":"other","write_paths":["src"],"acceptance":"verified"}));
@@ -299,7 +299,8 @@ fn only_a_revision_approved_for_the_bound_repair_can_supply_the_offer() {
     assert!(!dir.exists());
     let wrong = create(&p, &other, "directory", &dir);
     let q = p.write(authorization(&p, &wrong));
-    assert_eq!(p.work(request(&q, "execute"))["state"], "SUCCEEDED");
+    let third = p.work(request(&q, "execute"));
+    assert_eq!(third["state"], "SUCCEEDED");
     offer["delivery_id"] = q["id"].clone();
     refuse(&p, &offer);
     let restored = p.write(
@@ -308,12 +309,17 @@ fn only_a_revision_approved_for_the_bound_repair_can_supply_the_offer() {
     );
     let correct = create(&p, &restored, "directory", &p.ws.root.join("restored"));
     let q = p.write(authorization(&p, &correct));
-    assert_eq!(p.work(request(&q, "execute"))["state"], "SUCCEEDED");
+    let fourth = p.work(request(&q, "execute"));
+    assert_eq!(fourth["state"], "SUCCEEDED");
     offer["delivery_id"] = q["id"].clone();
     let release = p.write(offer);
     assert_eq!(release["release"]["version"], "v4");
     assert_eq!(release["release"]["digest"], v["root"]);
     assert_eq!(release["release"]["snapshot_id"], v["snapshot_id"]);
+    // Both are independently verifiable versions, even though only one
+    // belongs to this issue. Reuse the actual receipts on a fresh daemon.
+    daemon.stop();
+    super::version_evidence::parallel_support(&p, &third["receipt"], &fourth["receipt"]);
 }
 
 #[test]

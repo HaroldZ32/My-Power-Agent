@@ -1739,20 +1739,23 @@ impl HttpDaemonProcess {
         data_dir: &Path,
         path_override: Option<&std::ffi::OsStr>,
     ) -> Self {
-        Self::spawn_with_preview(state_dir, memory_dir, data_dir, path_override, false)
+        Self::spawn_with_features(state_dir, memory_dir, data_dir, path_override, &[])
     }
 
-    fn spawn_with_preview(
+    fn spawn_with_features(
         state_dir: &Path,
         memory_dir: &Path,
         data_dir: &Path,
         path_override: Option<&std::ffi::OsStr>,
-        preview: bool,
+        features: &[&str],
     ) -> Self {
         let mut cmd = Command::new(BIN);
         cmd.env_remove("MPA_PUBLICATION_PREVIEW");
-        if preview {
-            cmd.env("MPA_PUBLICATION_PREVIEW", "on");
+        cmd.env_remove("MPA_VERSION_EVIDENCE");
+        cmd.env_remove("MPA_EFFECTIVE_WAITS");
+        cmd.env_remove("MPA_SCHEDULE_REPLAY");
+        for feature in features {
+            cmd.env(feature, "on");
         }
         cmd.arg("--state-dir")
             .arg(state_dir)
@@ -2139,18 +2142,34 @@ async fn publication_preview_is_closed_by_default_even_on_the_local_socket() {
             .unwrap_err();
         assert!(error.contains("publication_preview_disabled"), "{error}");
     }
+    for action in VERSION_EVIDENCE_ACTIONS {
+        let error = unix
+            .work("unavailable", json!({"action":action}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("version_evidence_disabled"), "{error}");
+    }
 }
+
+const VERSION_EVIDENCE_ACTIONS: [&str; 6] = [
+    "relation.version.publish",
+    "relation.version.revoke",
+    "relation.adoption.bind",
+    "relation.adoption.cancel",
+    "relation.adoption.check",
+    "relation.adoption.status",
+];
 
 #[tokio::test]
 async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
     let ws = TempWorkspace::new("rest-full");
     let stub_path = create_stub_harness_bin_dir(&ws.root, &["dsh", "codex", "agy", "pi"]);
-    let daemon = HttpDaemonProcess::spawn_with_preview(
+    let daemon = HttpDaemonProcess::spawn_with_features(
         &ws.state_dir(),
         &ws.memory_dir(),
         &ws.data_dir(),
         Some(stub_path.as_os_str()),
-        true,
+        &["MPA_PUBLICATION_PREVIEW", "MPA_SCHEDULE_REPLAY"],
     );
 
     // 1. Missing / wrong Bearer token rejected with 401
@@ -2210,7 +2229,30 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
     let queue = http.work_queue("proj-rest").await.unwrap();
     assert_eq!(queue.project_name, "proj-rest");
     assert_eq!(queue.revision, 0);
+    for action in VERSION_EVIDENCE_ACTIONS {
+        assert!(http
+            .work("proj-rest", json!({"action":action}))
+            .await
+            .unwrap_err()
+            .contains("version_evidence_local_only"));
+        assert!(unix
+            .work("proj-rest", json!({"action":action}))
+            .await
+            .unwrap_err()
+            .contains("version_evidence_disabled"));
+    }
     assert!(queue.orders.is_empty());
+    let reviewed_text = json!({"action":"accept","text_acceptance":{"order_id":"x"}});
+    assert!(http
+        .work("proj-rest", reviewed_text.clone())
+        .await
+        .unwrap_err()
+        .contains("text_acceptance_local_only"));
+    assert!(!unix
+        .work("proj-rest", reviewed_text)
+        .await
+        .unwrap_err()
+        .contains("text_acceptance_local_only"));
     for action in ["relation.sources", "relation.adoption.preview"] {
         assert!(http
             .work("proj-rest", json!({"action":action}))
@@ -2238,6 +2280,18 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
         Some(paired["token"].as_str().unwrap().to_owned()),
     )
     .unwrap();
+    let replay = json!({"action":"coordination.replay"});
+    assert_eq!(
+        unix.director(replay.clone()).await.unwrap()["format"],
+        "order_turns.v1"
+    );
+    for client in [&http, &device] {
+        assert!(client
+            .director(replay.clone())
+            .await
+            .unwrap_err()
+            .contains("schedule_replay_local_only"));
+    }
     let inbox = json!({"action":"inbox","project":"proj-rest"});
     for op in ["preview", "grant", "list", "revoke"] {
         for client in [&http, &device] {
@@ -5013,6 +5067,9 @@ async fn secretary_delegates_a_single_goal_without_manager_or_user_credentials()
 
 #[path = "control_plane/conversation.rs"]
 mod conversation;
+
+#[path = "control_plane/wait_race.rs"]
+mod wait_race;
 
 #[path = "control_plane/snapshots.rs"]
 mod snapshots;
