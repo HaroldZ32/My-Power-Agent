@@ -620,6 +620,16 @@ fn snapshot_runtime_output_is_private_and_excluded_source_is_still_retained() {
     (tmp / "temporary.txt").write_text("discard")
     if mode.startswith("python"):
         subprocess.run(["python3"]+(["-B"] if mode=="python-b" else [])+["check.py"],check=True)
+        # Separate commands in this attempt can patch and rerun a private
+        # check without adding it to the submitted files.
+        script=tmp/"iteration.py"
+        script.write_text("print(12)\n")
+        def read_check():
+            return subprocess.check_output(["python3","-B",str(script)])
+        assert read_check()==b"12\n"
+        subprocess.run(["python3","-B","-c",
+            "import os,pathlib; p=pathlib.Path(os.environ['TMPDIR'])/'iteration.py'; p.write_text(p.read_text().replace('12','34'))"],check=True)
+        assert read_check()==b"34\n"
         assert not Path("__pycache__").exists()
     if mode=="node":
         deps=Path(os.environ["MPA_DEPENDENCY_DIR"])/"node_modules"/"fixture"
