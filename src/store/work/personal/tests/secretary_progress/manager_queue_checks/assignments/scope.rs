@@ -7,7 +7,7 @@ fn version(s: &mut Store) -> i64 {
         .unwrap()
 }
 
-fn access(s: &mut Store, project: &str, enabled: bool) {
+pub(super) fn access(s: &mut Store, project: &str, enabled: bool) {
     let instance = knowledge::uid(&s.db, project).unwrap();
     let revision = version(s);
     s.secretary(

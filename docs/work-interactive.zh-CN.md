@@ -24,6 +24,14 @@
 
 状态库存储格式 43 增加交互回执，旧写入者会被拒绝。升级前停写并备份，恢复时使用匹配版本和独立目录。可复跑 `tests/e2e/interactive_tool_profiles.py` 并指定 pi、codex、dsh 或 agy。
 
+## 本机首页答复原工单问题
+
+在隔离服务进程设置 `MPA_QUESTION_RECEIPTS=on` 后，0 号可在秘书首页用 `/answer` 答复按需项目中负责人提出的根单问题。面板保留原提问者、选项顺序、多选和建议项。另一张工单先完成时，刷新后只在身份、会话、原题、选项及权限仍匹配且未转到其他输入时恢复选择。答复让原单恢复排队，已有调度可能计费。子单仍由负责人处理，会议和跨项目权限保持原状。
+
+本机 Unix 管理接口 `POST /api/v1/secretary` 的 `personal.list` 或 `personal.receipt` 在符合条件的 `order_result` 上返回 `order_receipt.answer_review`。调用 `personal.answer_order` 时，`order_report` 填该事件的 `request_id`，`review` 原样传回 `answer_review`，`choices` 传从 1 开始的编号数组。自填答复传空数组和 `text`，允许多选时可同时选项并补充文字。服务在同一事务内重查来源、项目实例、提问人身份及任期、根单修订、问题和选项，按现有工单权限及版本检查写入。撤权、换题或复用其他卡片的凭据都会拒绝。
+
+返回 `status=answered`、`question`、`choices`、原单 `id` 和当次看板 `version` 才能确认已登记。丢失响应可在仍有权限时原样重试，返回原回执，变更答复会冲突。首页只对有对应提交记录的旧问题标记“答复已登记”，`answer_receipt` 保留选项编号和是否补充文字，不重放原文。更换问题不会沿用旧答复。默认关闭此开关，旧客户端沿用原流程。每次服务重启都需要重新打开未答问题。停用或重启后仍可原样核对已提交的决定，不能用旧面板写入新决定。无需升级存储格式。
+
 ## 续做和记忆
 
 领取工单时，运行资料中的 `continuation` 汇集目标、当前工单、原问题与答复、决定、返工意见和最近交付。再次调用 `project_context`，选择 `continuation` 可以刷新。最近六次运行可附 `checkpoint`、`remaining` 和 `handoff`，只按同一项目实例和本人身份恢复。对接任者公开的进度、待办和验证方法请单独写进 `project_handoff`。自动记忆和自动召回都关闭时也能续做。

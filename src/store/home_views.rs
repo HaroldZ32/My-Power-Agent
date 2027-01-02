@@ -143,6 +143,7 @@ impl HomeViews {
                     | "personal.arrangement.get"
                     | "personal.arrangement.save"
                     | "personal.receipt"
+                    | "personal.answer_order"
                     | "personal.send"
                     | "personal.legacy_receipt"
                     | "personal.contacts"

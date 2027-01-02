@@ -476,25 +476,35 @@ impl ControlPlaneHandle {
         }
         let _publishing = if r["op"] == "mpa_git_sync"
             || (matches!(r["op"].as_str(), Some("project_work" | "project_question"))
-                && matches!(r["action"].as_str(), Some("confirm" | "checkpoint")))
-        {
+                && matches!(
+                    r["action"].as_str(),
+                    Some("confirm" | "checkpoint" | "submit_once")
+                )) {
             Some(self.submission_lock.lock().await)
         } else {
             None
         };
-        let signal = if matches!(r["op"].as_str(), Some("whoami" | "run_protocol")) {
-            AttemptUpdate::Authorize
-        } else {
-            AttemptUpdate::Tool
+        let signal = match r["op"].as_str() {
+            Some("whoami") => AttemptUpdate::Authorize,
+            Some("run_protocol") => {
+                if !r
+                    .as_object()?
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "op" | "agent_id" | "token" | "protocol"))
+                {
+                    return Some(json!({"ok":false,"error":"run_operation_denied"}));
+                }
+                AttemptUpdate::Discover(r["protocol"].as_str().unwrap_or_default().into())
+            }
+            _ => AttemptUpdate::Tool,
         };
-        if !lease.live()
-            || self
-                .observe_attempt(job["run"].as_str()?, signal)
-                .await
-                .is_err()
-            || !lease.live()
-        {
+        if !lease.live() {
             return Some(json!({"ok":false,"error":"stale_run"}));
+        }
+        match self.observe_attempt(job["run"].as_str()?, signal).await {
+            Ok(_) if lease.live() => {}
+            Err(e) if e == "unknown_mcp_protocol" => return Some(json!({"ok":false,"error":e})),
+            _ => return Some(json!({"ok":false,"error":"stale_run"})),
         }
         let mailbox = |op: &str, request: Value| W::DirectRun {
             actor: agent.into(),
@@ -516,27 +526,8 @@ impl ControlPlaneHandle {
                     Err(e) => json!({"ok":false,"error":e.code()}),
                 }
             }
-            // Only the first tool discovery of this exact live Run is recorded.
-            // This observation never changes grants, dispatch or completion.
-            Some("run_protocol")
-                if r.as_object()?
-                    .keys()
-                    .all(|k| matches!(k.as_str(), "op" | "agent_id" | "token" | "protocol")) =>
-            {
-                let Some(protocol) = r["protocol"].as_str() else {
-                    return Some(json!({"ok":false,"error":"unknown_mcp_protocol"}));
-                };
-                match self
-                    .work(W::ObserveRun {
-                        run: job["run"].as_str()?.into(),
-                        update: RunUpdate::Mcp(protocol.into()),
-                    })
-                    .await
-                {
-                    Ok(value) => value,
-                    Err(e) => json!({"ok":false,"error":e.code()}),
-                }
-            }
+            Some("run_protocol") if lease.member_submit_once => json!({"member_submit_once":true}),
+            Some("run_protocol") => json!({}),
             Some("project_context") => self
                 .context_tool(lease, r)
                 .await
@@ -553,14 +544,16 @@ impl ControlPlaneHandle {
                 for field in ["op", "token", "agent_id"] {
                     request.as_object_mut()?.remove(field);
                 }
-                if !matches!(
-                    request["action"].as_str(),
-                    Some("read" | "receipt" | "preview" | "confirm" | "progress" | "checkpoint")
-                ) {
-                    return Some(json!({"ok":false,"error":"invalid_work_tool_action"}));
-                }
-                self.interact(job, &request)
-                    .await
+                let outcome = match request["action"].as_str() {
+                    Some("submit_once") if lease.member_submit_once => {
+                        self.member_submit_once(lease, &request).await
+                    }
+                    Some(
+                        "read" | "receipt" | "preview" | "confirm" | "progress" | "checkpoint",
+                    ) => self.interact(job, &request).await,
+                    _ => return Some(json!({"ok":false,"error":"invalid_work_tool_action"})),
+                };
+                outcome
                     .unwrap_or_else(|e| {
                         if e == "snapshot_delivery_required" {
                             json!({"ok":false,"error":e,
