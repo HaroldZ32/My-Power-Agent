@@ -1,6 +1,7 @@
 //! A local, request-scoped selection. Neither membership nor joint checks
 //! imply a stored arrangement, a grant to its verifier or joint acceptance.
 use super::*;
+pub(super) mod journal;
 
 const LIMIT: usize = 16;
 
@@ -114,6 +115,17 @@ impl<'a> Preview<'a> {
         anchor: &Matter,
         cache: &mut execution::Page,
     ) -> Result<Value> {
+        self.resolve_with(db, audience, anchor, cache, |_| Ok(()))
+    }
+
+    fn resolve_with(
+        self,
+        db: &Connection,
+        audience: &str,
+        anchor: &Matter,
+        cache: &mut execution::Page,
+        mut inspect: impl FnMut(&Record) -> Result<()>,
+    ) -> Result<Value> {
         check_binding(db, &anchor.record)?;
         let mut members = Vec::with_capacity(self.members.len());
         for member in self.members {
@@ -129,6 +141,7 @@ impl<'a> Preview<'a> {
             if row["revision"] != member.revision || row["operation_id"] != member.operation {
                 return conflict("arrangement_unavailable");
             }
+            inspect(&matter.record)?;
             // Keep the same local phase and uncertainty, without copying
             // briefs, people, order destinations, notices or pending actions.
             members.push(json!({

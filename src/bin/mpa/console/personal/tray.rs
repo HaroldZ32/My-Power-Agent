@@ -426,9 +426,12 @@ impl App {
         Ok(page)
     }
 
-    async fn tray_read(&mut self, client: &AdminClient, req: Value) -> Result<Value> {
+    async fn tray_read(&mut self, client: &AdminClient, mut req: Value) -> Result<Value> {
         if !self.personal.cursor.related_ready() {
             return Err(STALE.into());
+        }
+        if req["action"] == "personal.matter" && self.room.status["arrangements"]["version"] == 1 {
+            req["include_arrangement"] = json!(true);
         }
         self.accept_tray_page(client.secretary(req).await?)
     }
@@ -587,6 +590,7 @@ impl Tray {
             "actions",
             "pending",
             "execution",
+            "arrangement",
         ]
         .iter()
         .all(|k| fresh[*k] == self.detail[*k])

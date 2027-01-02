@@ -1,9 +1,12 @@
 // Construct an older schema only in an offline, disposable test database.
-const CURRENT_WRITER: i64 = 64;
+const CURRENT_WRITER: i64 = 65;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
-    db.execute_batch(include_str!("remove-writer-64.sql")).unwrap();
+    db.execute_batch(include_str!("remove-writer-65.sql")).unwrap();
+    if version < 64 {
+        db.execute_batch(include_str!("remove-writer-64.sql")).unwrap();
+    }
     if version == 61 {
         db.execute_batch("DROP INDEX assignment_creation;
             CREATE INDEX assignment_creation ON assignments(creation_operation,seq) WHERE creation_operation IS NOT NULL;").unwrap();

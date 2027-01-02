@@ -108,6 +108,41 @@ fn assignment_seat_receipts_confirm_again_after_each_restart() {
 }
 
 #[test]
+fn arrangement_journal_first_appointment_only_fills_its_own_vacancy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("box");
+    let (mut s, turn, id) = empty(&path, true);
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let mut other = create(&turn, &json!({"project_ref":uid}), 2);
+    other["args"]["intent"] = json!("record");
+    let other = s.secretary(&other).unwrap().value;
+    let (mut s, card) = finalize_team(&path, s, "team_only", false);
+    let first = detail(&mut s, &id);
+    let member = |a: &Value| {
+        json!({"assignment_ref":a["assignment_ref"],"operation_id":a["operation_id"],
+            "revision":a["revision"],"required":true,"deliverable":mint_random_hex(8).unwrap()})
+    };
+    let req = json!({"action":"personal.arrangement.save","assignment_ref":id,
+        "operation_id":first["operation_id"],"revision":first["revision"],
+        "request_id":mint_random_hex(16).unwrap(),"expected_revision":0,
+        "purpose":mint_random_hex(8).unwrap(),"members":[member(&first),member(&other)]});
+    let tx = s.db.transaction().unwrap();
+    let audience = field(&card["requester"], "identity").unwrap();
+    let view = assignment::arrangement(&tx, audience, &req, true).unwrap();
+    tx.commit().unwrap();
+    let members = &view["members"];
+    assert_eq!(members[0]["owner_status"], "verified");
+    assert_eq!(
+        members[0]["owner"]["agent"],
+        card["effect"]["target"]["leader"]
+    );
+    // Same board and current term, but the other brief has no appointment receipt.
+    assert_eq!(members[1]["owner_status"], "stale");
+    assert!(members[1]["owner"].is_null());
+    no_work(&s);
+}
+
+#[test]
 fn assignment_seat_receipts_do_not_depend_on_headcount_or_board_version() {
     let tmp = tempfile::tempdir().unwrap();
     let (mut s, q) = hire(&tmp.path().join("box"));

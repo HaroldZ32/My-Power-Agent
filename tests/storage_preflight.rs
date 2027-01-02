@@ -2244,5 +2244,7 @@ fn reply_scope_upgrade_does_not_activate_old_permissions_or_lose_history() {
     assert!(!f.run("storage-migrate").status.success());
 }
 
+#[path = "storage/arrangement_writer.rs"]
+mod arrangement_writer;
 #[path = "storage/dispatch_writer.rs"]
 mod dispatch_writer;

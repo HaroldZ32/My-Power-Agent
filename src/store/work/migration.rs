@@ -330,6 +330,7 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> Result<()> {
             | database::ASSIGNMENT_WRITER
             | database::PROJECT_WRITER
             | database::CONSENT_WRITER
+            | database::RETRY_WRITER
     ) {
         return conflict("unexpected_mailbox_writer");
     }
@@ -374,10 +375,20 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> Result<()> {
     {
         return conflict("unexpected_mailbox_writer");
     }
-    database::retries::install(&tx)?;
+    if writer < database::RETRY_WRITER {
+        database::retries::install(&tx)?;
+        if tx.execute(
+            "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer=?",
+            params![database::RETRY_WRITER, database::CONSENT_WRITER],
+        )? != 1
+        {
+            return conflict("unexpected_mailbox_writer");
+        }
+    }
+    database::arrangements::install(&tx)?;
     if tx.execute(
         "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer=?",
-        params![database::RETRY_WRITER, database::CONSENT_WRITER],
+        params![database::ARRANGEMENT_WRITER, database::RETRY_WRITER],
     )? != 1
     {
         return conflict("unexpected_mailbox_writer");

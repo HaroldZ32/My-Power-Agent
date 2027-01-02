@@ -3,6 +3,7 @@
 use super::*;
 use std::collections::BTreeMap;
 mod arrangement;
+pub(in crate::store::work) use arrangement::journal::request as arrangement_request;
 
 const SELECT: &str = "SELECT a.id,a.item,a.created_ms,a.origin_turn
     FROM assignments a JOIN assignment_revisions v ON v.assignment_id=a.id AND v.revision=a.revision
@@ -358,8 +359,14 @@ pub(in crate::store::work) fn request(
             "before",
             "notice_after",
             "arrangement_preview",
+            "include_arrangement",
         ],
     )?;
+    if let Some(include) = req.get("include_arrangement") {
+        if !include.is_boolean() || req.get("arrangement_preview").is_some() {
+            return invalid("invalid_arrangement");
+        }
+    }
     let id = field(req, "assignment_ref")?;
     field(req, "operation_id")?;
     if req["revision"].as_i64().is_none_or(|n| n < 1) {

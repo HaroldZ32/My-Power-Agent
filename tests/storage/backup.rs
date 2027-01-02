@@ -73,6 +73,7 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
         59,
         60,
         63,
+        64,
         CURRENT_WRITER,
     ] {
         let f = Fixture::new();
@@ -156,6 +157,8 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
             (61, "assignment_hosts"),
             (64, "work_retry_limits"),
             (64, "work_retry_attempts"),
+            (65, "arrangement_revisions"),
+            (65, "arrangement_members"),
             (48, "personal_turns"),
             (38, "work_group_receipts"),
         ] {
@@ -164,7 +167,10 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
                 let projected = expected.remove(name).unwrap();
                 // A 0.4.0 restore also reads migration_counts, but knows
                 // none of the tables introduced after writer 38.
-                let section = if since > 63 {
+                let section = if since > 64 {
+                    assert!(saved["source"]["migration_counts_v64"].get(name).is_none());
+                    "migration_counts_v65"
+                } else if since > 63 {
                     assert!(saved["source"]["migration_counts_v61"].get(name).is_none());
                     "migration_counts_v64"
                 } else if since > 60 {
