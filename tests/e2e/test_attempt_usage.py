@@ -161,6 +161,23 @@ class AttemptUsage(unittest.TestCase):
         self.assertIsNone(last["groups"][0]["provider"])
         self.assertIsNone(last["groups"][0]["model"])
 
+    def test_conflicting_native_values_are_checked_before_count_normalization(self):
+        for i, (before, after) in enumerate([
+                ({"cacheRead": True}, {"cacheRead": False}),
+                ({"cacheRead": True}, {"cacheRead": 1}),
+                ({"cacheRead": 1.0}, {"cacheRead": 1}),
+                ({"cacheRead": None}, {}),
+                ({"cacheRead": -2}, {"cacheRead": -3})], 1):
+            self.attempt("pi", i, [pi_event("same", dict(totalTokens=7, **value))
+                                   for value in (before, after)])
+        self.attempt("pi", 6, [pi_event("same", dict(totalTokens=0), stopReason=reason)
+                               for reason in ("stop", "aborted")])
+        result = self.run_report()
+        self.assertEqual(result["coverage"]["by_status"], {"conflict": 6})
+        self.assertEqual(result["by_provider"], [])
+        for attempt in result["attempts"]:
+            self.assertEqual(attempt["reason"], "inconsistent_event")
+
     def test_codex_latest_cumulative_only_and_cache_regression(self):
         start = codex_event(10, 3)
         self.attempt("codex", 1, [start, codex_event(12, 4), codex_event(12, 4)])

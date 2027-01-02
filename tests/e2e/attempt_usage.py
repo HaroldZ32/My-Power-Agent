@@ -214,14 +214,6 @@ def _session(hosts, harness, base, ext, cwd, indices):
     return matches[0]
 
 
-def _counts(harness, usage):
-    if usage is None:
-        usage = {}
-    if not isinstance(usage, dict):
-        raise ValueError("invalid usage")
-    return tuple(_number(usage.get(k)) for k in NATIVE[harness])
-
-
 def _events(harness, path, session, provider):
     if harness == "dsh":
         try:
@@ -237,8 +229,7 @@ def _events(harness, path, session, provider):
                     source = message.get("source") if isinstance(message, dict) else None
                     if not isinstance(source, dict) or source.get("kind") != "model":
                         source = {}
-                    yield (seq, _label(source.get("provider")), _label(source.get("model")),
-                           _counts(harness, data.get("usage")))
+                    yield seq, source.get("provider"), source.get("model"), data.get("usage"), False
         except zstd.ZstdError as error:
             raise ValueError("invalid compressed session") from error
         return
@@ -262,10 +253,8 @@ def _events(harness, path, session, provider):
                 seq = item.get("id")
                 if not isinstance(seq, str) or not seq:
                     raise ValueError("missing Pi message identity")
-                counts = _counts(harness, msg.get("usage"))
-                if msg.get("stopReason") in ("aborted", "error") and not any(counts):
-                    counts = _counts(harness, None)
-                yield seq, _label(msg.get("provider")), _label(msg.get("model")), counts
+                interrupted = msg.get("stopReason") in ("aborted", "error")
+                yield seq, msg.get("provider"), msg.get("model"), msg.get("usage"), interrupted
             elif item.get("type") in ("event_msg", "turn_context"):
                 data = item.get("payload")
                 if not isinstance(data, dict):
@@ -277,7 +266,7 @@ def _events(harness, path, session, provider):
                     # line number. Never add last_token_usage to this total.
                     info = data.get("info")
                     usage = info.get("total_token_usage") if isinstance(info, dict) else None
-                    yield line_no, provider, model, _counts(harness, usage)
+                    yield line_no, provider, model, usage, False
 
 
 def _group(provider, model):
@@ -288,13 +277,24 @@ def _group(provider, model):
 def _meter(harness, events):
     seen, groups = {}, {}
     cumulative = harness == "codex"
-    for seq, provider, model, counts in events:
-        event = provider, model, counts
+    for seq, provider, model, usage, interrupted in events:
+        if usage is not None and not isinstance(usage, dict):
+            raise ValueError("invalid usage")
+        # Compare only the native fields that affect attribution and counting.
+        # Keep null distinct from a missing field, true from 1, and 1 from 1.0.
+        # Neither raw host labels nor malformed values belong in the report.
+        native = {k: v for k, v in (usage or {}).items() if k in NATIVE[harness]}
+        raw = json.dumps([provider, model, interrupted, native], sort_keys=True)
+        event = sha256(raw.encode()).digest()
         if seq in seen:
             if seen[seq] != event:
                 raise Conflict("inconsistent_event")
             continue
         seen[seq] = event
+        provider, model = _label(provider), _label(model)
+        counts = tuple(_number(native.get(k)) for k in NATIVE[harness])
+        if interrupted and not any(counts):
+            counts = (None,) * len(FIELDS)
         key = provider, model
         if key not in groups:
             groups[key] = _group(*key)
