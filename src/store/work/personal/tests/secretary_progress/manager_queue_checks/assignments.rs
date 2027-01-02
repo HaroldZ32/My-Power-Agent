@@ -2,6 +2,7 @@
 //! Opaque data exercises only the durable protocol and transaction fences.
 use super::*;
 mod attention;
+mod coordinated;
 mod disclosed;
 mod execution;
 mod scope;

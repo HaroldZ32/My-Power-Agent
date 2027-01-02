@@ -883,16 +883,17 @@ pub(in crate::store::work) fn tool_tx(
     if t["staffing_resume"].is_object() && t["status"] == "done" {
         return items::staffing::replay(tx, &t, req).map(ControlOutcome::plain);
     }
-    let mut outcome = tool_inner(tx, req, capacity, &t)?;
+    let mut outcome = tool_inner(tx, req, capacity, &t, arrangements_enabled())?;
     progress::monitor(tx, req, &t, &mut outcome.value)?;
     Ok(outcome)
 }
 
-pub(super) fn tool_inner(
+pub(in crate::store::work::personal) fn tool_inner(
     tx: &Transaction<'_>,
     req: &Value,
     capacity: i64,
     t: &Value,
+    arrangements_enabled: bool,
 ) -> Result<ControlOutcome> {
     let manager_action = direct::is_direct(t)
         && matches!(
@@ -987,6 +988,7 @@ pub(super) fn tool_inner(
                     live: &goal_snapshot(tx, t)?,
                     call: &call.id,
                     source: source.as_deref(),
+                    arrangements_enabled,
                 },
                 call.tool,
                 args,
