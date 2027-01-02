@@ -2,6 +2,26 @@
 //! validation remain with the authenticated run and the current board.
 use super::{json, tool, Value};
 
+// Only a live daemon response to this Run can advertise the trial. The
+// normal definition remains usable with older servers and on discovery loss.
+pub(super) fn offer_submit_once(tools: &mut [Value]) {
+    let Some(work) = tools.iter_mut().find(|t| t["name"] == "project_work") else {
+        return;
+    };
+    let fields = &mut work["inputSchema"]["properties"];
+    let verification = fields["result"]["properties"]["passed"].is_object();
+    if let Some(actions) = fields["action"]["enum"].as_array_mut() {
+        actions.push(json!("submit_once"));
+    }
+    let allowed = if verification {
+        "action submit, evidence and boolean passed"
+    } else {
+        "action submit and evidence"
+    };
+    let description = work["description"].as_str().unwrap_or_default();
+    work["description"] = json!(format!("For your own completed work you may choose submit_once with a fresh request_id and result containing only {allowed}. This previews and confirms the exact result. Retry a lost reply with the same arguments. Otherwise use the regular protocol. {description}"));
+}
+
 pub(super) fn definition(leader: bool, snapshot: bool, verification: bool) -> Value {
     let id = json!({"type":"string","minLength":1,"maxLength":128});
     let text = json!({"type":"string","minLength":1});

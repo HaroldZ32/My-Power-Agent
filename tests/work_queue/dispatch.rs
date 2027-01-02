@@ -939,6 +939,7 @@ fn v12_continuation_needs_new_work_and_survives_restart_across_large_batches() {
 
 #[test]
 fn v10_current_project_permissions_fence_running_and_queued_writes() {
+    use agent_channel::orchestrator::environment::{AttemptUpdate, RunUpdate};
     let (f, mut s) = setup();
     let permission = |paths: Value| {
         f.db()
@@ -970,7 +971,12 @@ fn v10_current_project_permissions_fence_running_and_queued_writes() {
     permission(json!(["src", "tests"]));
     let job = next(&mut s);
     let run = job["run"].as_str().unwrap().to_owned();
+    let discover = || W::ObserveRun {
+        run: run.clone(),
+        update: RunUpdate::Attempt(AttemptUpdate::Discover("2025-06-18".into())),
+    };
     assert_eq!(internal(&mut s, W::Active { run: run.clone() }), true);
+    internal(&mut s, discover());
     f.db()
         .execute(
             "UPDATE secretary_service SET policy=json_remove(policy,'$.snapshots.a')",
@@ -978,6 +984,8 @@ fn v10_current_project_permissions_fence_running_and_queued_writes() {
         )
         .unwrap();
     assert_eq!(internal(&mut s, W::Active { run: run.clone() }), false);
+    let rediscovery = s.execute_control(ControlCommand::Work(discover()));
+    assert!(matches!(rediscovery, Err(e) if e.code() == "write_permission_changed"));
     let denied = s.execute_control(ControlCommand::Work(W::Interact {
         run,
         actor: "2".into(),
