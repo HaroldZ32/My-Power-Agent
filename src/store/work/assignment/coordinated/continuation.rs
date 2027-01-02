@@ -30,7 +30,7 @@ fn eligible(db: &Connection, turn: &Value, r: &facts::Record) -> Result<bool> {
         || r.uid.is_none()
         || !r.sources.is_empty()
         || !r.reviews.is_empty()
-        || r.authority["session"] != turn["session"]
+        || r.authority["session"] != field(turn, "session")?
     {
         return Ok(false);
     }
@@ -46,26 +46,38 @@ fn eligible(db: &Connection, turn: &Value, r: &facts::Record) -> Result<bool> {
 // A non-anchor member already belongs to its original objective. Do not
 // treat an issued member as a standalone order, even after a local edit.
 fn standalone(db: &Connection, r: &facts::Record) -> Result<bool> {
-    Ok(r.order.is_some()
-        && !db
-            .prepare_cached("SELECT 1 FROM arrangement_members WHERE assignment_id=?")?
-            .exists([&r.id])?)
+    let Some(order) = &r.order else {
+        return Ok(false);
+    };
+    if !db.prepare_cached(
+        "SELECT 1 FROM assignment_revisions v JOIN chat_calls c ON c.id=v.call_id AND c.turn=v.turn
+         WHERE v.assignment_id=?1 AND v.revision=?2 AND v.kind='create'
+           AND c.session=?3 AND c.tool='assignment_create' AND c.result->>'state'='registered'
+           AND NOT EXISTS(SELECT 1 FROM arrangement_members WHERE assignment_id=?1)"
+    )?.exists(params![r.id, r.revision, r.authority["session"].as_str()])? {
+        return Ok(false);
+    }
+    let status = execution::Page::default().local(db, r, order)?;
+    Ok(status["order_version"].is_u64()
+        && status["phase"] != "reconcile"
+        && status["needs_reconciliation"] != true)
 }
 
-// Only secretary-created proposals can be extended here. Locally edited
-// plans remain under the user's control and are never imported by a model.
-pub(in crate::store::work) fn offer(
-    tx: &Transaction<'_>,
-    t: &Value,
-    page: &mut Value,
-) -> Result<()> {
-    let Some(id) = page["assignment"]["assignment_ref"].as_str() else {
-        return Ok(());
-    };
+struct Continuation {
+    anchor: facts::Record,
+    revision: i64,
+    proposal: Option<Value>,
+}
+
+// Recompute in each transaction. The local journal projection authorizes
+// every original slot without calling assignment_read or exposing its data.
+fn current(tx: &Transaction<'_>, t: &Value, id: &str) -> Result<Continuation> {
     let r = facts::load(tx, id)?;
-    if !eligible(tx, t, &r)? {
-        return Ok(());
+    if !eligible(tx, t, &r)? || !tx.prepare("SELECT 1 FROM assignments WHERE id=? AND origin_turn<>? AND issuer='0' AND device='local'")?
+        .exists(params![id,field(t,"request_id")?])? {
+        return Err(unavailable());
     }
+    // Private local edits can only be extended by the user.
     let latest = tx.query_row(
         "SELECT r.revision, EXISTS(
            SELECT 1 FROM chat_calls c JOIN assignment_revisions v ON v.call_id=c.id AND v.turn=c.turn
@@ -82,17 +94,67 @@ pub(in crate::store::work) fn offer(
         |row| Ok((row.get::<_,i64>(0)?,row.get::<_,bool>(1)?))
     ).optional()?;
     let revision = match latest {
-        Some((rev, true)) => rev,
+        Some((rev, true)) if rev < i64::MAX => rev,
         None if standalone(tx, &r)? => 0,
-        _ => return Ok(()),
+        _ => return Err(unavailable()),
     };
-    if !tx.prepare("SELECT 1 FROM assignments WHERE id=? AND origin_turn<>? AND issuer='0' AND device='local'")?
-        .exists(params![id,field(t,"request_id")?])? {
+    let proposal = if revision == 0 {
+        None
+    } else {
+        let prior = arrangement(
+            tx,
+            &r.audience,
+            &json!({"action":"personal.arrangement.get","assignment_ref":r.id,
+                "revision":r.revision,"operation_id":r.operation,"arrangement_revision":revision}),
+            false,
+        )?;
+        if prior["state"] != "proposed" || prior["latest_revision"] != revision {
+            return Err(unavailable());
+        }
+        let members = prior["members"].as_array().ok_or_else(unavailable)?;
+        if members.len() >= MEMBER_LIMIT {
+            return Err(unavailable());
+        }
+        for original in members {
+            if original["owner_status"] != "verified"
+                || original["needs_reconciliation"] != false
+                || original["state"] == "unverified"
+            {
+                return Err(unavailable());
+            }
+            let member = field(original, "assignment_ref")?;
+            if member != id && !eligible(tx, t, &facts::load(tx, member)?)? {
+                return Err(unavailable());
+            }
+        }
+        Some(prior)
+    };
+    Ok(Continuation {
+        anchor: r,
+        revision,
+        proposal,
+    })
+}
+
+pub(in crate::store::work) fn offer(
+    tx: &Transaction<'_>,
+    t: &Value,
+    page: &mut Value,
+) -> Result<()> {
+    let Some(id) = page["assignment"]["assignment_ref"].as_str() else {
         return Ok(());
+    };
+    // Loss of a sibling's authority or an obsolete proposal should only
+    // suppress the optional reference. Preserve the ordinary private read.
+    match check_turn(tx, t, None).and_then(|()| current(tx, t, id)) {
+        Ok(base) => {
+            page["assignment"]["continue_from"] = json!({
+                "assignment_ref":base.anchor.id,"revision":base.anchor.revision,"arrangement_revision":base.revision
+            })
+        }
+        Err(e @ Error::Storage(_)) => return Err(e),
+        Err(_) => {}
     }
-    page["assignment"]["continue_from"] = json!({
-        "assignment_ref":r.id,"revision":r.revision,"arrangement_revision":revision
-    });
     Ok(())
 }
 
@@ -141,53 +203,33 @@ pub(super) fn append(
     if !shown {
         return Err(unavailable());
     }
-    let r = facts::load(tx, id)?;
-    if base["revision"] != r.revision || !eligible(tx, t, &r)? {
+    let prior = current(tx, t, id)?;
+    let r = prior.anchor;
+    if revision != r.revision || previous != prior.revision {
         return Err(unavailable());
     }
     let mut req = json!({"action":"personal.arrangement.save","assignment_ref":r.id,
          "revision":r.revision,"operation_id":r.operation,"expected_revision":previous,
          "request_id":call});
     let mut members = Vec::new();
-    if previous == 0 {
-        if !standalone(tx, &r)? {
-            return Err(unavailable());
+    if let Some(proposal) = prior.proposal {
+        if raw.get("start").is_some() {
+            return Err(malformed());
         }
+        for k in ["purpose", "deadline_ms", "joint_checks"] {
+            req[k] = proposal[k].clone();
+        }
+        for original in proposal["members"].as_array().ok_or_else(unavailable)? {
+            members.push(
+                json!({"assignment_ref":original["assignment_ref"],"operation_id":original["operation_id"],"revision":original["revision"],
+                "required":original["required"],"deliverable":original["deliverable"]}),
+            );
+        }
+    } else {
         let start = ext.start.ok_or_else(malformed)?;
         req["purpose"] = json!(start.purpose);
         members.push(json!({"assignment_ref":r.id,"revision":r.revision,
             "operation_id":r.operation,"required":true,"deliverable":start.original_deliverable}));
-    } else {
-        if raw.get("start").is_some() {
-            return Err(malformed());
-        }
-        let prior = arrangement(
-            tx,
-            &r.audience,
-            &json!({"action":"personal.arrangement.get",
-             "assignment_ref":r.id,"revision":r.revision,"operation_id":r.operation,
-             "arrangement_revision":previous}),
-            false,
-        )?;
-        if prior["state"] != "proposed" || prior["latest_revision"] != previous {
-            return Err(unavailable());
-        }
-        for k in ["purpose", "deadline_ms", "joint_checks"] {
-            req[k] = prior[k].clone();
-        }
-        for original in prior["members"].as_array().ok_or_else(unavailable)? {
-            let old = facts::load(tx, field(original, "assignment_ref")?)?;
-            if original["owner_status"] != "verified"
-                || original["needs_reconciliation"] != false
-                || !eligible(tx, t, &old)?
-            {
-                return Err(unavailable());
-            }
-            members.push(
-                json!({"assignment_ref":old.id,"operation_id":old.operation,"revision":old.revision,
-                "required":original["required"],"deliverable":original["deliverable"]}),
-            );
-        }
     }
     add_members(tx, ext.additions, replies, &mut members)?;
     req["members"] = json!(members);

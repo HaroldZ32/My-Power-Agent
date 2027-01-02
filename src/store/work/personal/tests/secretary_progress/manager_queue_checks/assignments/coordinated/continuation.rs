@@ -68,6 +68,11 @@ fn coordinated_continuation_preserves_original_checks_and_only_dispatches_new_sl
     let next = register(&mut s, &t2, &fresh, true).unwrap();
     assert_eq!(next["arrangement"]["arrangement_revision"], 2);
     assert_eq!(next["arrangement"]["assignment_ref"], a["assignment_ref"]);
+    // This turn has consumed its slots. A new lookup cannot invite another
+    // append, but the exact original call remains replayable below.
+    let reread = details(&mut s, &t2, a);
+    assert_eq!(reread["assignment_ref"], a["assignment_ref"]);
+    assert!(reread.get("continue_from").is_none());
     assert_eq!(
         register(&mut s, &t2, &fresh, false).unwrap()["arrangement"],
         next["arrangement"]
@@ -271,5 +276,180 @@ fn coordinated_continuation_requires_issued_standalone_and_its_original_terms() 
     assert_eq!(orders(&s), 1);
     assert_eq!(count(&s, "SELECT count(*) FROM arrangement_members"), 3);
     assert_eq!(count(&s, "SELECT count(*) FROM assignments"), 3);
+    for revision in [1, 2] {
+        assert!(advance(&mut s));
+        let pending = phase(&mut s, "pending", &Value::Null).unwrap();
+        assert_eq!(pending.as_array().unwrap().len(), 2);
+        let batch = phase(&mut s, "inspect", &pending[0]).unwrap()["ticket"].clone();
+        complete(&mut s, &batch);
+        assert_eq!(orders(&s), 1 + 2 * revision);
+        if revision == 1 {
+            let t4 = later(&mut s, &t3);
+            let pin = details(&mut s, &t4, original)["continue_from"].clone();
+            assert_eq!(pin["arrangement_revision"], 1);
+            let added = register(&mut s, &t4, &more(&args, &pin), true).unwrap();
+            assert_eq!(added["arrangement"]["arrangement_revision"], 2);
+        }
+    }
+    verify(&s);
+}
+
+#[test]
+fn coordinated_continuation_rechecks_every_member_without_breaking_the_anchor_read() {
+    for change in [
+        "revoke",
+        "leader",
+        "withdraw",
+        "member_revision",
+        "anchor_revision",
+        "unknown",
+    ] {
+        let (mut s, t, args) = example();
+        let (first, batch) = ready_pair(&mut s, &t, &args);
+        let anchor = &first["items"][0];
+        let other = &first["items"][1];
+        if change == "revoke" {
+            complete(&mut s, &batch);
+        }
+        let t2 = later(&mut s, &t);
+        let pin = details(&mut s, &t2, anchor)["continue_from"].clone();
+        assert_eq!(pin["arrangement_revision"], 1, "{change}");
+        assert_eq!(count(&s, "SELECT count(*) FROM dispatch_sources"), 1);
+        match change {
+            "revoke" => scope::access(&mut s, "omega", false),
+            "leader" => {
+                s.db.execute("UPDATE work_boards SET body=json_set(body,'$.appointments.8381',?) WHERE project='omega'",
+                    [mint_random_hex(12).unwrap()]).unwrap();
+            }
+            "unknown" => {
+                phase(&mut s, "send", &batch).unwrap();
+                let sent = batch["tickets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|ticket| ticket["assignment_ref"] == other["assignment_ref"])
+                    .unwrap();
+                phase(&mut s, "finish", sent).unwrap();
+                assert_eq!(
+                    count(
+                        &s,
+                        "SELECT count(*) FROM dispatch_attempts WHERE state='unknown'"
+                    ),
+                    1
+                );
+            }
+            _ => {
+                let changed = if change == "anchor_revision" {
+                    anchor
+                } else {
+                    other
+                };
+                let updated = edit(&mut s, &t2, changed, change == "withdraw").unwrap();
+                assert_eq!(updated["revision"], 2);
+            }
+        }
+        // The pin was genuine at lookup. Mutating with it must now fail
+        // even when the new request would only add a delta item.
+        let mut fresh = more(&args, &pin);
+        fresh["items"].as_array_mut().unwrap().truncate(1);
+        fresh["arrangement"]["additions"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(1);
+        assert!(register(&mut s, &t2, &fresh, true).is_err(), "{change}");
+        let t3 = later(&mut s, &t2);
+        let read = details(&mut s, &t3, anchor);
+        assert_eq!(read["assignment_ref"], anchor["assignment_ref"], "{change}");
+        assert!(read.get("continue_from").is_none(), "{change}: {read}");
+        assert!(!read
+            .to_string()
+            .contains(other["assignment_ref"].as_str().unwrap()));
+        assert_eq!(count(&s, "SELECT count(*) FROM arrangement_revisions"), 1);
+        assert_eq!(count(&s, "SELECT count(*) FROM assignments"), 2);
+        assert_eq!(orders(&s), if change == "revoke" { 2 } else { 0 });
+        verify(&s);
+    }
+}
+
+#[test]
+fn coordinated_continuation_only_offers_when_another_member_will_fit() {
+    let (mut s, t, mut args) = example();
+    for n in 100..113 {
+        let mut row = args["items"][0].clone();
+        row["item"] = json!(n);
+        row["goal"] = json!(mint_random_hex(9).unwrap());
+        args["items"].as_array_mut().unwrap().push(row);
+        args["arrangement"]["members"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"item":n,"required":true,"deliverable":mint_random_hex(8).unwrap()}));
+    }
+    let first = register(&mut s, &t, &args, true).unwrap();
+    let anchor = &first["items"][0];
+    let t2 = later(&mut s, &t);
+    let pin = details(&mut s, &t2, anchor)["continue_from"].clone();
+    assert_eq!(pin["arrangement_revision"], 1);
+    args["items"].as_array_mut().unwrap().truncate(2);
+    let mut fresh = more(&args, &pin);
+    assert_eq!(
+        register(&mut s, &t2, &fresh, true).unwrap_err().code(),
+        "invalid_arrangement"
+    );
+    assert_eq!(count(&s, "SELECT count(*) FROM assignments"), 15);
+    fresh["items"].as_array_mut().unwrap().truncate(1);
+    fresh["arrangement"]["additions"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(1);
+    let last = register(&mut s, &t2, &fresh, true).unwrap();
+    assert_eq!(last["arrangement"]["arrangement_revision"], 2);
+    let t3 = later(&mut s, &t2);
+    let read = details(&mut s, &t3, anchor);
+    assert_eq!(read["assignment_ref"], anchor["assignment_ref"]);
+    assert!(read.get("continue_from").is_none());
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM arrangement_members WHERE revision=2"
+        ),
+        16
+    );
+    assert_eq!(count(&s, "SELECT count(*) FROM assignments"), 16);
+    assert_eq!(orders(&s), 0);
+    verify(&s);
+}
+
+#[test]
+fn coordinated_continuation_keeps_two_outstanding_consultations_separate() {
+    let (mut s, t, args) = example();
+    let (original, first) = ready_pair(&mut s, &t, &args);
+    phase(&mut s, "send", &first).unwrap();
+    let t2 = later(&mut s, &t);
+    let pin = details(&mut s, &t2, &original["items"][0])["continue_from"].clone();
+    let next = register(&mut s, &t2, &more(&args, &pin), true).unwrap();
+    assert!(advance(&mut s));
+    let pending = phase(&mut s, "pending", &Value::Null).unwrap();
+    let start = pending
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|job| job["operation_id"] == next["items"][0]["operation_id"])
+        .unwrap();
+    let second = phase(&mut s, "inspect", start).unwrap()["ticket"].clone();
+    assert_eq!(second["tickets"].as_array().unwrap().len(), 2);
+    for ticket in second["tickets"].as_array().unwrap() {
+        assert!(next["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["operation_id"] == ticket["operation_id"]));
+    }
+    complete(&mut s, &second);
+    assert_eq!(orders(&s), 2);
+    tool(&mut s, &first, "manager_submit", &decision(&first)).unwrap();
+    for member in first["tickets"].as_array().unwrap() {
+        phase(&mut s, "finish", member).unwrap();
+    }
+    assert_eq!(orders(&s), 4);
     verify(&s);
 }

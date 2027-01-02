@@ -4,6 +4,8 @@ use super::*;
 mod continuation;
 pub(in crate::store::work) use continuation::offer;
 
+const MEMBER_LIMIT: usize = 16;
+
 fn malformed() -> Error {
     Error::Request("invalid_arrangement".into())
 }
@@ -99,6 +101,13 @@ pub(super) fn intake(
     if !args["items"].is_array() || !args["arrangement"].is_object() {
         return Err(malformed());
     }
+    check_turn(db, t, Some(source))?;
+    Ok(Some(Registration::New))
+}
+
+// Check before offering a pin and before inserting any of this batch's
+// slots. A read can look up an existing source but must never create one.
+fn check_turn(db: &Connection, t: &Value, source: Option<&str>) -> Result<()> {
     if t["review_required"] == true
         || t["review_sources"]
             .as_array()
@@ -106,12 +115,22 @@ pub(super) fn intake(
     {
         return conflict("review_required");
     }
+    let existing: Option<String>;
+    let id = match source {
+        Some(id) => Some(id),
+        None => {
+            existing = db.query_row(
+                "SELECT id FROM dispatch_sources WHERE issuer='0' AND device='local' AND request=?",
+                [field(t,"request_id")?], |row|row.get(0)).optional()?;
+            existing.as_deref()
+        }
+    };
     if db
         .prepare(
             "SELECT 1 FROM dispatch_call_items WHERE source_id=?1
             UNION ALL SELECT 1 FROM assignments WHERE source_id=?1",
         )?
-        .exists([source])?
+        .exists([id])?
     {
         return conflict("assignment_source_sealed");
     }
@@ -127,7 +146,7 @@ pub(super) fn intake(
     {
         return conflict("appointment_changed");
     }
-    Ok(Some(Registration::New))
+    Ok(())
 }
 
 // Resolve typed item numbers through the actual registration receipts.
@@ -173,7 +192,7 @@ fn add_members<'a>(
     replies: &'a [Value],
     members: &mut Vec<Value>,
 ) -> Result<BTreeMap<i64, &'a str>> {
-    if additions.is_empty() || members.len() + additions.len() > 16 {
+    if additions.is_empty() || members.len() + additions.len() > MEMBER_LIMIT {
         return Err(malformed());
     }
     let mut selected = BTreeMap::new();
@@ -237,6 +256,7 @@ pub(in crate::store::work) fn linked(db: &Connection, id: &str) -> Result<Vec<St
          JOIN assignments b ON b.id=orig.assignment_id AND b.operation_id=other.operation_id
            AND b.source_id=a.source_id AND b.audience=a.audience
          JOIN assignments anchor ON anchor.id=r.anchor_id AND anchor.audience=a.audience
+           AND anchor.issuer=a.issuer AND anchor.device=a.device
          WHERE m.assignment_id=? AND m.assignment_revision=1
            AND ((m.revision=1 AND anchor.source_id=a.source_id
                  AND anchor.item=c.args->>'$.arrangement.anchor_item')
