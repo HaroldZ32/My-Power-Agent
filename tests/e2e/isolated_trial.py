@@ -579,7 +579,7 @@ class Trial:
                 and not resumed.get('protected_roots') and not (self.state / 'admin.sock').exists(),
                 'resume did not release offline')
 
-    def verify_setup(self, fail_pty):
+    def verify_setup(self, fail_pty, team):
         # /proc/<pid>/exe inspection requires the same Landlock domain or
         # an ancestor domain. A single confined process owns the CLI
         # invocations and both daemon launches. This parent checks their peers.
@@ -593,8 +593,9 @@ class Trial:
             os.close(master)
             os.close(slave)
 
-        def setup(action='check', reject=False):
-            child.stdin.write((action + '\n').encode())
+        def setup(action='check', reject=False, selection=team):
+            option = f' {selection}' if selection and action != 'launch' else ''
+            child.stdin.write((action + option + '\n').encode())
             child.stdin.flush()
             require(select.select([child.stdout], [], [], 35)[0], 'setup runner timed out')
             reply = json.loads(child.stdout.readline())
@@ -606,7 +607,7 @@ class Trial:
 
         with child:
             try:
-                self.exercise_team(setup, fail_pty)
+                self.exercise_team(setup, fail_pty, team or 'pi')
             finally:
                 child.stdin.close()
                 try:
@@ -616,12 +617,18 @@ class Trial:
                     raise
         require(child.returncode == 0, 'setup runner failed')
 
-    def exercise_team(self, setup, fail_pty):
+    def exercise_team(self, setup, fail_pty, team):
         self.log('reject existing state, verify read-only preflight')
         setup('apply', reject=True)
         (self.state / 'memory-config.json').rename(self.root / 'parked')
         before = snapshot(self.home)
-        require(setup()['state'] == 'pristine' and snapshot(self.home) == before, 'preflight changed HOME')
+        pre = setup()
+        expected = [dict(harness='dsh', model='deepseek-official/deepseek-v4-flash', effort='high')]
+        if team == 'pi':
+            expected.append(dict(harness='pi', model='zai-coding-cn/glm-5.3-flash', effort='low'))
+        require(pre['state'] == 'pristine' and pre['team'] == team and pre['profiles'] == expected,
+                'wrong preflight team')
+        require(snapshot(self.home) == before, 'preflight changed HOME')
         if fail_pty:
             self.log('interrupt console creation after staffing and verify automatic pause')
             error = setup('fail-pty', reject=True)
@@ -635,9 +642,10 @@ class Trial:
             setup('apply', reject=True)
             require(json.loads(self.run('doctor', '--storage')) == report, 'incomplete setup reopened')
             return
-        self.log('new studio, scoped manager and two Pi seats')
+        self.log(f'new studio, scoped manager and two {team} seats')
         proof = setup('create')
-        require(proof.pop('state') == 'configured' and proof['project'] == 'studio', 'wrong project')
+        require(proof.pop('state') == 'configured' and proof['project'] == 'studio' and proof['team'] == team,
+                'wrong project or team')
         proof.pop('elapsed')
         self.project = proof['project']
         first = self.check_daemon(projects=True)
@@ -650,6 +658,18 @@ class Trial:
         self.log('repeat setup without replacing roles or restarting')
         verified(setup('apply'))
         verified(setup())
+        saved = self.base / 'faststart.json'
+        require(json.loads(saved.read_text()) == proof, 'setup did not persist team')
+        if team == 'pi':
+            # Reproduce a pre-option receipt in the disposable installation.
+            saved.write_text(json.dumps({k: v for k, v in proof.items() if k != 'team'}))
+        original = saved.read_bytes()
+        other = 'pi' if team == 'dsh' else 'dsh'
+        for action in ('check', 'apply'):
+            error = setup(action, reject=True, selection=other)
+            require('cannot change team' in error, 'team switch did not reject at receipt')
+        verified(setup(selection=team))
+        require(saved.read_bytes() == original, 'verification changed the receipt')
         require(self.check_daemon(projects=True) == first, 'unexpected daemon restart')
         self.console()
         self.log('pause, reject setup, cold restart and verify project and identities')
@@ -681,7 +701,7 @@ class Trial:
             self.check_inputs()
         installation = snapshot(self.base / 'release')
         if configure:
-            self.verify_setup(fail_pty=scenario == 'interrupted')
+            self.verify_setup(fail_pty=scenario == 'interrupted', team='dsh' if scenario == 'dsh' else None)
         else:
             self.verify_plain()
         if scenario != 'interrupted':
@@ -717,7 +737,7 @@ def main():
         require(not file.is_symlink() and file.is_file() and os.access(file, os.X_OK),
                 f'missing regular executable {name}')
     require(not (release / 'runtime').is_symlink(), 'runtime cannot be a symlink')
-    for scenario in ('plain', 'configured', 'interrupted'):
+    for scenario in ('plain', 'configured', 'interrupted', 'dsh'):
         root = Path(tempfile.mkdtemp(prefix='mpa-trial-', dir='/tmp'))
         trial = Trial(root, release)
         try:
