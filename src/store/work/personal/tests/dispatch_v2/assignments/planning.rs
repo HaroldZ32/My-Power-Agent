@@ -234,6 +234,76 @@ fn assignment_planning_recovers_before_permit_but_reconciles_unknown_process() {
 }
 
 #[test]
+fn assignment_planning_acknowledges_only_the_displayed_revision_during_an_outage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("box");
+    let (mut s, t, id) = empty(&path, false);
+    let current = |s: &Store| list(&s.db, &json!({})).unwrap()["assignment_alerts"][0].clone();
+    let ack = |v: &Value, stage: &str| {
+        json!({"action":"personal.notice_ack","stage":stage,
+        "notice_id":v["notice_id"],"assignment_ref":v["assignment_ref"],
+        "revision":v["revision"],"operation_id":v["operation_id"]})
+    };
+    drain(&mut s);
+    let initial = current(&s);
+    assert_eq!(initial["kind"], "manager_offline");
+    assert!(initial["created_ms"].is_i64());
+    assert!(s.secretary(&ack(&initial, "read")).is_err());
+    let request = ack(&initial, "displayed");
+    let audience: String =
+        s.db.query_row(
+            "SELECT audience FROM assignments WHERE id=?",
+            [initial["assignment_ref"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(assignment::inbox::request(&s.db, &audience, &request).is_err());
+    {
+        let tx = s.db.unchecked_transaction().unwrap();
+        assert!(assignment::inbox::request(&tx, "foreign", &request).is_err());
+    }
+    for key in ["operation_id", "revision", "assignment_ref", "notice_id"] {
+        let mut incomplete = request.clone();
+        incomplete.as_object_mut().unwrap().remove(key);
+        assert!(s.secretary(&incomplete).is_err());
+        let mut stale = request.clone();
+        stale[key] = json!(mint_random_hex(8).unwrap());
+        assert!(s.secretary(&stale).is_err());
+    }
+    assert!(current(&s)["displayed_ms"].is_null());
+    let displayed = s.secretary(&request).unwrap().value;
+    assert!(displayed["displayed_ms"].is_i64() && displayed["read_ms"].is_null());
+    assert_eq!(displayed.get("read_ms"), Some(&Value::Null));
+    assert_eq!(s.secretary(&request).unwrap().value, displayed);
+    drop(s);
+    let mut s = Store::open(&path, 32, Default::default()).unwrap();
+    drain(&mut s);
+    assert_eq!(current(&s)["displayed_ms"], displayed["displayed_ms"]);
+    let seen = s.secretary(&ack(&initial, "read")).unwrap().value;
+    assert!(seen["read_ms"].is_i64());
+    assert_eq!(
+        s.secretary(&ack(&initial, "read")).unwrap().value["read_ms"],
+        seen["read_ms"]
+    );
+    revise(&mut s, &t, &id, 1, false);
+    drain(&mut s);
+    let fresh = current(&s);
+    assert_eq!(fresh["notice_id"], initial["notice_id"]);
+    assert!(fresh["displayed_ms"].is_null() && fresh["read_ms"].is_null());
+    assert!(s.secretary(&request).is_err());
+    assert!(s.secretary(&ack(&fresh, "read")).is_err());
+    s.secretary(&ack(&fresh, "displayed")).unwrap();
+    online(&mut s, true);
+    drain(&mut s);
+    online(&mut s, false);
+    drain(&mut s);
+    let next = current(&s);
+    assert_ne!(next["notice_id"], fresh["notice_id"]);
+    assert!(s.secretary(&ack(&fresh, "read")).is_err());
+    assert!(next["displayed_ms"].is_null() && next["read_ms"].is_null());
+}
+
+#[test]
 fn assignment_planning_offline_is_one_private_inbox_notice_per_outage() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("box");
