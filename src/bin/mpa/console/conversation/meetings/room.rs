@@ -94,11 +94,7 @@ impl App {
         if !instance.is_string() || project.is_empty() {
             return Err("missing meeting instance".into());
         }
-        let mut next = App {
-            tab: Tab::Conversation,
-            ..Default::default()
-        };
-        next.appearance.saved = self.appearance.saved;
+        let mut next = self.new_link_view();
         next.load_room(client, project, false).await?;
         if next.data["board"]["instance"] != instance || !next.room.meetings.read {
             return Err(tr(

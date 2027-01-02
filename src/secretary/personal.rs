@@ -622,7 +622,7 @@ impl ControlPlaneHandle {
             }
             if secretary || turn["dispatch_role"].is_string() {
                 input["planning_guidance"] = if secretary && turn["assignments"].is_object() {
-                    json!(prompts::INTAKE)
+                    json!(prompts::intake(&turn["assignments"]))
                 } else {
                     json!(prompts::dispatch_v2(if secretary {
                         prompts::SECRETARY

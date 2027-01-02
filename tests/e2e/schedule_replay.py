@@ -39,7 +39,7 @@ def _evidence(observations, limits, keys):
         facts.setdefault(key, []).append(row)
     for row in limits:
         _require(set(row) == {"from_ms", "until_ms", "pool"})
-        _require(row["pool"] is None or _number(row["pool"]))
+        _require(row["pool"] is None or (_number(row["pool"]) and row["pool"] > 0))
     for row in [*observations, *limits]:
         _require(_number(row["from_ms"]) and _number(row["until_ms"])
                  and row["from_ms"] < row["until_ms"])
@@ -83,7 +83,8 @@ def replay(page, *, pools=None, observations=(), limits=()):
     keys = {h["key"] for t in page["turns"] for h in t["heads"]}
     keys.update(t["move_once"]["key"] for t in page["turns"] if "move_once" in t)
     facts = _evidence(observations, limits, keys)
-    claims, streak, hard_streak, decisions = {}, {}, {}, []
+    identities, claims = {}, {}
+    streak, hard_streak, decisions = {}, {}, []
     previous = 0
     for turn in page["turns"]:
         now, attempt, actual = turn["at_ms"], turn["attempt"], turn["actual"]
@@ -103,6 +104,12 @@ def replay(page, *, pools=None, observations=(), limits=()):
         else:
             _require(actual in heads)
             selected = heads[actual]
+        # An appointment or seat change produces a new key in the recorder.
+        # Never carry evidence or waiting time over a contradictory export.
+        observed = {**heads, actual: selected}
+        for key, h in observed.items():
+            identity = tuple(h[k] for k in ("instance", "project", "order", "version", "owner", "source"))
+            _require(identities.setdefault(key, identity) == identity)
 
         def current(key):
             return next((f for f in facts.get(key, ()) if f["from_ms"] <= now < f["until_ms"]), {})
@@ -115,11 +122,19 @@ def replay(page, *, pools=None, observations=(), limits=()):
         # Only previously captured claims with a single confirmed binding
         # throughout the interval can prove that another pool is independent.
         active = turn["active"]
+        _require(active is None or isinstance(active, list))
+        owners = {h["owner"] for h in observed.values()}
         busy = []
         for other in active or ():
-            busy.append(pool(*claims[other])[0] if other in claims else None)
+            if other not in claims:
+                busy.append(None)
+                continue
+            owner, *binding = claims[other]
+            _require(owner not in owners)  # The scanner already excludes busy people.
+            busy.append(pool(*binding)[0])
         claimed = current(actual)
-        claims[attempt] = (selected["source"], claimed.get("provider"), now, claimed.get("until_ms"))
+        claims[attempt] = (selected["owner"], selected["source"],
+                           claimed.get("provider"), now, claimed.get("until_ms"))
         rows = []
         next_streak = {}
         for index, (key, h) in enumerate(heads.items()):
@@ -157,9 +172,10 @@ def replay(page, *, pools=None, observations=(), limits=()):
                              observed_wait_ms=now-first if not reason else None,
                              acceptance=[f["accepted"], f["reviewed"]] if "accepted" in f else None))
         streak = next_streak
-        hard = any(not r["reason"] and r["risk_ms"] is not None for r in rows)
-        hard_streak = {k: hard_streak.get(k, 0) + 1 for k, (_, n) in streak.items() if hard and n}
         suggested = _rank(rows)
+        # Only a competing, stricter deadline can force this candidate to wait.
+        hard_streak = {r["key"]: hard_streak.get(r["key"], 0) + 1 for r in rows
+                       if r["key"] in streak and r["reason"] == "hard_deadline"}
         conflict = [r["key"] for r in rows if streak.get(r["key"], (0, 0))[1] == 3]
         reason = ("no_eligible_head" if suggested is None else
                   "manager_move_once" if shifted is not None else

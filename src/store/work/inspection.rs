@@ -133,6 +133,7 @@ pub(super) fn inspect(
     {
         return conflict("stale_run");
     }
+    b.require_input(current)?;
     let snapshot = p.snapshot_id.is_some();
     let mut view = json!({"instance":claim["instance"],"mode":if snapshot{"snapshot"}else{"git"}});
     let child = match order {

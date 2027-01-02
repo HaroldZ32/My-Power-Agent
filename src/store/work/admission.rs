@@ -244,6 +244,7 @@ impl Gate {
     ) -> bool {
         let ready = |o: &Order| {
             self.reason(o).is_none()
+                && !b.input_blocked(o)
                 && !o.hold
                 && !o.approval
                 && !matches!(o.state.as_str(), "DRAFT" | "CANCELLED" | "ACCEPTED")
@@ -319,18 +320,32 @@ fn permits(allowed: Option<&[String]>, paths: &[String], bound: bool) -> bool {
 // Every authenticated tool operation rechecks the current project permission.
 // Use the immutable claim to avoid rebuilding an entire board on a heartbeat.
 pub(super) fn active(db: &Connection, run: &str) -> Result<bool> {
-    let row: Option<(String,String,bool)> = db.query_row(
-        "SELECT r.project,coalesce(e.claim->'write_paths','[]'),coalesce(e.claim->>'bound_to_policy',0)
+    active_on(db, run, None)
+}
+
+pub(super) fn active_on(db: &Connection, run: &str, board: Option<&Board>) -> Result<bool> {
+    let row: Option<(String,String,bool,Option<String>)> = db.query_row(
+        "SELECT r.project,coalesce(e.claim->'write_paths','[]'),coalesce(e.claim->>'bound_to_policy',0),
+                e.claim->>'required_input_pin'
          FROM work_runs r JOIN projects p ON p.name=r.project
          JOIN run_environments e ON e.run=r.id
          JOIN project_instances i ON i.project=r.project AND i.uid=e.claim->>'instance'
          JOIN person_profiles u ON u.agent=r.owner AND u.identity=e.claim->>'owner_identity'
          JOIN order_attempts a ON a.run=r.id AND a.uid=i.uid AND a.identity=u.identity
          WHERE r.id=? AND r.ended_ms IS NULL AND p.status IN ('paused','active') AND a.ended_ms IS NULL",
-         [run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
-    let Some((project, encoded, bound)) = row else {
+         [run], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()?;
+    let Some((project, encoded, bound, pin)) = row else {
         return Ok(false);
     };
+    if let Some(pin) = pin {
+        let current = match board {
+            Some(b) => b.run_input_current(run, &pin),
+            None => relation::required::run_current(db, &project, run, &pin)?,
+        };
+        if !current {
+            return Ok(false);
+        }
+    }
     let paths: Vec<String> = serde_json::from_str(&encoded)
         .map_err(|_| Error::Conflict("invalid_project_write_scope".into()))?;
     if paths.is_empty() && !bound {

@@ -272,6 +272,8 @@ pub(super) struct Board {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     assignments: BTreeMap<String, workspace::Assignment>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    required_inputs: BTreeMap<String, relation::required::Input>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending_runtimes: BTreeMap<String, Seat>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending_after: BTreeMap<String, String>,
@@ -541,7 +543,8 @@ impl Board {
         }
         self.hydrate_runtimes(db, &project.name, state, installed)?;
         self.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
-        Self::verify_stored_owners(db, std::iter::once(self))
+        Self::verify_stored_owners(db, std::iter::once(&mut *self))?;
+        self.hydrate_inputs(db, &project.name)
     }
 
     // Derived blockers are deliberately absent from the serialized board.
@@ -644,6 +647,7 @@ impl Board {
         }
         self.reconcile_questions(db, project)?;
         self.record_assignments(db)?;
+        self.retire_changed_inputs();
         resident::sync(db, project, self)?;
         if !self.enabled && !self.orders.is_empty() {
             self.meeting_wake = meetings::resident::sync(db, project, self)?;
@@ -679,6 +683,9 @@ impl Board {
         b.extend(o.staffing_waits.iter().map(|id| format!("staffing:{id}")));
         if o.verification_blocked {
             b.push("verification_requires_coordination".into());
+        }
+        if self.input_blocked(o) {
+            b.push(relation::required::BLOCKED.into());
         }
         if status != "active" {
             b.push(format!("project_{status}"));
@@ -938,7 +945,9 @@ impl Board {
                     value.as_object_mut().unwrap().remove("decisions");
                 }
                 let blockers = if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
-                    || (o.state == "SUBMITTED" && o.meeting_waits.is_empty())
+                    || (o.state == "SUBMITTED"
+                        && o.meeting_waits.is_empty()
+                        && !self.input_blocked(o))
                 {
                     vec![]
                 } else {
@@ -1498,6 +1507,9 @@ impl Board {
         let owner = o.owned_by(actor);
         if o.run.is_some() && !(user && op == "cancel") {
             return conflict("active_work_run");
+        }
+        if matches!(op, "start" | "submit" | "accept") {
+            self.require_input(o)?;
         }
         if !o.meeting_waits.is_empty()
             && matches!(
@@ -2110,6 +2122,11 @@ impl Store {
         validate_project_name(project)?;
         let p = Self::query_project(tx, project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        // A local status subscription follows one durable adoption. Loading
+        // the whole board here would check unrelated upstream prerequisites.
+        if req["action"] == "relation.adoption.status" {
+            return relation::evidence::status(tx, &p, actor, req);
+        }
         let mut b = Board::load(tx, &p)?;
         if actor != "0" && !b.seats.contains_key(actor) {
             return invalid("agent_not_in_project");
@@ -2179,9 +2196,14 @@ impl Store {
                         | "relation.revoke"
                         | "relation.version.revoke"
                         | "relation.adoption.cancel"
+                        | "relation.input.get"
+                        | "relation.input.release"
                 )
             {
                 return conflict("project_not_active");
+            }
+            if action.starts_with("relation.input.") {
+                return relation::required::request(tx, &p, &scope, &mut b, req);
             }
             if matches!(action, "relation.sources" | "relation.adoption.preview") {
                 return Ok(ControlOutcome::plain(relation::adoption::inspect(
@@ -2651,7 +2673,7 @@ impl Store {
         }
         let (p, mut b, idx) = selection;
         let idx = shift.as_ref().map_or(idx, |s| s.index);
-        if !b.dispatch.order(&b, &b.orders[idx]) {
+        if !b.dispatch.order(&b, &b.orders[idx]) || b.input_blocked(&b.orders[idx]) {
             // Keep retirement durable even if a future selection path
             // reaches this final guard without going through queue_ready.
             if let Some(s) = shift {
@@ -2810,7 +2832,11 @@ impl Store {
         }
         result["receipts"] = interaction::history(&tx, &p.name, &o.id, &o.owner)?;
         result["continuation"] = continuation::context(&tx, &p, &b, o)?;
+        if let Some(pin) = b.input_pin(o) {
+            result["required_input_pin"] = json!(pin);
+        }
         environment::claim(&tx, &p, &result)?;
+        result.as_object_mut().unwrap().remove("required_input_pin");
         admission::begin(&tx, &p, o, &run)?;
         if let Some(reason) = retries::reserve(&tx, &p, o, &result)? {
             tx.execute_batch("ROLLBACK TO prepare_attempt; RELEASE prepare_attempt;")?;
@@ -2837,6 +2863,11 @@ impl Store {
             return Ok(changed(&p.name, json!({"stale":true,"reason":reason})));
         }
         tx.execute_batch("RELEASE prepare_attempt")?;
+        if b.input_blocked(o) {
+            // Expired during preparation. Dropping the transaction also
+            // discards the provisional run and retry reservation.
+            return Ok(ControlOutcome::plain(Value::Null));
+        }
         result.as_object_mut().unwrap().remove("reviews");
         result.as_object_mut().unwrap().remove("questions");
         result
@@ -2969,6 +3000,11 @@ impl Store {
             Err(err) => {
                 if detached {
                     composition::detach(&tx, &knowledge::uid(&tx, &project)?, &mut b.orders[i])?;
+                }
+                if b.input_blocked(&b.orders[i]) {
+                    // An authority failure also prevents later host probes.
+                    // Losing that observation is not proof of no effect.
+                    liveness::preserve_sent(&tx, run)?;
                 }
                 let o = &mut b.orders[i];
                 o.state = if retired || matches!(p.status.as_str(), "aborted" | "deleted") {
@@ -3256,9 +3292,9 @@ impl Store {
                 actor,
                 request,
             } => {
-                let project:String=self.db.query_row("SELECT project FROM work_runs WHERE id=? AND owner=? AND result IS NULL AND ended_ms IS NULL
+                let (project,order):(String,String)=self.db.query_row("SELECT project,order_id FROM work_runs WHERE id=? AND owner=? AND result IS NULL AND ended_ms IS NULL
                         AND NOT EXISTS(SELECT 1 FROM meeting_runs m WHERE m.run=work_runs.id)",
-                    params![run,actor],|row|row.get(0)).optional()?.ok_or_else(||Error::Conflict("stale_run".into()))?;
+                    params![run,actor],|row|Ok((row.get(0)?,row.get(1)?))).optional()?.ok_or_else(||Error::Conflict("stale_run".into()))?;
                 let p = Self::query_project(&self.db, &project)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
                 let b = Board::load(&self.db, &p)?;
@@ -3267,6 +3303,9 @@ impl Store {
                     || !matches!(p.status.as_str(), "active" | "paused")
                 {
                     return conflict("stale_run");
+                }
+                if b.required_inputs.contains_key(&order) {
+                    b.require_input(&b.orders[b.index(&order)?])?;
                 }
                 let mut r = request;
                 r["action"] = match field(&r, "op")? {
@@ -3423,6 +3462,7 @@ impl Board {
     ) -> Result<Option<Value>> {
         let run = completion.run();
         let index = self.index(id)?;
+        self.require_input(&self.orders[index])?;
         admission::validate_reply(db, run, &self.orders[index], reply)?;
         if !self.dispatch.permits(&self.orders[index]) {
             return conflict("write_permission_changed");

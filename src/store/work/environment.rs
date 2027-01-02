@@ -46,6 +46,9 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
     if let Some(input) = job.get("git_input") {
         claim["git_input"] = input.clone();
     }
+    if let Some(pin) = job.get("required_input_pin") {
+        claim["required_input_pin"] = pin.clone();
+    }
     // Numeric IDs may be reassigned after a person is removed. Preserve
     // the identity observed at admission for attribution across renames.
     let identity: Option<String> = db
@@ -129,21 +132,26 @@ pub(super) fn recall(
     candidates: &[(String, String)],
 ) -> Result<ControlOutcome> {
     // Derive the reader from the active Run, not from the memory database.
-    let reader: Option<(String, String)> = db
+    let reader: Option<(String, String, Option<String>)> = db
         .query_row(
-            "SELECT w.project,w.owner FROM work_runs w
+            "SELECT w.project,w.owner,e.claim->>'required_input_pin' FROM work_runs w
          JOIN run_environments e ON e.run=w.id
          JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
          JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
          WHERE w.id=? AND w.ended_ms IS NULL AND w.result IS NULL
            AND NOT EXISTS(SELECT 1 FROM meeting_runs m WHERE m.run=w.id)",
             [run],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((project, agent)) = reader else {
+    let Some((project, agent, pin)) = reader else {
         return conflict("work_memory_run_mismatch");
     };
+    if let Some(pin) = pin {
+        if !relation::required::run_current(db, &project, run, &pin)? {
+            return conflict(relation::required::BLOCKED);
+        }
+    }
     let allowed: Vec<_> = verified_captures(db, &project, &agent, candidates)?
         .into_iter()
         .map(Option::unwrap_or_default)
@@ -216,7 +224,7 @@ pub(super) fn history(db: &Connection, p: &ProjectRecord, req: &Value) -> Result
     };
     let filter = |key| req.get(key).map(|_| field(req, key)).transpose();
     let mut st=db.prepare(
-        "SELECT w.rowid,w.id,w.owner,w.order_id,w.started_ms,w.ended_ms,e.claim,json_remove(e.host,'$._group'),e.session,e.mcp_protocol,
+        "SELECT w.rowid,w.id,w.owner,w.order_id,w.started_ms,w.ended_ms,json_remove(e.claim,'$.required_input_pin'),json_remove(e.host,'$._group'),e.session,e.mcp_protocol,
             (SELECT json_object('state',a.state,'started_ms',a.started_ms,
               'heartbeat_ms',a.heartbeat_ms,'progress_ms',a.progress_ms,'waiting_for',a.waiting_for,
               'retry',json((SELECT json_object('extra',json(CASE WHEN t.predecessor IS NULL THEN 'false' ELSE 'true' END),

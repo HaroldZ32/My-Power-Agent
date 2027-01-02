@@ -311,7 +311,7 @@ fn move_once_only_consumes_on_commit_and_keeps_real_and_original_heads() {
 #[test]
 fn move_once_expires_on_revocation_replacement_hold_or_restart_between_probe_and_claim() {
     test_clock::at(1_800_000_000_000, || {
-        for fault in ["dismiss", "renew", "expiry", "hold", "restart"] {
+        for fault in ["dismiss", "renew", "expiry", "hold", "input", "restart"] {
             let (mut s, r, t) = lab(true, 2, false);
             let hint = submit(&mut s, &r, &t, "move_once").unwrap();
             let probe = schedule(&mut s, None).unwrap()["probe_git"].clone();
@@ -340,6 +340,27 @@ fn move_once_expires_on_revocation_replacement_hold_or_restart_between_probe_and
                         "delta",
                         json!({"action":"hold","id":hint["candidate"]["order"]}),
                     );
+                }
+                "input" => {
+                    // Restore a retired prerequisite after the Git probe,
+                    // leaving the board version and order IDs unchanged.
+                    let order = field(&hint["candidate"], "order").unwrap();
+                    let retired = json!({(order): {
+                        "id":"a".repeat(32), "receipt":"b".repeat(32),
+                        "step":"c".repeat(64), "proof":"d".repeat(64),
+                        "expires_ms":now_ms()-1, "retired":true
+                    }});
+                    assert_eq!(
+                        s.db.execute(
+                            "UPDATE work_boards SET body=json_set(body,'$.required_inputs',json(?))
+                         WHERE project='delta'",
+                            [retired.to_string()],
+                        )
+                        .unwrap(),
+                        1
+                    );
+                    let b = board(&s.db);
+                    assert!(b.input_blocked(&b.orders[b.index(order).unwrap()]));
                 }
                 "restart" => {
                     let path = home.path().join("mailbox.sqlite3");

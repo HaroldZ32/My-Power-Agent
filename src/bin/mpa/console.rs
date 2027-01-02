@@ -326,6 +326,7 @@ impl Row {
 struct App {
     pointer: pointer::Pointer,
     appearance: appearance::Appearance,
+    quiet_assignments: bool,
     briefing: briefing::Panel,
     coordination: coordination::Panel,
     nav: navigation::Navigation,
@@ -362,6 +363,18 @@ fn items(value: &Value) -> &[Value] {
 }
 
 impl App {
+    // Opening a link starts a separate authorization context. Carry only
+    // terminal preferences, never the previous conversation or its alerts.
+    fn new_link_view(&self) -> Self {
+        let mut next = Self {
+            tab: Tab::Conversation,
+            quiet_assignments: self.quiet_assignments,
+            ..Self::default()
+        };
+        next.appearance.saved = self.appearance.saved;
+        next
+    }
+
     fn reset(&mut self) {
         self.room.forget_review();
         self.rows = match self.tab {
@@ -1719,10 +1732,21 @@ async fn session(
     Ok(())
 }
 
-pub(super) async fn run(legacy: bool) -> Result<()> {
+pub(super) enum Launch {
+    Conversation,
+    Legacy,
+    QuietAssignments,
+}
+
+pub(super) async fn run(launch: Launch) -> Result<()> {
     let mut app = App {
         appearance: appearance::Appearance::load(),
-        tab: if legacy { Tab::Home } else { Tab::Conversation },
+        tab: if matches!(launch, Launch::Legacy) {
+            Tab::Home
+        } else {
+            Tab::Conversation
+        },
+        quiet_assignments: matches!(launch, Launch::QuietAssignments),
         ..App::default()
     };
     app.reset();
