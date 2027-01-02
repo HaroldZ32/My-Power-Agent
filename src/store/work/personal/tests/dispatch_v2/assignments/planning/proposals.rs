@@ -161,6 +161,41 @@ fn assignment_proposal_offered_substitution_preserves_other_seats_and_requires_f
     no_work(&s);
 }
 #[test]
+fn assignment_proposal_home_rechecks_the_approval_before_cleanup() {
+    for changed in ["manager", "revocation", "generation", "project"] {
+        let (mut s, _, _) = empty(Path::new(":memory:"), true);
+        let card = offer(&mut s);
+        let page = |s: &mut Store| {
+            s.secretary(&json!({"action":"personal.matters"}))
+                .unwrap()
+                .value
+        };
+        let original = page(&mut s);
+        assert_eq!(original["items"][0]["pending"][0]["id"], card["id"]);
+        match changed {
+            "manager"=>{ director::replace_appointment(&s.db,None,&json!({})).unwrap(); },
+            "revocation"=>assert_eq!(s.db.execute("UPDATE assignment_attempts SET revoked_ms=? WHERE purpose='manager_plan'",[now_ms()]).unwrap(),1),
+            "generation"=>assert_eq!(s.db.execute("UPDATE assignment_plans SET attempt_id=NULL,node_id=NULL,
+                valid_until_ms=NULL,lease_epoch=lease_epoch+1,generation=generation+1 WHERE purpose='manager_plan'",[]).unwrap(),1),
+            _=>assert_eq!(s.db.execute("UPDATE projects SET status='paused' WHERE name=?",[card["effect"]["proposal"]["project"].as_str()]).unwrap(),1),
+        }
+        let fresh = page(&mut s);
+        let row = &fresh["items"][0];
+        assert_eq!(row["pending"], json!([]), "{changed} {fresh}");
+        assert!(!row["actions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("open_request")));
+        if changed == "generation" {
+            assert_eq!(row["reason"], "approval_unavailable", "{fresh}");
+            assert_eq!(fresh["counts"]["decision"], 0, "{changed} {fresh}");
+        }
+        assert!(s.secretary(&approve(&card)).is_err());
+        assert_eq!(count(&s.db, "chat_plan_steps"), 0);
+    }
+}
+
+#[test]
 fn assignment_proposal_edit_requires_live_mandate_even_before_cleanup() {
     for office in [true, false] {
         let (mut s, _, _) = empty(Path::new(":memory:"), true);

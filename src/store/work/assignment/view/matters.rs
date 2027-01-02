@@ -17,14 +17,17 @@ const LANES: [&str; 4] = ["decision", "active", "review", "closed"];
 fn requests(db: &Connection, r: &Record) -> Result<Vec<Value>> {
     // A manager's proposed roster owns a different operation. Use only the
     // latest linked draft and card, with the same checks as staffing::state.
-    let staffing_card = staffing::current_card(db, r)?.and_then(|card| card.id);
+    let staffing_card = match staffing::current_card(db, r)?.and_then(|card| card.id) {
+        Some(id) if personal::current_manager_review(db, &id)? => Some(id),
+        _ => None,
+    };
     let mut q = db.prepare(
         "SELECT q.id,q.revision,q.kind,q.state FROM chat_requests q
         JOIN chat_sessions c ON c.session=q.session AND c.identity=q.identity
         WHERE q.identity=?1 AND q.body->>'assignment_ref'=?2 AND q.body->>'assignment_revision'=?3
-          AND (q.body->>'operation_id' IS NULL OR q.body->>'operation_id'=?4
-             OR (q.body->>'operation_id'=?6 AND q.body->>'$.effect.assignment_operation'=?4)
-             OR q.id=?7)
+          AND CASE WHEN q.body->>'manager_proposal'=1 THEN q.id=?7 ELSE
+             (q.body->>'operation_id' IS NULL OR q.body->>'operation_id'=?4
+             OR (q.body->>'operation_id'=?6 AND q.body->>'$.effect.assignment_operation'=?4)) END
           AND q.state IN ('pending','item_pending','deferred','item_deferred')
           AND q.expires_ms>?5 ORDER BY q.seq LIMIT 8",
     )?;
@@ -119,7 +122,6 @@ fn project_row(
             base["blocked"].as_str(),
             Some(
                 "project_required"
-                    | "pending_approval"
                     | "project_changed"
                     | "creation_stopped"
                     | "missing_leader"
@@ -159,6 +161,8 @@ fn project_row(
     }
     let reason = if alert.is_object() {
         &alert["reason"]
+    } else if base["blocked"] == "pending_approval" && pending.is_empty() {
+        &json!("approval_unavailable")
     } else if !verified && r.order.is_none() {
         &base["blocked"]
     } else {
