@@ -1,10 +1,11 @@
-"""Exercise the writer fences from 59 through 64 with disposable state."""
+"""Exercise adjacent writer fences from 59 through 67 with disposable state."""
 import argparse
 import os
 from pathlib import Path
 import tempfile
 
-from writer_rehearsal import Rehearsal, digest, read, refused, writer
+from writer_checks import CURRENT_WRITER, check_counts, check_mailbox, check_report, digest, read
+from writer_rehearsal import Rehearsal, backup, isolated, refused
 
 
 def rehearse(old, candidate, source):
@@ -17,61 +18,50 @@ def rehearse(old, candidate, source):
             lab.api("secretary", action="status")
             pause = lab.doctor(old, "--pause")["maintenance"]
             assert daemon.wait(timeout=10) == 0 and pause["phase"] == "paused"
-        assert writer(lab.mailbox) == source
+        check_mailbox(lab.mailbox, source)
         bundle = lab.home / "original"
-        checksum = lab.doctor(old, "--backup", bundle)["sha256"]
-        assert lab.doctor(old, "--verify-backup", bundle, "--digest", checksum)["verified"]
+        checksum = backup(lab, old, bundle, source, {})
         before = digest(lab.mailbox)
-        assert not lab.storage(binary)["writable"]
+        status = lab.storage(binary)
+        check_report(status, source)
+        assert status["writable"] is False and status["maintenance"]["id"] == pause["id"]
         assert digest(lab.mailbox) == before
         assert lab.doctor(old, "--resume", pause["id"])["writable"]
         report = lab.storage(binary, "storage-migrate")
-        assert writer(lab.mailbox) == target
+        check_report(report, target)
+        check_mailbox(lab.mailbox, target)
+        check_counts(target, report["counts"])
         assert lab.storage(binary, "storage-migrate")["counts"] == report["counts"]
         refused(lab, old / "agent-channel")
         for _ in range(2):
             with lab.daemon(binary):
                 lab.api("secretary", action="status")
-        for version, bins in [(source, old), (target, candidate)]:
-            dest = lab.home / f"isolated-{version}"
-            args = ("--restore", bundle, "--into", dest, "--digest", checksum)
-            result = lab.doctor(bins, *args)
-            assert result["phase"] == "isolated" and lab.doctor(bins, *args) == result
-            path = dest / "copy/state/mailbox.sqlite3"
-            assert writer(path) == version
+            check_mailbox(lab.mailbox, target)
+        # Keep the upgraded backup independent of the old-writer rescue copy.
+        current = lab.home / "upgraded"
+        sha = backup(lab, candidate, current, target, {})
+        before = digest(lab.mailbox)
+        for version, bins, archive, key, label in [
+                (source, old, bundle, checksum, "rollback"),
+                (target, candidate, bundle, checksum, "forward"),
+                (target, candidate, current, sha, "current")]:
+            path = isolated(lab, bins, archive, key, lab.home / label, version, {})
             with read(path) as db:
                 assert not db.execute("PRAGMA foreign_key_check").fetchall()
                 assert db.execute("SELECT count(*) FROM work_runs").fetchone() == (0,)
-        # A backup already made with the upgraded writer must also be
-        # restorable, independently of the old-writer rescue copy.
-        current = lab.home / "upgraded"
-        sha = lab.doctor(candidate, "--backup", current)["sha256"]
-        assert lab.doctor(candidate, "--verify-backup", current, "--digest", sha)["verified"]
-        dest = lab.home / "isolated-current"
-        restore = ("--restore", current, "--into", dest, "--digest", sha)
-        result = lab.doctor(candidate, *restore)
-        assert result["phase"] == "isolated" and lab.doctor(candidate, *restore) == result
-        restored = dest / "copy/state/mailbox.sqlite3"
-        assert writer(restored) == target
-        with read(restored) as db:
-            assert not db.execute("PRAGMA foreign_key_check").fetchall()
-            assert db.execute("SELECT count(*) FROM work_runs").fetchone() == (0,)
+        assert digest(lab.mailbox) == before
     print(f"{source} backup, migration, {source} rejection, {target} restart and isolated restores passed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     writers = parser.add_mutually_exclusive_group(required=True)
-    writers.add_argument("--writer-59", type=Path)
-    writers.add_argument("--writer-60", type=Path)
-    writers.add_argument("--writer-61", type=Path)
-    writers.add_argument("--writer-62", type=Path)
-    writers.add_argument("--writer-63", type=Path)
+    for version in range(59, CURRENT_WRITER):
+        writers.add_argument(f"--writer-{version}", type=Path)
     parser.add_argument("--candidate", type=Path, required=True)
     options = parser.parse_args()
     if not __debug__:
         parser.error("run with assertions enabled")
-    source, old = next((n, p) for n, p in enumerate(
-        [options.writer_59, options.writer_60, options.writer_61, options.writer_62,
-         options.writer_63], 59) if p)
+    source = next(n for n in range(59, CURRENT_WRITER) if getattr(options, f"writer_{n}"))
+    old = getattr(options, f"writer_{source}")
     rehearse(old.resolve(strict=True), options.candidate.resolve(strict=True), source)
