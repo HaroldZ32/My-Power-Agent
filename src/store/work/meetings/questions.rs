@@ -167,6 +167,20 @@ impl Meeting {
         if kind == "round" && !matches!(self.phase, Review | WaitingUser) {
             return conflict("round_in_progress");
         }
+        if kind == "round" && agenda::revision_rounds() {
+            if !self.unconfirmed.is_empty() {
+                return conflict("meeting_receipt_check_required");
+            }
+            if self.expired()
+                || self.cells.iter().any(|c| c.failed.is_some())
+                || !matches!(
+                    self.stopped.as_deref(),
+                    None | Some("no_new_material" | "owner_review_needed")
+                )
+            {
+                return conflict("meeting_retry_unavailable");
+            }
+        }
         let row = json!({"actor":"0","text":text,"kind":kind,"question_id":self.question.question_id,
             "revision":self.question.revision});
         let seq = self.message(db, "user", row.clone())?;
@@ -175,7 +189,8 @@ impl Meeting {
         self.changed_material();
         if matches!(kind, "comment" | "clarify")
             && self.stopped.as_deref() == Some("no_new_material")
-            && self.new_material(db, false)?
+            && !agenda::revision_rounds()
+            && self.legacy_new_material(db, false)?
         {
             self.stopped = None;
         }
@@ -189,7 +204,7 @@ impl Meeting {
                 self.refresh_card(db, "deferred")?;
             }
             "round" => {
-                self.next_round(db, text, None, vec![source])?;
+                self.next_round(db, text, archive::RoundRequest::User, vec![source])?;
             }
             _ => {}
         }
@@ -243,6 +258,9 @@ impl Meeting {
         self.question.legacy_review = false;
         self.question.decision = Some(answer.clone());
         self.changed_material();
+        if agenda::revision_rounds() && self.stopped.as_deref() == Some("no_new_material") {
+            self.stopped = None;
+        }
         self.matter(db, seq, "review", Some(self.chair()), self.next_step())?;
         Ok(answer)
     }
@@ -271,7 +289,13 @@ impl Meeting {
         )?;
         self.inputs.push(source);
         self.invite(db)?;
-        if self.phase == Review && self.draft.is_some() {
+        // Let the chair consider the new revision before the user decides.
+        // The reserved decision and invitation still fence finalization.
+        if agenda::revision_rounds() {
+            if self.stopped.as_deref() == Some("no_new_material") {
+                self.stopped = None;
+            }
+        } else if self.phase == Review && self.draft.is_some() {
             self.phase = WaitingUser;
         }
         Ok(())

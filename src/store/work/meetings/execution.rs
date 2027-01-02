@@ -181,6 +181,24 @@ impl Meeting {
         if stage == "review" {
             brief["draft"] = json!(self.draft);
             brief["requires_user_decision"] = json!(self.question.required);
+            if agenda::revision_rounds() {
+                let amendment = self.round_amendment(db)?;
+                let mut actions = vec!["conclude"];
+                if amendment.is_some() {
+                    actions.push("round");
+                }
+                if self.question.decision.is_none() {
+                    actions.push("ask");
+                }
+                brief["allowed_actions"] = json!(actions);
+                brief["round_requires"] = json!({
+                    "amendment_source":amendment,"current_opinion_required":true
+                });
+            } else if self.resident {
+                brief["allowed_actions"] = json!(["conclude", "round", "ask"]);
+            }
+        } else if self.resident {
+            brief["allowed_actions"] = json!([stage]);
         }
         Ok(brief)
     }

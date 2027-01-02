@@ -692,7 +692,7 @@ fn resident_meeting_tools() -> [Value; 2] {
             "Read your frozen seat and current meeting material using a notice_id from project_plan work list meeting_inbox. A read does not submit attendance.",
             &["notice_id"], json!({"notice_id":positive}),true),
         tool("requirement_meeting_submit",
-            "Submit one reply to your current meeting notice. Keep the request_id on retry. For ready submit action ready. For opinion provide position and basis. The chair reviews cited opinion sources with action round (question, impact, agent), ask (question, impact, options), or conclude (conclusion, basis, conditions). Cite decision_source in sources if the user decided.",
+            "Submit one reply to your current meeting notice. Keep the request_id on retry. For ready submit action ready. For opinion provide position and basis. Choose only from allowed_actions. The chair reviews cited opinion sources with action round (question, impact, agent), ask (question, impact, options), or conclude (conclusion, basis, conditions). When round_requires is present, a round must cite its amendment_source and a current opinion in sources. Cite decision_source in sources if the user decided.",
             &["notice_id","meeting_id","round","stage","material","request_id","reply"],
             json!({"notice_id":positive,"meeting_id":id,"round":positive,"stage":{"type":"string","enum":["ready","opinion","review"]},
                 "material":positive,"request_id":id,"reply":reply}),false),
