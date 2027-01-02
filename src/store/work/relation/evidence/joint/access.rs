@@ -36,6 +36,7 @@ impl RequiredVerifier {
         db: &Connection,
         c: &assignment::joint::Context,
         pin: Option<&member::Pin>,
+        review_by_leader: bool,
     ) -> Result<Value> {
         // Only the live, enabled manager resolver can supply this selection.
         // The regular resolver already checks both read-only orders, the two
@@ -69,7 +70,14 @@ impl RequiredVerifier {
         // The step digest pins the member's runtime. Also invalidate this
         // preview if the named reviewer's configured runtime changes.
         let reviewer = board.seats.get(&c.leader.id).ok_or_else(unavailable)?;
-        Ok(json!(["joint-verifier-v1", c.digest, selection, reviewer]))
+        let scope = json!(["joint-verifier-v1", c.digest, selection, reviewer]);
+        if review_by_leader {
+            // Gate preview, grant, claim, each observation and submission
+            // on the same parent that will be sealed with the delivery.
+            let parent = member::review::scope(&board, &self.step_id, &self.leader, pin)?;
+            return Ok(json!(["joint-leader-v1", scope, parent]));
+        }
+        Ok(scope)
     }
 }
 
@@ -203,7 +211,9 @@ fn authorize(
         "local_digest_comparison"
     };
     let scope = match &effect.required_verifier {
-        Some(required) => required.scope(db, &c, pin).map_err(hidden)?,
+        Some(required) => required
+            .scope(db, &c, pin, effect.review_by_leader == Some(true))
+            .map_err(hidden)?,
         // Preserve the original digest and request shape for existing clients.
         None => json!(c.digest),
     };

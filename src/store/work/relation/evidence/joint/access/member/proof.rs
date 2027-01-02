@@ -31,7 +31,11 @@ pub(super) fn member(db: &Connection, b: &Board, pin: &Pin, phase: Phase) -> Res
     if child.owner != pin.actor || child.parent.is_none() {
         return Err(unavailable());
     }
-    load(db, b, &pin.uid, child, &pin.run, version, phase)
+    let proof = load(db, b, &pin.uid, child, &pin.run, phase)?;
+    if proof.row["claim"]["order_version"] != version {
+        return Err(unavailable());
+    }
+    Ok(proof)
 }
 
 // The snapshot claim orders dependencies by the assignment. The host
@@ -78,7 +82,6 @@ pub(super) fn load(
     uid: &str,
     order: &Order,
     run: &str,
-    version: u64,
     phase: Phase,
 ) -> Result<Proof> {
     let finished = phase == Phase::Finished;
@@ -126,7 +129,7 @@ pub(super) fn load(
         || claim["owner_identity"].as_str() != b.owner_identity(order)
         || claim["appointment"] != json!(b.appointments.get(&order.owner))
         || claim["acceptance"] != order.acceptance
-        || claim["order_version"] != version
+        || !claim["order_version"].is_u64()
         || claim["required_input_pin"] != json!(b.input_pin(order))
         || claim["dispatch_scope"] != json!(order.dispatch_scope)
         || claim["harness"] != expected["harness"]

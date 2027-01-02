@@ -15,6 +15,12 @@ struct Parent {
 }
 
 fn assignment(b: &Board, o: &Order) -> String {
+    let inputs: Vec<_> = o
+        .depends_on
+        .iter()
+        .filter_map(|id| b.orders.iter().find(|dep| &dep.id == id))
+        .map(composition::reviewed)
+        .collect();
     sha256_hex(
         &json!([
             o.id,
@@ -22,11 +28,11 @@ fn assignment(b: &Board, o: &Order) -> String {
             b.owner_identity(o),
             b.appointments.get(&o.owner),
             b.seats.get(&o.owner),
-            o.outcome,
-            o.scope,
-            o.acceptance,
+            meetings::requirement(o)["revision"],
+            o.initial_requirement,
             o.dispatch_scope,
-            o.depends_on,
+            inputs,
+            o.integration,
             o.read_only,
             o.require_independent,
             b.input_pin(o)
@@ -35,19 +41,26 @@ fn assignment(b: &Board, o: &Order) -> String {
     )
 }
 
-// Read the persisted parent before Board::complete submits the child and
-// wakes its parent. All these writes share the same completion savepoint.
-pub(super) fn freeze(b: &Board, g: &Grant) -> Result<Value> {
-    if g.request["review_by_leader"] != true {
-        return Ok(Value::Null);
+// Before delivery every cut requires a reviewable parent. During a later
+// inspection Pin::bind has already checked the live assignment. Reuse the
+// sealed parent only to reproduce the exact original authorization digest.
+pub(in crate::store::work::relation::evidence::joint::access) fn scope(
+    b: &Board,
+    step: &str,
+    leader: &str,
+    pin: Option<&Pin>,
+) -> Result<Value> {
+    if let Some(inspection) = pin.and_then(|p| p.inspection.as_ref()) {
+        return Ok(json!(inspection.parent));
     }
-    let child = &b.orders[b.index(&g.pin.step)?];
+    let child = &b.orders[b.index(step)?];
     let root = &b.orders[b.index(child.parent.as_deref().ok_or_else(unavailable)?)?];
     if !b.leader(&root.owner)
-        || g.request["required_verifier"]["leader"] != root.owner
+        || leader != root.owner
         || root.parent.is_some()
         || !root.read_only
         || !root.write_paths.is_empty()
+        || !b.blockers_for_status(root, "active").is_empty()
         || root.pending
         || !matches!(root.state.as_str(), "WAITING" | "READY" | "RUNNING")
         || (root.state == "RUNNING") != root.run.is_some()
@@ -66,6 +79,20 @@ pub(super) fn freeze(b: &Board, g: &Grant) -> Result<Value> {
     }))
 }
 
+// Read the persisted parent before Board::complete submits the child and
+// wakes its parent. All these writes share the same completion savepoint.
+pub(super) fn freeze(b: &Board, g: &Grant) -> Result<Value> {
+    if g.request["review_by_leader"] != true {
+        return Ok(Value::Null);
+    }
+    scope(
+        b,
+        &g.pin.step,
+        field(&g.request["required_verifier"], "leader")?,
+        None,
+    )
+}
+
 pub(super) struct Inspection {
     parent: Parent,
     run: String,
@@ -73,17 +100,42 @@ pub(super) struct Inspection {
 }
 
 impl Inspection {
-    fn versions(&self) -> Result<(u64, u64)> {
+    // The snapshot and host claims agree with the actual attempt's input
+    // version. Notifications can advance the live root while it is running.
+    // Only the Run already active at delivery may lack this child in its
+    // claim. Every later Run, including recovery, must have claimed it.
+    fn check_claim(&self, root: &Order, child: &Order, claim: &Value) -> Result<()> {
         let p = &self.parent;
+        let version = claim["order_version"].as_u64().ok_or_else(unavailable)?;
+        let seen = claim["reviews"]
+            .as_object()
+            .ok_or_else(unavailable)?
+            .get(&child.id);
+        if root.version < version || root.version != version && !root.pending {
+            return Err(unavailable());
+        }
         let delta = match p.state.as_str() {
             "WAITING" if p.run.is_none() => 2, // wake, then claim
             "READY" if p.run.is_none() => 1,   // claim
-            "RUNNING" if p.run.as_ref() == Some(&self.run) => 1, // pending wake
+            "RUNNING" if p.run.as_ref() == Some(&self.run) => {
+                if !root.pending
+                    || root.version <= version
+                    || version != p.version
+                    || seen.is_some()
+                {
+                    return Err(unavailable());
+                }
+                return Ok(());
+            }
+            "RUNNING" if p.run.is_some() => 3, // notify, finish, then reclaim
             _ => return Err(unavailable()),
         };
-        let live = p.version.checked_add(delta).ok_or_else(unavailable)?;
-        let claim = if p.run.is_some() { p.version } else { live };
-        Ok((live, claim))
+        if version < p.version.checked_add(delta).ok_or_else(unavailable)?
+            || seen != Some(&composition::reviewed(child))
+        {
+            return Err(unavailable());
+        }
+        Ok(())
     }
 
     pub(super) fn bind(&self, pin: &Pin, uid: &str, b: &mut Board) -> Result<()> {
@@ -92,7 +144,6 @@ impl Inspection {
         let j = b.index(&p.id)?;
         let child = &b.orders[i];
         let root = &b.orders[j];
-        let (live, _) = self.versions()?;
         if pin.uid != uid
             || child.parent.as_ref() != Some(&p.id)
             || child.version.checked_sub(2) != Some(pin.version)
@@ -112,8 +163,6 @@ impl Inspection {
             || p.leader == pin.actor
             || root.run.as_ref() != Some(&self.run)
             || root.state != "RUNNING"
-            || root.pending != p.run.is_some()
-            || root.version != live
             || assignment(b, root) != p.assignment
         {
             return Err(unavailable());
@@ -189,7 +238,6 @@ fn checked(
         run: run.into(),
         output: field(delivery, "output")?.into(),
     };
-    let (_, claim_version) = inspection.versions()?;
     let (_, board) = active(db, &g.pin.uid)?;
     let root = &board.orders[board.index(&inspection.parent.id)?];
     let step = &board.orders[board.index(&g.pin.step)?];
@@ -200,15 +248,13 @@ fn checked(
     {
         return Err(unavailable());
     }
-    g.pin.inspection = Some(inspection);
     let member = proof::member(db, &board, &g.pin, proof::Phase::Finished)?;
-    let leader = proof::load(db, &board, &g.pin.uid, root, run, claim_version, phase)?;
+    let leader = proof::load(db, &board, &g.pin.uid, root, run, phase)?;
+    inspection.check_claim(root, step, &leader.row["claim"])?;
+    g.pin.inspection = Some(inspection);
     let reviewed = composition::reviewed(step);
-    let seen = leader.row["claim"]["reviews"].get(&step.id);
-    if seen != (!root.pending).then_some(&reviewed)
-        || step.result.is_some()
-        || member.row["claim"]["base"] != json!(step.snapshot_base)
-    {
+    // delivery_is_current persists the derived base on every submission.
+    if step.result.is_some() || member.row["claim"]["base"] != json!(step.snapshot_base) {
         return Err(unavailable());
     }
     let receipt = g.observed(db, &p.name, &member)?;

@@ -2,6 +2,8 @@
 //! Only the host observations and digest comparisons use fixture data.
 use super::*;
 
+mod lifecycle;
+
 const LEADER_MODEL: &str = "fixture/reviewer";
 
 struct Review {
@@ -14,8 +16,19 @@ struct Review {
 }
 
 fn delivered(authorize_leader: bool, matches: bool) -> Result<(Review, impl Drop)> {
+    deliver(authorize_leader, matches, Start::Waiting)
+}
+
+#[derive(PartialEq)]
+enum Start {
+    Waiting,
+    Running,
+    Unsent,
+}
+
+fn deliver(authorize_leader: bool, matches: bool, start: Start) -> Result<(Review, impl Drop)> {
     let (mut s, c, mut request, manager) = setup_with_leader(Some(LEADER_MODEL))?;
-    let (_, board) = active(&s.db, &c.uid)?;
+    let (project, mut board) = active(&s.db, &c.uid)?;
     let root = &board.orders[board.index(&c.root_id)?];
     let child = &board.orders[board.index(&c.step_id)?];
     assert_eq!(root.state, "WAITING");
@@ -25,6 +38,16 @@ fn delivered(authorize_leader: bool, matches: bool) -> Result<(Review, impl Drop
     if authorize_leader {
         request["review_by_leader"] = json!(true);
     }
+    let prior = if start == Start::Running {
+        board.wake_parent(&c.root_id);
+        board.save(&s.db, &project.name)?;
+        let job = s.work_control(WorkCommand::Next)?.value;
+        assert_eq!(job["order_id"], c.root_id);
+        assert!(job["snapshot"]["reviews"].get(&c.step_id).is_none());
+        Some(job)
+    } else {
+        None
+    };
     let (member_run, grant, mut packet) = begin(&mut s, &c, &request)?;
     if !matches {
         packet["observed_digests"][1] = json!(mint_random_hex(32)?);
@@ -53,13 +76,22 @@ fn delivered(authorize_leader: bool, matches: bool) -> Result<(Review, impl Drop
         .value;
     assert_eq!(done["state"], "SUBMITTED", "{done}");
     assert_eq!(done["snapshot_id"], output);
-    let job = s.work_control(WorkCommand::Next)?.value;
+    let job = if let Some(job) = prior {
+        let (_, board) = active(&s.db, &c.uid)?;
+        let root = &board.orders[board.index(&c.root_id)?];
+        assert!(root.pending);
+        assert_eq!(root.version, c.root_version + 3);
+        job
+    } else {
+        let job = s.work_control(WorkCommand::Next)?.value;
+        assert_eq!(job["snapshot"]["reviews"][&c.step_id]["run"], member_run);
+        job
+    };
     assert_eq!(job["project"], "review");
     assert_eq!(job["owner"], c.leader.id);
     assert_eq!(job["order_id"], c.root_id);
     // One increment for the child's wake and one for the Leader's claim.
     assert_eq!(job["order"]["version"], c.root_version + 2);
-    assert_eq!(job["snapshot"]["reviews"][&c.step_id]["run"], member_run);
     assert!(!job.to_string().contains(&text));
     assert!(!job
         .to_string()
@@ -74,12 +106,14 @@ fn delivered(authorize_leader: bool, matches: bool) -> Result<(Review, impl Drop
         observation,
     };
     assert!(review.open(true, None).is_err());
-    prepare_run(
-        &mut review.store,
-        &review.context,
-        &review.run,
-        LEADER_MODEL,
-    )?;
+    if start != Start::Unsent {
+        prepare_run(
+            &mut review.store,
+            &review.context,
+            &review.run,
+            LEADER_MODEL,
+        )?;
+    }
     review.check_state(false)?;
     Ok((review, manager))
 }
