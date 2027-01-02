@@ -649,7 +649,7 @@ impl ControlPlaneHandle {
         if leader && job["member_questions"].is_array() {
             spec.system_prompt.push_str(
                 r#"
-For member_questions, read the corresponding child questions on this board page (project_work read for further pages). Resolve what you can with evidence or a child answer. Only if the user must decide, return wait with a note, no options, and an action {"action":"raise_question","id":"child ID","question_id":"original question ID"}. This refers the original question and choices unchanged. Do not repeat a raised question. Use withdraw_question with the same IDs to retract a referral. Other independent work can continue."#,
+member_question_count is the total at claim. member_questions lists only this board page. Follow next_after with project_work read until you have located the questions or reached the last page, even if the first list is empty. Resolve what you can with evidence or a child answer. Only if the user must decide, return wait with a note, no options, and an action {"action":"raise_question","id":"child ID","question_id":"original question ID"}. This refers the original question and choices unchanged. Do not repeat a raised question. Use withdraw_question with the same IDs to retract a referral. Other independent work can continue."#,
             );
         }
         let mut commands = commands::Commands::new(host.pid()).await;

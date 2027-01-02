@@ -123,13 +123,14 @@ pub(in crate::store::work) fn offer(
     }
     if !refs.is_null() {
         job["member_questions"] = page(&job["board"], &refs);
+        job["member_question_count"] = json!(refs.as_object().map_or(0, |m| m.len()));
         job["member_question_refs"] = refs;
     }
     Ok(())
 }
 
 // Never add unbounded or duplicate question text to the model's context.
-pub(in crate::store::work) fn page(view: &Value, refs: &Value) -> Value {
+fn page(view: &Value, refs: &Value) -> Value {
     let items = view["orders"]
         .as_array()
         .into_iter()
@@ -143,6 +144,23 @@ pub(in crate::store::work) fn page(view: &Value, refs: &Value) -> Value {
             .then(|| json!({"id":o["id"],"question_id":o["question_id"],"raised":observed[1]}))
         });
     Value::Array(items.collect())
+}
+
+pub(in crate::store::work) fn follow_page(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &Board,
+    root: &Order,
+    claim: &Value,
+    view: &mut Value,
+) -> Result<()> {
+    if let Some(refs) = claim.get("member_question_refs") {
+        if audience::access(db, field(claim, "instance")?, p, &root.id, b)?.is_some() {
+            view["member_questions"] = page(view, refs);
+            view["member_question_count"] = json!(refs.as_object().map_or(0, |m| m.len()));
+        }
+    }
+    Ok(())
 }
 
 pub(in crate::store::work) fn apply(
@@ -161,7 +179,7 @@ pub(in crate::store::work) fn apply(
     let id = field(action, "id")?;
     let withdraw = action["action"] == "withdraw_question";
     if reply["action"] != "wait"
-        || reply.get("options").is_some()
+        || !reply["options"].is_null()
         || reply["actions"]
             .as_array()
             .is_none_or(|a| a.iter().filter(|v| v["id"] == id).count() != 1)
@@ -221,6 +239,38 @@ pub(in crate::store::work) fn retire(db: &Connection, project: &str, b: &mut Boa
     if !b.orders.iter().any(|o| o.parent.is_some()) {
         return Ok(());
     }
+    retire_open(db, project, b).map(|_| ())
+}
+
+// The dispatch session, its device and the manager's authority may change
+// without a board write, even after the local receipt has been acknowledged.
+// Reconcile before delivery can hide an event and lose the wake-up.
+pub(in crate::store::work) fn reconcile_access(
+    db: &Connection,
+    out: &mut ControlOutcome,
+) -> Result<()> {
+    let projects = db
+        .prepare_cached(
+            "SELECT DISTINCT i.project FROM order_events e JOIN project_instances i ON e.uid=i.uid
+         WHERE e.kind=? AND e.audience=? AND e.state IN ('pending','visible','acked')",
+        )?
+        .query_map(params![KIND, USER], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for project in projects {
+        let Some(p) = Store::query_project(db, &project)? else {
+            continue;
+        };
+        let mut b = Board::load(db, &p)?;
+        if retire_open(db, &project, &mut b)? {
+            b.version += 1;
+            b.save(db, &project)?;
+            out.events.extend(changed(&project, Value::Null).events);
+        }
+    }
+    Ok(())
+}
+
+fn retire_open(db: &Connection, project: &str, b: &mut Board) -> Result<bool> {
     let events = db
         .prepare(&format!(
             "{SELECT_EVENT} WHERE uid=(SELECT uid FROM project_instances WHERE project=?)
@@ -228,11 +278,19 @@ pub(in crate::store::work) fn retire(db: &Connection, project: &str, b: &mut Boa
         ))?
         .query_map(params![project, KIND, USER], event)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
+    if events.is_empty() {
+        return Ok(false);
+    }
+    let p = Store::query_project(db, project)?
+        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
     let mut refresh = false;
+    let mut wakes = BTreeSet::new();
     for e in events {
-        if target(b, &e.fact).is_none() {
+        let denied = audience::access(db, &e.uid, &p, &e.fact.root, b)?.is_none();
+        if denied || target(b, &e.fact).is_none() {
             refresh |= e.key.is_some();
-            delivery::retire(db, e.seq, e.key.as_deref(), "superseded")?;
+            let status = if denied { "withheld" } else { "superseded" };
+            delivery::retire(db, e.seq, e.key.as_deref(), status)?;
             // The old referral no longer has a recipient. Give the leader
             // back a still-open question exactly once. An answered child
             // continues on its own and must not wake the parent here.
@@ -243,7 +301,7 @@ pub(in crate::store::work) fn retire(db: &Connection, project: &str, b: &mut Boa
                         && o.state == "WAITING"
                         && o.question_id.as_ref() == Some(&q)
                 }) {
-                    b.wake_parent(&e.fact.root);
+                    wakes.insert(e.fact.root);
                 }
             }
         }
@@ -255,5 +313,8 @@ pub(in crate::store::work) fn retire(db: &Connection, project: &str, b: &mut Boa
             [project],
         )?;
     }
-    Ok(())
+    for root in &wakes {
+        b.wake_parent(root);
+    }
+    Ok(!wakes.is_empty())
 }

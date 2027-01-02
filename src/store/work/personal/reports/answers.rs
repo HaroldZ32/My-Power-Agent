@@ -5,7 +5,30 @@ use super::*;
 
 const STALE: &str = "stale_child_question";
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Exercise the complete synchronous mailbox protocol without changing the
+// daemon's environment or the opt-in seen by concurrent tests.
+#[cfg(test)]
+pub(in crate::store::work) fn with_receipts(test: impl FnOnce()) {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_ENABLED.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_ENABLED.replace(true));
+    test();
+}
+
 pub(in crate::store::work) fn enabled() -> bool {
+    #[cfg(test)]
+    if TEST_ENABLED.get() {
+        return true;
+    }
     std::env::var("MPA_QUESTION_RECEIPTS").as_deref() == Ok("on")
 }
 
@@ -89,6 +112,15 @@ pub(super) fn review(
         let Some(child) = members::target(board, &e.fact) else {
             return Ok(None);
         };
+        // Board::load verifies both stored owners. Also fence a caller
+        // holding a previously loaded board across a profile replacement.
+        let root = &board.orders[board.index(&e.fact.root)?];
+        if !db
+            .prepare_cached("SELECT 1 FROM person_profiles WHERE agent=? AND identity=?")?
+            .exists(params![root.owner, board.owner_identity(root)])?
+        {
+            return Ok(None);
+        }
         child
     } else {
         let root = &board.orders[board.index(&e.fact.root)?];
@@ -123,6 +155,9 @@ pub(super) fn review(
     else {
         return Ok(None);
     };
+    if e.fact.kind == members::KIND && board.owner_identity(order) != Some(identity.as_str()) {
+        return Ok(None);
+    }
     // Pin the exact order and option mapping, including the author's
     // immutable identity and appointment. The proof carries no authority.
     let proof = sha256_hex(

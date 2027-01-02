@@ -446,6 +446,7 @@ pub(super) fn replace_appointment(
     assignment::invalidate(tx, assignment::Scope::Manager(epoch))?;
     secretary::retire_delegations(tx)?;
     out.events.extend(meetings::manager_changed(tx)?);
+    personal::reports::members::reconcile_access(tx, &mut out)?;
     out.events.push(StoreEvent {
         project_name: String::new(),
         kind: "manager_changed".into(),

@@ -314,8 +314,17 @@ impl Event {
             report["root_order_id"] = json!(root.id);
             report["order_id"] = json!(child);
             report["object"] = json!(question);
-            report.as_object_mut().unwrap().remove("state");
-            report.as_object_mut().unwrap().remove("version");
+            // A closed referral describes the original child, never the
+            // current state of the leader's unrelated root work.
+            let Some(order) = board
+                .orders
+                .iter()
+                .find(|o| o.id == child && o.parent.as_ref() == Some(&root.id))
+            else {
+                return Ok(None);
+            };
+            report["state"] = json!(order.state);
+            report["version"] = json!(order.version);
         }
         if matches!(self.state.as_str(), "accepted" | "cancelled" | "superseded") {
             report["status"] = json!(self.state);
@@ -347,8 +356,6 @@ impl Event {
         };
         let route = if member {
             report["forwarded_by"] = json!(root.owner);
-            report["version"] = json!(target.version);
-            report["state"] = json!(target.state);
             Route::LocalOnly
         } else {
             report["result_ref"] = json!(result_ref(target));

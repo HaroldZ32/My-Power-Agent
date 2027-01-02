@@ -152,6 +152,9 @@ fn manage(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
     } else {
         ControlOutcome::plain(result)
     };
+    if action == "unpair" {
+        personal::reports::members::reconcile_access(tx, &mut out)?;
+    }
     out.events.push(StoreEvent {
         kind: "conversation_devices_changed".into(),
         project_name: project.to_owned(),

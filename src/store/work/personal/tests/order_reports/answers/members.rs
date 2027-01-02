@@ -177,10 +177,130 @@ fn member_question_only_the_observing_leader_can_refer_an_explicit_question() {
     for mut row in reports(&s) {
         reports::display_with_review(&s.db, &mut row, true).unwrap();
         let r = &row["order_receipt"];
+        assert!(reports::validate(&s.db, &row).is_err());
+        let child = &b.orders[b.index(field(r, "order_id").unwrap()).unwrap()];
+        assert_eq!(r["state"], child.state);
+        assert_eq!(r["version"], child.version);
         assert_eq!(r["answer_receipt"]["status"], "answered");
         assert_eq!(r["answer_receipt"]["question_id"], r["object"]);
         assert!(r.get("question").is_none());
     }
+}
+
+fn complete_referral(s: &mut Store, withdraw: bool, recover: bool) {
+    use crate::orchestrator::environment::{AttemptUpdate, RunUpdate};
+    change(s, |b| b.wake_parent(&b.orders[0].id.clone())).unwrap();
+    let job = s.work_control(WorkCommand::Next).unwrap().value;
+    assert_eq!(job["owner"], "8381", "{job}");
+    let run = field(&job, "run").unwrap().to_owned();
+    let q = &job["member_questions"][0];
+    assert_eq!(q["raised"], withdraw, "{job}");
+    let op = if withdraw {
+        "withdraw_question"
+    } else {
+        "raise_question"
+    };
+    let mut result = json!({"action":"wait","note":mint_random_hex(8).unwrap(),
+        "actions":[{"action":op,"id":q["id"],"question_id":q["question_id"]}]});
+    if withdraw {
+        result["options"] = Value::Null;
+    }
+    s.work_control(WorkCommand::ObserveRun {
+        run: run.clone(),
+        update: RunUpdate::Attempt(AttemptUpdate::Sending(None)),
+    })
+    .unwrap();
+    let interact = |s: &mut Store, request| {
+        s.work_control(WorkCommand::Interact {
+            run: run.clone(),
+            actor: "8381".into(),
+            request,
+            observed: Value::Null,
+        })
+        .unwrap()
+        .value
+    };
+    let preview = interact(s, json!({"action":"preview","result":result}));
+    let receipt = interact(
+        s,
+        json!({"action":"confirm","review_id":preview["review_id"],
+        "request_id":mint_random_hex(8).unwrap(),"result":result}),
+    );
+    assert_eq!(receipt["status"], "accepted");
+    s.work_control(WorkCommand::Stage {
+        run: run.clone(),
+        result,
+    })
+    .unwrap();
+    assert_eq!(board(&s.db).orders[0].state, "RUNNING");
+    let final_op = if recover {
+        WorkCommand::FinalizeWork {
+            run: run.clone(),
+            capture: false,
+        }
+    } else {
+        WorkCommand::Finish { run: run.clone() }
+    };
+    let out = s.work_control(final_op).unwrap().value;
+    assert!(out.get("error").is_none(), "{out}");
+    let b = board(&s.db);
+    let state = if withdraw { "READY" } else { "WAITING" };
+    assert_eq!(b.orders[0].state, state);
+    assert_eq!(out["state"], state);
+    assert_eq!(out["version"], b.version);
+    assert_eq!(b.orders[1].state, "WAITING");
+    assert_eq!(q["question_id"], json!(b.orders[1].question_id));
+    let logged =
+        s.db.query_row(
+            "SELECT response FROM work_log WHERE project='delta' AND request_id=?",
+            [format!("internal:finish-{run}")],
+            |r| stored_json(r.get(0)?),
+        )
+        .unwrap();
+    assert_eq!(logged, out);
+    let settled = s
+        .work_request(
+            "delta",
+            "0",
+            &json!({"action":"run.receipt","ticket":receipt["ticket"]}),
+        )
+        .unwrap()
+        .value;
+    assert_eq!(settled["status"], "completed");
+    assert_eq!(settled["outcome"], out);
+    assert_eq!(settled["order_version"], b.orders[0].version);
+    let (attempt, wait): (String, Option<String>) =
+        s.db.query_row(
+            "SELECT state,waiting_for FROM order_attempts WHERE run=? AND ended_ms IS NOT NULL",
+            [&run],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    if withdraw {
+        assert_eq!(attempt, "completed");
+        assert!(wait.is_none());
+    } else {
+        assert_eq!(attempt, "waiting");
+        assert_eq!(wait.as_deref(), Some("dependency"));
+    }
+}
+
+#[test]
+fn member_question_withdrawal_settles_the_actual_run_and_its_receipt() {
+    reports::answers::with_receipts(|| {
+        for recover in [false, true] {
+            let mut s = store();
+            waiting_team(&mut s);
+            complete_referral(&mut s, false, recover);
+            let request = cards(&mut s).remove(0);
+            complete_referral(&mut s, true, recover);
+            assert!(waiting(&s.db, &request));
+            assert!(answer(&mut s, &request, true).is_err());
+            let next = s.work_control(WorkCommand::Next).unwrap().value;
+            assert_eq!(next["owner"], "8381", "{next}");
+            assert_eq!(next["member_questions"][0]["raised"], false);
+        }
+    });
 }
 
 #[test]
@@ -219,4 +339,104 @@ fn member_question_withdrawal_reappointment_and_revocation_reject_late_answers()
         "report_unavailable"
     );
     assert!(waiting(&s.db, &latest));
+    consume(&mut s, false).unwrap();
+    assert_eq!(count(&s.db, "withheld"), 1);
+}
+
+#[test]
+fn member_question_requires_both_live_identities_at_answer_time() {
+    for who in ["8381", "8382"] {
+        let mut s = store();
+        waiting_team(&mut s);
+        refer(&mut s, "raise_question", &[1], true, false).unwrap();
+        let request = cards(&mut s).remove(0);
+        let mut row = reports(&s).remove(0);
+        s.db.execute(
+            "UPDATE person_profiles SET identity=? WHERE agent=?",
+            params![mint_random_hex(16).unwrap(), who],
+        )
+        .unwrap();
+        assert!(answer(&mut s, &request, true).is_err());
+        reports::display_with_review(&s.db, &mut row, true).unwrap();
+        assert_eq!(row["order_receipt"], json!({"status":"unavailable"}));
+        assert!(waiting(&s.db, &request));
+        consume(&mut s, false).unwrap();
+        assert_eq!(board(&s.db).orders[0].state, "READY");
+    }
+}
+
+#[test]
+fn member_question_revocation_returns_pending_visible_and_acked_questions_once() {
+    for ticks in 0..=2 {
+        let mut s = store();
+        waiting_team(&mut s);
+        refer(&mut s, "raise_question", &[1, 2], true, false).unwrap();
+        for _ in 0..ticks {
+            consume(&mut s, true).unwrap();
+        }
+        let before = board(&s.db);
+        assert_eq!(count(&s.db, ["pending", "visible", "acked"][ticks]), 2);
+        let prior = if ticks == 2 { cards(&mut s) } else { vec![] };
+        let t = receipt(&s.db, "issue").unwrap();
+        let out = s
+            .secretary(&json!({"action":"personal.revoke","session":t["session"]}))
+            .unwrap();
+        assert!(out
+            .events
+            .iter()
+            .any(|e| e.kind == "work_changed" && e.project_name == "delta"));
+        assert_eq!(count(&s.db, "withheld"), 2);
+        let after = board(&s.db);
+        assert_eq!(after.orders[0].state, "READY");
+        assert_eq!(after.orders[0].version, before.orders[0].version + 1);
+        for i in [1, 2] {
+            assert_eq!(after.orders[i].state, "WAITING");
+            assert_eq!(after.orders[i].question_id, before.orders[i].question_id);
+        }
+        for request in prior {
+            assert!(answer(&mut s, &request, true).is_err());
+        }
+        consume(&mut s, true).unwrap();
+        assert_eq!(board(&s.db).version, after.version);
+    }
+}
+
+#[test]
+fn member_question_count_signals_following_pages_on_the_real_run() {
+    reports::answers::with_receipts(|| {
+        let mut s = store();
+        waiting_team(&mut s);
+        change(&mut s, |b| {
+            let root = b.orders[0].id.clone();
+            for _ in 0..65 {
+                create(b, Some(&root), &mint_random_hex(8).unwrap());
+            }
+            let questions: Vec<_> = b.orders.drain(1..3).collect();
+            b.orders.extend(questions);
+            b.wake_parent(&root);
+        })
+        .unwrap();
+        let job = s.work_control(WorkCommand::Next).unwrap().value;
+        assert_eq!(job["owner"], "8381");
+        assert_eq!(job["member_question_count"], 2);
+        assert_eq!(job["member_questions"], json!([]));
+        assert!(job.get("member_question_refs").is_none());
+        let mut view = job["board"].clone();
+        let mut seen = 0;
+        while let Some(cursor) = view["next_after"].as_str() {
+            view = s
+                .work_control(WorkCommand::Interact {
+                    run: field(&job, "run").unwrap().into(),
+                    actor: "8381".into(),
+                    request: json!({"action":"read","after":cursor}),
+                    observed: Value::Null,
+                })
+                .unwrap()
+                .value;
+            assert_eq!(view["member_question_count"], 2);
+            assert!(view.get("member_question_refs").is_none());
+            seen += view["member_questions"].as_array().unwrap().len();
+        }
+        assert_eq!(seen, 2);
+    });
 }

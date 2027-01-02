@@ -240,9 +240,7 @@ pub(super) fn handle(
         "read" => {
             let mut view = b.agent_page(&p, actor, r)?;
             if b.leader(actor) && personal::reports::answers::enabled() {
-                if let Some(refs) = claim.get("member_question_refs") {
-                    view["member_questions"] = personal::reports::members::page(&view, refs);
-                }
+                personal::reports::members::follow_page(&tx, &p, &b, o, &claim, &mut view)?;
             }
             view["instance"] = claim["instance"].clone();
             view["observed_ms"] = json!(now_ms());
