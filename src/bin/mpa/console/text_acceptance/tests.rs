@@ -36,6 +36,130 @@ fn copy_key(app: &mut App) -> String {
     shown
 }
 
+fn home_review() -> App {
+    let (mut app, link) = fixture();
+    let mut home = App {
+        tab: Tab::Conversation,
+        rows: vec![Row::action(Op::Help, "", ""), Row::action(Op::Help, "", "")],
+        selected: 1,
+        scroll: 17,
+        ..App::default()
+    };
+    home.personal.peer =
+        json!({"address":{"role":"secretary","identity":mint_random_hex(8).unwrap()}});
+    home.personal
+        .turns
+        .push(json!({"seq":3,"operation_id":mint_random_hex(8).unwrap()}));
+    home.personal.reading.page_up();
+    home.composer
+        .draft
+        .editor
+        .insert(&mint_random_hex(8).unwrap());
+    home.composer.draft.editor.cursor = 4;
+    home.composer
+        .draft
+        .local_sources
+        .push(mint_random_hex(8).unwrap());
+    home.personal.ready = std::sync::Arc::new(vec![link.clone()]);
+    assert!(matches!(
+        home.key(KeyEvent::from(KeyCode::F(6))),
+        Some((Op::Personal(personal::Operation::Ready), _))
+    ));
+    app.switch(Tab::Conversation);
+    app.composer.browsing = true;
+    app.selected = app.rows.iter().position(|r| r.id == link["id"]).unwrap();
+    app.dialog = Some(Dialog::Pick(app.rows[app.selected].ops.clone(), 0));
+    app.nav.origin = Some(Box::new(home));
+    app.show_text_handoff(&link, true);
+    app.remember_text_home();
+    assert!(app.nav.text_home);
+    app
+}
+
+#[test]
+fn text_handoff_esc_restores_the_exact_secretary_snapshot_without_an_action() {
+    for copy in [false, true] {
+        let mut app = home_review();
+        let home = app.nav.origin.as_deref().unwrap();
+        let peer = home.personal.peer.clone();
+        let turns = home.personal.turns.clone();
+        let draft = home.composer.draft.editor.text.clone();
+        let sources = home.composer.draft.local_sources.clone();
+        if copy {
+            let shown = copy_key(&mut app);
+            let mut output = Vec::new();
+            app.copy_reviewed_text(&shown, &app.data["board"], &mut output)
+                .unwrap();
+            assert!(!output.is_empty());
+        }
+        assert!(app.key(KeyEvent::from(KeyCode::Esc)).is_none());
+        assert!(app.personal_home() && app.dialog.is_none() && app.nav.origin.is_none());
+        assert_eq!(app.personal.peer, peer);
+        assert_eq!(app.personal.turns, turns);
+        assert_eq!(app.composer.draft.editor.text, draft);
+        assert_eq!(app.composer.draft.editor.cursor, 4);
+        assert_eq!(app.composer.draft.local_sources, sources);
+        assert_eq!((app.selected, app.scroll), (1, 17));
+        assert!(!app.personal.reading.following() || app.personal.turns.is_empty());
+        assert!(!app.composer.browsing);
+    }
+}
+
+#[test]
+fn text_handoff_rework_opens_an_editor_and_confirmation_before_dispatch() {
+    let mut app = home_review();
+    for (key, op) in [('e', Op::Accept), ('r', Op::Rework)] {
+        assert!(app.key(KeyEvent::from(KeyCode::Char(key))).is_none());
+        assert!(matches!(&app.dialog,Some(Dialog::Write(action, _)) if *action==op));
+        assert!(app.key(KeyEvent::from(KeyCode::Esc)).is_none());
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Confirm(Op::AcceptText, _))
+        ));
+    }
+    let note = mint_random_hex(8).unwrap();
+    assert!(app.key(KeyEvent::from(KeyCode::Char('r'))).is_none());
+    app.paste(&note);
+    assert!(app.key(KeyEvent::from(KeyCode::Enter)).is_none());
+    assert!(matches!(&app.dialog,Some(Dialog::Confirm(Op::Rework,shown)) if *shown==note));
+    assert!(matches!(app.key(KeyEvent::from(KeyCode::Char('y'))),
+        Some((Op::Rework,shown)) if shown==note));
+    assert!(!app.personal_home());
+    assert!(app.return_text_home(Some(Op::Rework)));
+    assert!(app.personal_home());
+}
+
+#[test]
+fn text_handoff_only_returns_as_accepted_after_a_matching_receipt() {
+    let mut app = home_review();
+    let Some((Op::AcceptText, shown)) = app.key(KeyEvent::from(KeyCode::Char('y'))) else {
+        panic!("expected an explicit acceptance")
+    };
+    let request = app.reviewed_text_request(&shown).unwrap();
+    let mut receipt = json!({"id":request["id"],"state":"ACCEPTED","version":10});
+    assert!(app.finish_text_review(&request, &receipt).is_err());
+    assert!(!app.personal_home());
+    receipt["text_acceptance"] = request["text_acceptance"].clone();
+    assert!(app.finish_text_review(&request, &receipt).unwrap());
+    assert!(app.personal_home() && app.notice.contains(Op::AcceptText.label()));
+}
+
+#[test]
+fn text_handoff_without_the_home_shortcut_keeps_the_project_open() {
+    let (mut app, link) = fixture();
+    app.nav.origin = Some(Box::new(App {
+        tab: Tab::Conversation,
+        ..App::default()
+    }));
+    app.show_text_handoff(&link, true);
+    assert!(app.key(KeyEvent::from(KeyCode::Esc)).is_none());
+    assert_eq!(app.project, link["project"]);
+    assert!(app.dialog.is_none() && app.nav.origin.is_some());
+    app.begin(Op::Accept);
+    assert!(app.key(KeyEvent::from(KeyCode::Esc)).is_none());
+    assert_eq!(app.project, link["project"]);
+}
+
 #[test]
 fn text_handoff_shows_original_immediately_and_only_copies_on_an_explicit_press() {
     let (mut app, link) = fixture();

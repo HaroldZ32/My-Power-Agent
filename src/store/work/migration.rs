@@ -222,7 +222,7 @@ impl Store {
             let migrating = migration_pending(db, &name)?;
             // Evaluate today's permissions without persisting new root intents.
             board.dispatch.allowed = planning::project_paths(db, &name)?;
-            board.hydrate_blockers(db, &project, Some(state))?;
+            board.hydrate_blockers(db, &project, Some(state), None)?;
             for order in &board.orders {
                 let blocker = board.dispatch_blocker(order, &project);
                 let root = order.parent.as_ref().unwrap_or(&order.id);

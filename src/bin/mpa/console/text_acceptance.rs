@@ -93,6 +93,55 @@ impl App {
         }
     }
 
+    pub(super) fn remember_text_home(&mut self) {
+        let Some(home) = self.nav.origin.as_deref() else {
+            return;
+        };
+        if matches!(self.dialog, Some(Dialog::Confirm(Op::AcceptText, _)))
+            && home.personal_home()
+            && home.personal.secretary()
+        {
+            self.nav.text_home = true;
+            self.pointer.enabled = home.pointer.enabled;
+            self.pointer.reset();
+        }
+    }
+
+    pub(super) fn text_rework_available(&self, shown: &str) -> bool {
+        self.nav.text_home
+            && self
+                .rows
+                .get(self.selected)
+                .is_some_and(|r| r.ops.contains(&Op::Rework))
+            && self.reviewed_text_request(shown).is_ok()
+    }
+
+    pub(super) fn finish_text_review(&mut self, request: &Value, receipt: &Value) -> Result<bool> {
+        check_receipt(request, receipt)?;
+        Ok(self.return_text_home(Some(Op::AcceptText)))
+    }
+
+    // Restore the actual suspended one-to-one, including its editor, reading
+    // anchor, subscriptions and outbox. Esc itself never starts a refresh.
+    pub(super) fn return_text_home(&mut self, completed: Option<Op>) -> bool {
+        if !self.nav.text_home {
+            return false;
+        }
+        let Some(mut home) = self.nav.origin.take() else {
+            return false;
+        };
+        home.appearance.saved = self.appearance.saved;
+        home.pointer.enabled = self.pointer.enabled;
+        home.pointer.reset();
+        home.expire_personal_view();
+        if let Some(op) = completed {
+            home.personal.outbox.invalidate();
+            home.notice = format!("✓  {}", op.label());
+        }
+        *self = *home;
+        true
+    }
+
     pub(super) fn text_confirmation(&self) -> Option<Dialog> {
         Some(Dialog::Confirm(
             Op::AcceptText,

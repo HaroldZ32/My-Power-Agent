@@ -30,6 +30,8 @@
 
 本机接口的 `status.arrangements.continuation_version` 为 1 且 `can_save` 为真时，用户可以继续委托同一目标下的新工作。秘书在本轮通过 `assignment_read` 查看原发起项。仅详情返回的 `assignment.continue_from` 可用于本轮追加。列表摘要、历史消息和项目名不能替代这次核对。
 
+仅授权交办目标时，同一会话也可以关联自己的分项。原分项须有可核对的总经理决定和已签发根单。换任、暂停或待对账时先处理原分项。关联不会授予跨项目读取权限，秘书只额外获得本轮的版本引用。只有创建回执同时包含 `arrangement.assignment_ref` 和 `arrangement.arrangement_revision` 才能确认关联已经保存。
+
 本轮 `assignment_create.items` 只包含新工作。`arrangement` 使用以下字段。
 
 | 字段 | 含义 |

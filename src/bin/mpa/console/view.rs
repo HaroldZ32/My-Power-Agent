@@ -1241,7 +1241,12 @@ impl App {
                 };
                 let long = message(f, preview);
                 if *op == Op::AcceptText {
-                    if long {
+                    if self.text_rework_available(value) {
+                        tr(
+                            "Y Accept  E Note  R Rework  Esc Chat",
+                            "Y 验收  E 写意见  R 退回修改  Esc 回对话",
+                        )
+                    } else if long {
                         tr("Y Accept  E Note  ↑↓  Esc", "Y 验收 E 写意见 ↑↓ Esc")
                     } else {
                         tr("Y Accept  E Note  Esc", "Y 验收  E 写意见  Esc 取消")
@@ -1276,6 +1281,9 @@ impl App {
         };
         let hint = if self.modern() && footer.width < 40 {
             match dialog {
+                Dialog::Confirm(Op::AcceptText, value) if self.text_rework_available(value) => {
+                    tr("Y Accept E Note R Fix Esc", "Y 验收 E 写意见 R 退回 Esc")
+                }
                 Dialog::Confirm(Op::AcceptText, _) => {
                     tr("Y Accept E Note Esc", "Y 验收 E 写意见 Esc")
                 }
@@ -1303,6 +1311,16 @@ impl App {
                     hint,
                     tr("E Note", "E 写意见"),
                     pointer::Target::ReviewNote(value.clone()),
+                );
+                self.pointer.button(
+                    footer,
+                    hint,
+                    if footer.width < 40 {
+                        tr("R Fix", "R 退回")
+                    } else {
+                        tr("R Rework", "R 退回修改")
+                    },
+                    pointer::Target::ReviewChanges(value.clone()),
                 );
             }
             for label in [

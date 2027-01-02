@@ -63,7 +63,7 @@ pub fn configure_coordinated_tools(role: &str, tools: &mut [Value]) {
                 schema["oneOf"][1]["properties"]["arrangement"] = json!({});
             }
             ("personal_secretary", Some("assignment_read")) => {
-                tool["description"] = json!(format!("{} To extend a previous objective, read the exact anchor. Only a returned continue_from can be used to append new independent deliverables. Its absence does not authorize repeating existing work.", tool["description"].as_str().unwrap_or_default()));
+                tool["description"] = json!(format!("{} To extend a previous objective, read the exact anchor. Only a returned continue_from can be used to append new independent deliverables. If the user requires the link and it is unavailable, explain the limitation without silently registering separate work or repeating existing work. Only a successful result with arrangement.assignment_ref and arrangement.arrangement_revision confirms that the link was saved.", tool["description"].as_str().unwrap_or_default()));
             }
             ("delegated_manager", Some("manager_submit")) => {
                 let single = tool["inputSchema"].take();
