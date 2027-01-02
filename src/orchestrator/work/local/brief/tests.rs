@@ -61,6 +61,50 @@ fn submit() -> Value {
 }
 
 #[test]
+fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
+    for job in [claim(), review(), submit()] {
+        let guidance = leader_guidance(&job["order"]);
+        assert!(guidance.contains(PREFERRED_REVIEW));
+        let short = snapshot(&job).unwrap();
+        assert!(short.contains(&guidance));
+        assert_eq!(short.matches("staffing.request").count(), 1);
+        assert!(short.contains("mandatory check"));
+        assert!(!short.contains("The author may verify unless"));
+    }
+    for job in [member_claim(delivery()), member_claim(verification())] {
+        let short = snapshot(&job).unwrap();
+        assert!(!short.contains(PREFERRED_REVIEW));
+        assert!(!short.contains("staffing.request"));
+    }
+
+    let mut job = claim();
+    job["board"]["seats"]["other"] = json!({});
+    assert!(snapshot(&job).is_none());
+    let preferred = leader_guidance(&job["order"]);
+    assert!(preferred.contains(PREFERRED_REVIEW));
+    assert!(preferred.contains(STAFFING));
+    assert!(preferred.contains("false or absent"));
+    job["order"]["require_independent"] = json!(false);
+    job["order"]["acceptance"] = json!(crate::store::mint_random_hex(10).unwrap());
+    assert_eq!(leader_guidance(&job["order"]), preferred);
+
+    job["order"]["require_independent"] = json!(true);
+    let required = leader_guidance(&job["order"]);
+    assert!(required.contains(REQUIRED_REVIEW));
+    assert!(required.contains(STAFFING));
+    assert!(required.contains("If forbidden or previously declined"));
+    assert_eq!(required.matches("staffing.request").count(), 1);
+    assert!(!super::super::LEAD.contains("staffing.request"));
+    assert!(!required.contains(PREFERRED_REVIEW));
+    job["board"]["seats"]
+        .as_object_mut()
+        .unwrap()
+        .remove("other");
+    assert!(snapshot(&job).is_none());
+    assert_eq!(leader_guidance(&job["order"]), required);
+}
+
+#[test]
 fn snapshot_brief_follows_the_bound_stage_and_ignores_prose() {
     for (mut job, expected, fields) in [
         (claim(), Phase::Plan, ["result.plan", "result.actions"]),
