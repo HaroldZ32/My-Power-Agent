@@ -248,7 +248,6 @@ impl App {
                 return None;
             }
             if tray.detail.is_object() {
-                tray.reset_detail();
                 return action("reload");
             }
             self.personal.tray = None;
@@ -500,7 +499,7 @@ impl App {
             "go" | "pending" | "preview" | "confirm" | "result" => {
                 let fresh = self.tray_read(client, tray.detail_query()?).await?;
                 if !tray.matches(&fresh) {
-                    tray.update_stale_detail(client, fresh).await?;
+                    tray.update_stale_detail(client, fresh).await;
                     self.personal.tray = Some(tray);
                     return Err(STALE.into());
                 }

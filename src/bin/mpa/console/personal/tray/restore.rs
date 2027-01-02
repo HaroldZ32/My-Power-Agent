@@ -68,33 +68,32 @@ impl Tray {
 
     // When an unrelated detail changed, keep the user's note only on
     // the same, still actionable Run. Discard the old preview either way.
-    pub(super) async fn update_stale_detail(
-        &mut self,
-        client: &AdminClient,
-        fresh: Value,
-    ) -> Result<()> {
+    pub(super) async fn update_stale_detail(&mut self, client: &AdminClient, fresh: Value) {
         let same = ["assignment_ref", "operation_id", "revision", "target"]
             .iter()
             .all(|k| self.detail[*k] == fresh[*k]);
         let active =
             same && self.note.is_some() && items(&fresh["actions"]).contains(&json!("inspect_run"));
-        if active {
-            let target = &fresh["target"];
-            let board = client
-                .work(
-                    target["project"].as_str().ok_or(STALE)?,
-                    json!({"action":"list"}),
-                )
-                .await?;
-            if let Ok(rows) = destination::checks(&board, target) {
-                if self.refresh_check(&rows).is_ok() {
-                    self.detail = fresh;
-                    return Ok(());
-                }
-            }
+        let board = match fresh["target"]["project"].as_str() {
+            Some(project) if active => client.work(project, json!({"action":"list"})).await.ok(),
+            _ => None,
+        };
+        self.replace_checked_detail(fresh, board.as_ref());
+    }
+
+    fn replace_checked_detail(&mut self, fresh: Value, board: Option<&Value>) {
+        // Always commit the fresh home response, even if project access
+        // disappeared between the two reads. No stale evidence may survive.
+        let live = board.and_then(|b| destination::checks(b, &fresh["target"]).ok());
+        if live.is_some_and(|rows| self.refresh_check(&rows).is_ok()) {
+            let notice = self.notice()["notice_id"].clone();
+            let selected = request(self.pending());
+            self.detail = fresh;
+            self.restore_selection(&notice, &selected);
+            self.painted = false;
+        } else {
+            self.install_detail(fresh, "detail");
         }
-        self.install_detail(fresh, "detail");
-        Ok(())
     }
 
     pub(super) fn refresh_check(&mut self, live: &[Value]) -> Result<()> {
@@ -315,6 +314,39 @@ mod tests {
         ));
         app.invalidate_views(None);
         assert!(app.personal.tray.is_none());
+    }
+
+    #[test]
+    fn tray_stale_check_reselects_the_notice_and_erases_project_data_on_read_failure() {
+        let target =
+            json!({"project":opaque(),"instance":opaque(),"order_id":opaque(),"order_version":4});
+        let board = json!({"project":target["project"],"instance":target["instance"],"enabled":true,
+            "status":"active","version":8,"orders":[{"id":target["order_id"],"version":4,
+            "state":"WAITING","reconciliation":opaque()}]});
+        let history = opaque();
+        let notice = json!({"kind":"manager_attention","notice_id":opaque(),
+            "assignment_ref":opaque(),"operation_id":opaque(),"revision":3});
+        let mut detail = json!({"assignment_ref":notice["assignment_ref"],"operation_id":notice["operation_id"],
+            "revision":3,"target":target,"alert":notice,"actions":["inspect_run"],
+            "notices":{"items":[{"notice_id":history}]}});
+        let mut t = Tray {
+            detail: detail.clone(),
+            notice_index: 1,
+            painted: true,
+            checks: destination::checks(&board, &target).unwrap(),
+            note: Some(Editor::default()),
+            confirm: Some(json!({})),
+            ..Default::default()
+        };
+        detail["alert"] = Value::Null;
+        t.replace_checked_detail(detail.clone(), Some(&board));
+        assert_eq!(t.notice()["notice_id"], history);
+        assert!(t.note.is_some() && t.confirm.is_none() && !t.painted);
+        t.confirm = Some(json!({}));
+        detail["execution"] = json!({"phase":opaque()});
+        t.replace_checked_detail(detail.clone(), None);
+        assert_eq!(t.detail, detail);
+        assert!(t.checks.is_empty() && t.confirm.is_none() && t.note.is_none());
     }
 
     #[test]

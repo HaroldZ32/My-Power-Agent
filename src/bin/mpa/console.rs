@@ -1333,11 +1333,11 @@ async fn session(
         // Navigation can restore a saved App without a new work event.
         // Keep the session's watch authoritative, including an empty inbox.
         app.personal.ready = reviews.borrow_and_update().clone();
+        let before_resume = app.focus();
         app.expire_personal_view();
         if let Err(error) = app.pump_outbox(jobs) {
             app.notice = error;
         }
-        let before_resume = app.focus();
         app.resume_tray().await;
         if before_resume != app.focus() {
             discard_prepaint_input(app, &mut pending)?;

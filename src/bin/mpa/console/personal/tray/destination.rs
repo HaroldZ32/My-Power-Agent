@@ -38,6 +38,17 @@ pub(super) fn checks(board: &Value, target: &Value) -> Result<Vec<Value>> {
 }
 
 impl Tray {
+    // The home receipt alone does not keep an expanded project view
+    // authorized. Leave only the receipt on a failed/aborted second read.
+    fn project_fallback(&self, live: Option<&[Value]>) -> Self {
+        let mut next = self.clone();
+        if self.note.is_some() && live.is_some_and(|rows| next.refresh_check(rows).is_ok()) {
+            return next;
+        }
+        next.install_detail(self.detail.clone(), "detail");
+        next
+    }
+
     pub(super) fn result_text(&self, board: &Value) -> Result<String> {
         let target = &self.detail["target"];
         if !self.has_result() || !checks(board, target)?.is_empty() {
@@ -124,6 +135,9 @@ impl App {
             self.notice = tr("Returned to chat · no change", "已返回对话，交办未变更").into();
             return Ok(true);
         }
+        if tray.result.is_some() || !tray.checks.is_empty() {
+            self.personal.tray = Some(tray.project_fallback(None));
+        }
         let project = target["project"].as_str().ok_or(STALE)?;
         let board = client.work(project, json!({"action":"list"})).await?;
         if command == "result"
@@ -142,6 +156,9 @@ impl App {
             }
         }
         let live = checks(&board, target)?;
+        if tray.note.is_some() {
+            self.personal.tray = Some(tray.project_fallback(Some(&live)));
+        }
         if command == "preview" {
             tray.prepare_check(&live)?;
             return Ok(false);
@@ -301,6 +318,15 @@ mod tests {
         tray.prepare_check(&live).unwrap();
         assert_eq!(tray.confirm.as_ref().unwrap()["version"], 42);
         let prior = tray.confirm.take().unwrap();
+        let allowed = tray.project_fallback(Some(&live));
+        assert!(allowed.note.is_some() && allowed.confirm.is_none());
+        for fallback in [
+            tray.project_fallback(None),
+            tray.project_fallback(Some(&[])),
+        ] {
+            assert!(fallback.note.is_none() && fallback.checks.is_empty());
+            assert_eq!(fallback.detail, tray.detail);
+        }
         tray.prepare_check(&checks(&changed, &t).unwrap()).unwrap();
         let req = tray.confirm.unwrap();
         assert_ne!(req["request_id"], prior["request_id"]);
@@ -335,6 +361,44 @@ mod tests {
         assert!(app.home_actions().is_none());
         assert!(app.key(KeyCode::F(7).into()).is_none());
         assert!(app.personal.tray.is_none());
+    }
+
+    #[test]
+    fn tray_back_keeps_the_detail_and_anchor_until_the_list_arrives() {
+        let mut app = home();
+        let row = detail(&target());
+        app.personal.tray = Some(Tray {
+            page: json!({"items":[detail(&target())]}),
+            detail: row.clone(),
+            ..Default::default()
+        });
+        let focus = app.focus();
+        let (_, command) = app.key(KeyCode::Esc.into()).unwrap();
+        assert_eq!(command, "reload");
+        assert!(focus == app.focus());
+        let t = app.personal.tray.as_mut().unwrap();
+        assert_eq!(t.chosen(), &row);
+        t.page = json!({"items":[row]});
+        t.reset_detail();
+        assert!(focus != app.focus());
+    }
+
+    #[test]
+    fn tray_lease_expiry_changes_the_input_focus_before_the_next_draw() {
+        let mut app = home();
+        app.personal.tray = Some(Tray {
+            detail: detail(&target()),
+            ..Default::default()
+        });
+        let focus = app.focus();
+        app.personal.cursor.deadline = Some(1);
+        app.expire_personal_view();
+        assert!(app.focus() != focus);
+        assert!(app
+            .personal
+            .tray
+            .as_ref()
+            .is_none_or(|t| t.detail.is_null()));
     }
 
     #[test]
