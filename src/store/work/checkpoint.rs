@@ -3,8 +3,14 @@
 use super::*;
 use crate::snapshot::Snapshot;
 use crate::store::dispatch::{self, Observation};
+mod resume;
+pub(super) use resume::{candidate, prepared, release_restored, sending};
 
 pub(super) fn eligible(db: &Connection, run: &str, actor: &str) -> Result<Value> {
+    bound(db, run, actor, "prepared")
+}
+
+fn bound(db: &Connection, run: &str, actor: &str, phase: &str) -> Result<Value> {
     // Writer 63 would recover an unfinished operation without requiring
     // the authenticated interaction receipt. Check the committed fence
     // inside both the reservation and the publication transactions.
@@ -45,7 +51,7 @@ pub(super) fn eligible(db: &Connection, run: &str, actor: &str) -> Result<Value>
             id
         ])?;
     if !current
-        || row["phase"] != "prepared"
+        || row["phase"] != phase
         || claim["uid"] != uid
         || claim["order_id"] != id
         || claim["order_version"] != o.version

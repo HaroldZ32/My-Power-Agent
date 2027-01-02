@@ -134,7 +134,7 @@ pub(super) fn observe(db: &Connection, run: &str, signal: AttemptUpdate) -> Resu
          JOIN person_profiles p ON p.agent=a.owner AND p.identity=a.identity
          WHERE a.run=? AND a.ended_ms IS NULL AND (a.waiting_for IS NULL OR a.waiting_for='active_command')", [run],|r|Ok((r.get(0)?,r.get(1)?))
     ).optional()?.ok_or_else(||Error::Conflict("stale_order_attempt".into()))?;
-    let (project, _, _, _) = interaction::assignment(&tx, run, &actor)?;
+    let (project, _, _, claim) = interaction::assignment(&tx, run, &actor)?;
     let connected = matches!(signal, AttemptUpdate::Connected(_));
     let mut response = Value::Null;
     let mut command_review = false;
@@ -154,6 +154,7 @@ pub(super) fn observe(db: &Connection, run: &str, signal: AttemptUpdate) -> Resu
                 &tx,
                 run,
                 if matches!(signal, AttemptUpdate::Sending(_)) {
+                    checkpoint::sending(&tx,run,&claim)?;
                     Observation::Sending
                 } else {
                     Observation::Connected

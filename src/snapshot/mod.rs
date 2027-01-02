@@ -145,7 +145,12 @@ pub(crate) fn resolution(row: &Value, step: usize) -> Option<&Value> {
 pub(crate) enum RunOp {
     Inspect,
     Unavailable,
-    Prepared(String),
+    Resume,
+    Prepared {
+        identity: String,
+        candidate: Value,
+        restored: bool,
+    },
     Seal(Value),
     Attach {
         output: String,
