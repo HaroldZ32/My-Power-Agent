@@ -1006,6 +1006,20 @@ impl ControlPlaneHandle {
         .await
     }
 
+    pub(crate) async fn joint_authorization(
+        &self,
+        project: &str,
+        request: &Value,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::Work(
+            crate::store::WorkCommand::JointAuthorization {
+                project: project.into(),
+                request: request.clone(),
+            },
+        ))
+        .await
+    }
+
     pub async fn work(&self, command: crate::store::WorkCommand) -> Result<Value, ControlError> {
         use crate::store::WorkCommand;
         if let WorkCommand::User { project, request } = &command {

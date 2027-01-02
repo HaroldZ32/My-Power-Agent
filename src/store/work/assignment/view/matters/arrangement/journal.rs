@@ -2,6 +2,7 @@
 //! of access. Every read, including a replay, resolves all original members.
 use super::*;
 mod changes;
+pub(in crate::store::work) mod joint;
 mod readiness;
 
 const INVALID: &str = "invalid_arrangement";
