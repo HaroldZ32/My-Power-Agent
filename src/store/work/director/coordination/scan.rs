@@ -68,8 +68,9 @@ impl Scan {
         p: &ProjectRecord,
         uid: &str,
         profiles: &secretary::OverviewPeople,
+        installed: Option<&[&str]>,
     ) -> Result<()> {
-        let b = Board::load(db, p)?;
+        let b = Board::load_with_hosts(db, p, installed)?;
         let open: BTreeSet<_> = b
             .orders
             .iter()
@@ -151,21 +152,21 @@ impl Scan {
     }
 }
 
-pub(super) fn snapshot(db: &Connection, m: &Value) -> Result<Value> {
+pub(super) fn snapshot(db: &Connection, m: &Value, installed: Option<&[&str]>) -> Result<Value> {
     let policy = &m["policy"];
     if !m["agent"].is_string() || !director::authority::in_term(policy, now_ms()) {
         return Ok(
             json!({"status":"user","epoch":m["epoch"],"projects":[],"loads":[],"conflicts":[],"issues":[],"next":"user_or_leader"}),
         );
     }
-    collect(db, m, &policy["projects"])
+    collect(db, m, &policy["projects"], installed)
 }
 
 // Called only for an explicit operator read or an owner decision. This list
 // is never used to broaden an appointed manager's scope or contact policy.
 pub(super) fn owner(db: &Connection, m: &Value) -> Result<Value> {
     let projects = director::organization_projects(db)?;
-    let mut page = collect(db, m, &projects)?;
+    let mut page = collect(db, m, &projects, None)?;
     let manager = m["agent"].is_string() && director::authority::in_term(&m["policy"], now_ms());
     if !manager {
         page["status"] = json!("user");
@@ -187,7 +188,12 @@ pub(super) fn owner(db: &Connection, m: &Value) -> Result<Value> {
     Ok(page)
 }
 
-fn collect(db: &Connection, m: &Value, projects: &Value) -> Result<Value> {
+fn collect(
+    db: &Connection,
+    m: &Value,
+    projects: &Value,
+    installed: Option<&[&str]>,
+) -> Result<Value> {
     let policy = &m["policy"];
     let mut scan = Scan::default();
     let profiles = secretary::overview_people(db)?;
@@ -198,7 +204,7 @@ fn collect(db: &Connection, m: &Value, projects: &Value) -> Result<Value> {
         if p.status == "aborted" || knowledge::uid(db, project)? != *uid {
             continue;
         }
-        scan.project(db, &p, field(projects, project)?, &profiles)?;
+        scan.project(db, &p, field(projects, project)?, &profiles, installed)?;
     }
     let mut conflicts = vec![];
     for (agent, demands) in &scan.demand {

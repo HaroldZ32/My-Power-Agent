@@ -766,7 +766,13 @@ impl App {
             Operation::Evidence => return self.view_evidence(&client, value).await,
             Operation::Decisions => return self.project_decisions(&client, value).await,
             Operation::AnswerOrder => return self.open_order_answer(&client, value).await,
-            Operation::Ready => return self.review_ready(&client, value).await,
+            Operation::Ready => {
+                // The assignment tray also calls review_ready. Only F6 and
+                // its project/order menu choices use this return shortcut.
+                self.review_ready(&client, value).await?;
+                self.remember_text_home();
+                return Ok(());
+            }
             Operation::Tray => return self.tray_action(&client, value).await,
             Operation::TryReady => return self.try_handoff(&client, value).await,
             Operation::AcceptReady | Operation::PrepareLocal | Operation::DeliverLocal => {

@@ -23,6 +23,8 @@ struct Turn {
 pub(super) struct Sample {
     at_ms: i64,
     heads: Vec<Head>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    move_once: Option<Head>,
     active: Option<Vec<String>>,
 }
 
@@ -43,7 +45,7 @@ struct Head {
 
 // Same opaque join key as tests/e2e/attempt_usage.py. No run capability,
 // conversation, model config or raw credential-source ID in the export.
-fn attempt(run: &str) -> String {
+pub(super) fn attempt(run: &str) -> String {
     sha256_hex(&format!("order_attempt:{run}"))[..32].to_owned()
 }
 
@@ -52,6 +54,7 @@ impl Sample {
         Self {
             at_ms: now_ms(),
             heads: Vec::new(),
+            move_once: None,
             active: None,
         }
     }
@@ -65,9 +68,39 @@ impl Sample {
         o: &Order,
         rank: (i64, i64),
     ) {
-        if self.heads.len() > LIMIT {
-            return;
+        if self.heads.len() <= LIMIT {
+            self.heads.push(Head::capture(db, uid, p, b, o, rank));
         }
+    }
+
+    pub(super) fn move_once(
+        &mut self,
+        db: &Connection,
+        uid: &str,
+        p: &ProjectRecord,
+        b: &Board,
+        o: &Order,
+        rank: (i64, i64),
+    ) {
+        self.move_once = Some(Head::capture(db, uid, p, b, o, rank));
+    }
+
+    pub(super) fn observe_load(&mut self, db: &Connection) {
+        // Unattributed activity (including chats or interrupted attempts)
+        // cannot be presumed to have independent capacity.
+        self.active = active(db).ok().flatten();
+    }
+}
+
+impl Head {
+    fn capture(
+        db: &Connection,
+        uid: &str,
+        p: &ProjectRecord,
+        b: &Board,
+        o: &Order,
+        rank: (i64, i64),
+    ) -> Self {
         let seat = b.seats.get(&o.owner);
         let key = sha256_hex(
             &json!([
@@ -102,7 +135,7 @@ impl Sample {
                 reasons == [blocker.as_str()] || reasons == [blocker.as_str(), snapshot.as_str()]
             })
             .count();
-        self.heads.push(Head {
+        Self {
             key,
             instance: uid.into(),
             project: p.name.clone(),
@@ -128,13 +161,7 @@ impl Sample {
                         |r| r.get::<_, bool>(0),
                     )
                     .unwrap_or(true),
-        });
-    }
-
-    pub(super) fn observe_load(&mut self, db: &Connection) {
-        // Unattributed activity (including chats or interrupted attempts)
-        // cannot be presumed to have independent capacity.
-        self.active = active(db).ok().flatten();
+        }
     }
 }
 
@@ -169,6 +196,7 @@ impl History {
         let Some(actual) = sample
             .heads
             .iter()
+            .chain(sample.move_once.iter())
             .find(|h| h.project == project && h.order == order)
             .filter(|_| sample.heads.len() <= LIMIT)
         else {

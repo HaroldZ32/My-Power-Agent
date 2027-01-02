@@ -57,6 +57,8 @@ impl Tray {
             row["revision"],
             row["operation_id"],
             row["state"],
+            row["reason"],
+            row["actions"],
             target["project"],
             target["instance"],
             target["order_id"],
@@ -149,6 +151,27 @@ impl Tray {
     }
     pub fn pending(&self) -> &Value {
         &self.detail["pending"][self.request_index]
+    }
+    // The server decides whether this revision can still be corrected.
+    // Display its reference locally only. Opening chat never submits an edit.
+    pub fn revisable_brief(&self) -> Option<(&str, u64)> {
+        let row = &self.detail;
+        if row["state"] != "blocked"
+            || !matches!(
+                row["reason"].as_str(),
+                Some("invalid_write_scope" | "assignment_outcome_too_long")
+            )
+            || !items(&row["actions"]).iter().any(|a| a == "revise")
+            || row["target"].is_object()
+            || row["execution"].is_object()
+            || !items(&row["pending"]).is_empty()
+        {
+            return None;
+        }
+        Some((
+            row["assignment_ref"].as_str().filter(|id| !id.is_empty())?,
+            row["revision"].as_u64().filter(|v| *v > 0)?,
+        ))
     }
     pub fn paste(&mut self, value: &str) {
         if let Some(note) = self.note.as_mut().filter(|_| self.confirm.is_none()) {
@@ -587,6 +610,7 @@ impl Tray {
             "operation_id",
             "target",
             "state",
+            "reason",
             "actions",
             "pending",
             "execution",

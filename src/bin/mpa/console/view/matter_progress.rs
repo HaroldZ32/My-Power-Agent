@@ -316,6 +316,14 @@ pub(super) fn reason(code: &str) -> &str {
             "配队前需另行启用此项目看板。",
         ),
         "creation_stopped" => tr("Project creation stopped.", "建项已停止。"),
+        "invalid_write_scope" => tr(
+            "Check the file scope. A text reply needs no file changes. For edits, specify which project files or folders may change and which to exclude.",
+            "请核对文件写入范围。只需文字答复时，无需写文件。需要修改文件时，请确认项目内允许改动或需要排除的文件和目录。",
+        ),
+        "assignment_outcome_too_long" => tr(
+            "The goal and constraints together exceed 4096 UTF-8 bytes. Shorten the wording while keeping every requirement.",
+            "目标和约束合并后超过了 4096 个 UTF-8 字节。请精简措辞，保留全部要求和限制。",
+        ),
         "manager_offline" => tr(
             "Manager offline. The reservation remains queued.",
             "总经理离线，原预约保留。",

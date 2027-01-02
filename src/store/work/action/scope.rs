@@ -131,6 +131,18 @@ impl WriteScope {
         self.check_work_kind(kind)
     }
 
+    // Only rule out intrinsically empty scopes before a team is appointed.
+    // This check yields no grant. Resolve against both real grants at issue.
+    pub(in crate::store::work) fn check_possible_change(&self) -> Result<()> {
+        if self.allow.is_empty() {
+            if includes(&self.exclude, ".") {
+                return conflict("empty_write_scope");
+            }
+            return Ok(());
+        }
+        subtract(&mut self.allow.clone(), &self.exclude)
+    }
+
     pub(in crate::store::work) fn check_work_kind(&self, kind: WorkKind) -> Result<()> {
         if kind == WorkKind::ReadOnly && !self.allow.is_empty() {
             return invalid("read_only_goal_has_writes");
