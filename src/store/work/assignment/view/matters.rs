@@ -2,6 +2,7 @@
 //! recheck the original session. No model directory calls this projection.
 use super::*;
 use std::collections::BTreeMap;
+mod arrangement;
 
 const SELECT: &str = "SELECT a.id,a.item,a.created_ms,a.origin_turn
     FROM assignments a JOIN assignment_revisions v ON v.assignment_id=a.id AND v.revision=a.revision
@@ -78,14 +79,15 @@ fn project_row(
     row: &rusqlite::Row<'_>,
     cache: &mut execution::Page,
     alerts: &BTreeMap<String, Value>,
+    for_preview: bool,
 ) -> Result<Option<Value>> {
     let r = facts::load(db, &row.get::<_, String>(0)?)?;
     if !r.visible(db, audience)? {
         return Ok(None);
     }
     // A goal-only receipt may remain in private history even after a
-    // project ends. Only present issued work with a live destination.
-    if r.order.is_some()
+    // project ends. Both issued work and a preview require a live destination.
+    if (for_preview || r.order.is_some())
         && !db
             .prepare(
                 "SELECT 1 FROM project_instances i JOIN projects p ON p.name=i.project
@@ -94,6 +96,9 @@ fn project_row(
             .exists(params![r.project, r.uid])?
     {
         return Ok(None);
+    }
+    if for_preview {
+        arrangement::check_binding(db, &r)?;
     }
     let (base, next) = project_with_step(db, &r, Projection::Matter)?;
     if base["authorized"] != true {
@@ -239,7 +244,7 @@ fn list(db: &Connection, audience: &str, req: &Value) -> Result<Value> {
     let mut q = db.prepare(&format!("{SELECT} ORDER BY a.seq DESC"))?;
     let mut rows = q.query([audience])?;
     while let Some(row) = rows.next()? {
-        let Some(item) = project_row(db, audience, row, &mut cache, &alerts)? else {
+        let Some(item) = project_row(db, audience, row, &mut cache, &alerts, false)? else {
             continue;
         };
         let group = field(&item, "lane")?;
@@ -313,6 +318,23 @@ fn history(db: &Connection, item: &Value, before: Option<i64>) -> Result<Value> 
     Ok(json!({"revisions":revisions,"before":cursor,"recent_events":milestones}))
 }
 
+fn one(
+    db: &Connection,
+    audience: &str,
+    id: &str,
+    cache: &mut execution::Page,
+    for_preview: bool,
+) -> Result<Value> {
+    let mut q = db.prepare(&format!("{SELECT} AND a.id=?2"))?;
+    let mut rows = q.query(params![audience, id])?;
+    let Some(row) = rows.next()? else {
+        return not_found("matter_not_found");
+    };
+    let alerts = alert_index(db, audience, Some(id))?;
+    project_row(db, audience, row, cache, &alerts, for_preview)?
+        .ok_or_else(|| Error::NotFound("matter_not_found".into()))
+}
+
 pub(in crate::store::work) fn request(
     db: &Connection,
     audience: &str,
@@ -330,23 +352,20 @@ pub(in crate::store::work) fn request(
             "revision",
             "before",
             "notice_after",
+            "arrangement_preview",
         ],
     )?;
-    let mut q = db.prepare(&format!("{SELECT} AND a.id=?2"))?;
     let id = field(req, "assignment_ref")?;
     field(req, "operation_id")?;
     if req["revision"].as_i64().is_none_or(|n| n < 1) {
         return invalid("invalid_assignment_reference");
     }
-    let mut rows = q.query(params![audience, id])?;
-    let Some(row) = rows.next()? else {
-        return not_found("matter_not_found");
-    };
-    let alerts = alert_index(db, audience, Some(id))?;
-    let Some(mut item) = project_row(db, audience, row, &mut execution::Page::default(), &alerts)?
-    else {
-        return not_found("matter_not_found");
-    };
+    let preview = req
+        .get("arrangement_preview")
+        .map(|spec| arrangement::Preview::parse(req, spec))
+        .transpose()?;
+    let mut cache = execution::Page::default();
+    let mut item = one(db, audience, id, &mut cache, preview.is_some())?;
     if item["revision"] != req["revision"] || item["operation_id"] != req["operation_id"] {
         return conflict("stale_matter");
     }
@@ -360,6 +379,9 @@ pub(in crate::store::work) fn request(
     } else {
         None
     };
+    if let Some(preview) = preview {
+        item["arrangement_preview"] = preview.resolve(db, audience, &item, &mut cache)?;
+    }
     item["history"] = history(db, &item, before)?;
     let after = optional(req, "notice_after")?.unwrap_or_default();
     item["notices"] = inbox::scoped(db, audience, &after, false, Some(id))?;
