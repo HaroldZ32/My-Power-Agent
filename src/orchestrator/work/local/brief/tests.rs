@@ -404,6 +404,26 @@ fn planning_instructions_require_an_explicit_live_grant() {
 }
 
 #[test]
+fn meeting_handoff_follows_archived_decisions_and_ignores_prose() {
+    for mut job in [claim(), review()] {
+        let ordinary = leader_guidance(&job["order"]);
+        assert!(!ordinary.contains(MEETING_HANDOFF));
+        job["order"]["decisions"] = json!([]);
+        assert_eq!(leader_guidance(&job["order"]), ordinary);
+
+        // Archiving clears meeting_first. A decision still needs the full briefing.
+        job["order"]["decisions"] = json!([{"meeting_id":"m","minutes":1,"decided_by":"lead"}]);
+        assert!(snapshot(&job).is_none());
+        let guidance = leader_guidance(&job["order"]);
+        assert_eq!(guidance.matches(MEETING_HANDOFF).count(), 1);
+        for field in ["conclusion", "conditions"] {
+            job["order"]["decisions"][0][field] = json!(crate::store::mint_random_hex(10).unwrap());
+        }
+        assert_eq!(leader_guidance(&job["order"]), guidance);
+    }
+}
+
+#[test]
 fn parallel_review_keeps_full_guidance_for_all_inputs() {
     let mut job = review();
     job["order"].as_object_mut().unwrap().remove("planning");
