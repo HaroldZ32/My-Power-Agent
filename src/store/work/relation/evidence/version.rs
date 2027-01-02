@@ -46,6 +46,45 @@ fn fields(kind: &str, requested: &Value) -> Result<BTreeSet<String>> {
     Ok(selected)
 }
 
+// Both the grant and the local readiness view must inspect the very
+// same current frozen inputs. The composition never leaves this module.
+pub(super) fn candidate(
+    db: &Connection,
+    provider: &str,
+    b: &Board,
+    o: &Order,
+) -> Result<(String, String, Value)> {
+    let group = o.integration.as_ref().ok_or_else(unavailable)?;
+    if o.parent.is_some()
+        || !o.owner_verified
+        || !b.leader(&o.owner)
+        || o.planning
+        || o.hold
+        || o.approval
+        || !matches!(
+            o.state.as_str(),
+            "READY" | "WAITING" | "RUNNING" | "SUBMITTED"
+        )
+        || b.dispatch.reason(o).is_some()
+        || !o.issues.is_empty()
+        || group["kind"] != "goal"
+        || group["state"] != "ready"
+        || o.dispatch_scope.as_ref().is_some_and(|s| s.local_only)
+        || promotion::head(db, provider)?["local_only"] == true
+    {
+        return Err(unavailable());
+    }
+    composition::check_input(db, provider, b, o)?;
+    let snapshot = snapshots::record(db, provider, field(group, "snapshot_id")?)?;
+    if snapshot.purpose != "integration" || snapshot.source.evidence["composition"] != group["id"] {
+        return Err(unavailable());
+    }
+    // Pin the frozen inputs and resolution choices even if two selections
+    // happen to produce the same tree. Only digest is ever projected.
+    let composition = composition::inspect(db, provider, field(group, "id")?)?;
+    Ok((snapshot.id, snapshot.root, composition))
+}
+
 impl Grant {
     fn material(&self, db: &Connection, b: &Board) -> Result<Value> {
         if self.kind == "supported" {
@@ -56,39 +95,14 @@ impl Grant {
             return Ok(release);
         }
         let o = &b.orders[b.index(&self.source)?];
-        let group = o.integration.as_ref().ok_or_else(unavailable)?;
-        if o.parent.is_some()
-            || !o.owner_verified
-            || !b.leader(&o.owner)
-            || o.planning
-            || o.hold
-            || o.approval
-            || o.version != self.revision as u64
-            || !matches!(
-                o.state.as_str(),
-                "READY" | "WAITING" | "RUNNING" | "SUBMITTED"
-            )
-            || b.dispatch.reason(o).is_some()
-            || !o.issues.is_empty()
-            || group["kind"] != "goal"
-            || group["state"] != "ready"
-            || o.dispatch_scope.as_ref().is_some_and(|s| s.local_only)
-            || promotion::head(db, &self.provider)?["local_only"] == true
-        {
+        if o.version != self.revision as u64 {
             return Err(unavailable());
         }
-        composition::check_input(db, &self.provider, b, o)?;
-        let snapshot = snapshots::record(db, &self.provider, field(group, "snapshot_id")?)?;
-        if snapshot.purpose != "integration"
-            || snapshot.source.evidence["composition"] != group["id"]
-            || self.input.as_deref() != Some(snapshot.root.as_str())
-        {
+        let (id, root, composition) = candidate(db, &self.provider, b, o)?;
+        if self.input.as_deref() != Some(root.as_str()) {
             return Err(unavailable());
         }
-        // Pin the frozen inputs and resolution choices even if two selections
-        // happen to produce the same tree. Only digest is ever projected.
-        let composition = composition::inspect(db, &self.provider, field(group, "id")?)?;
-        Ok(json!({"snapshot_id":snapshot.id,"digest":snapshot.root,
+        Ok(json!({"snapshot_id":id,"digest":root,
             "inputs":sha256_hex(&json!([composition["plan"],composition["resolutions"]]).to_string())}))
     }
 

@@ -3,6 +3,7 @@
 use super::*;
 use adoption::unavailable;
 mod binding;
+pub(in crate::store::work) mod joint;
 mod version;
 
 const INVALID: &str = "invalid_version_evidence";

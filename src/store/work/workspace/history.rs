@@ -19,6 +19,10 @@ pub(in crate::store::work) struct Assignment {
 }
 
 impl Assignment {
+    pub(in crate::store::work) fn contributors(&self) -> &BTreeSet<String> {
+        &self.participants
+    }
+
     pub(in crate::store::work) fn rebind(&mut self) {
         self.owner.clear();
     }

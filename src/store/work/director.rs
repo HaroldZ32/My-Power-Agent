@@ -562,6 +562,15 @@ impl Store {
                 return invalid("device_not_authorized");
             }
         }
+        if action == "coordination.replay" {
+            if generated.is_some() || req != &json!({"action":"coordination.replay"}) {
+                return invalid("invalid_coordination_action");
+            }
+            let Some(history) = &self.schedule_replay else {
+                return invalid("schedule_replay_disabled");
+            };
+            return Ok(ControlOutcome::plain(history.page(&tx)?));
+        }
         let m = appointment(&tx)?;
         if let Some(gen) = generated
             .as_mut()
@@ -712,7 +721,9 @@ impl Store {
                 let (board, view) = if device.is_some() {
                     (proposal_board(&tx, &p, &b)?, HistoryView::ProposalDevice)
                 } else {
-                    (b.user_view(&tx, &p, true)?, HistoryView::Admin)
+                    let mut board = b.user_view(&tx, &p, true)?;
+                    text_acceptance::annotate(&tx, &p, &b, &mut board)?;
+                    (board, HistoryView::Admin)
                 };
                 ControlOutcome::plain(
                     json!({"board":board,"reviews":knowledge::review_queue(&tx,&p,&b,"0")?,"reports":reports,"questions":pending,"history":history(&tx,project,req,view)?,

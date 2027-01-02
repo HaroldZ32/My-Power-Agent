@@ -37,6 +37,7 @@ mod history;
 mod promotion;
 mod protocol;
 mod questions;
+pub(super) mod replay;
 mod resident;
 mod retries;
 mod revision;
@@ -59,6 +60,7 @@ pub(super) use knowledge::flush_index;
 mod relation;
 mod runs;
 mod scope;
+mod text_acceptance;
 pub(super) use runs::initialize_runs;
 mod secretary;
 pub(in crate::store) mod shortages;
@@ -1336,6 +1338,16 @@ impl Board {
     }
 
     fn apply(&mut self, p: &ProjectRecord, actor: &str, r: &Value) -> Result<Value> {
+        self.apply_reviewed(p, actor, r, None)
+    }
+
+    fn apply_reviewed(
+        &mut self,
+        p: &ProjectRecord,
+        actor: &str,
+        r: &Value,
+        text: Option<text_acceptance::Review>,
+    ) -> Result<Value> {
         let op = field(r, "action")?;
         let user = actor == "0";
         if p.status != "active" && !(op == "leave" && user && p.status == "aborted") {
@@ -1667,7 +1679,11 @@ impl Board {
                 if user {
                     wake = o.parent.clone();
                 }
-                o.note = field(r, "note")?.into();
+                o.note = if op == "accept" && text.is_some() {
+                    String::new()
+                } else {
+                    field(r, "note")?.into()
+                };
                 o.state = if op == "accept" { "ACCEPTED" } else { "READY" }.into();
             }
             "retry" if manager && o.state == "FAILED" => o.state = "READY".into(),
@@ -2379,6 +2395,12 @@ impl Store {
             history::decide(tx, &p, &mut b, req)?
         } else if action == "cancel.batch" {
             b.cancel_batch(tx, &p, actor, req)?
+        } else if action == "accept" && req.get("text_acceptance").is_some() {
+            let review = text_acceptance::check(tx, &p, &b, actor, req)?;
+            let mut receipt = b.apply_reviewed(&p, actor, req, Some(review))?;
+            receipt["state"] = json!(b.orders[b.index(field(req, "id")?)?].state);
+            receipt["text_acceptance"] = req["text_acceptance"].clone();
+            receipt
         } else {
             b.apply(&p, actor, req)?
         };
@@ -2476,6 +2498,7 @@ impl Store {
         let mut selected = None;
         let mut meeting = None;
         let mut best = (i64::MAX, i64::MAX);
+        let mut sample = self.schedule_replay.as_ref().map(|_| replay::Sample::new());
         {
             let mut stmt = tx.prepare(
                 "SELECT work_boards.project FROM work_boards JOIN projects ON name=work_boards.project
@@ -2532,6 +2555,9 @@ impl Store {
                     // On that exact tie alternate ordinary work and attendance,
                     // so a Leader can finish an independent order mid-round.
                     let rank = rank_for(last);
+                    if let Some(frame) = &mut sample {
+                        frame.head(&tx, &uid, &p, &board, o, rank);
+                    }
                     let ordinary_turn = meeting.is_some() && rank == best && last > 0
                         && tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM work_runs w JOIN meeting_runs m ON m.run=w.id WHERE w.rowid=?)",
@@ -2624,6 +2650,9 @@ impl Store {
         };
         // The verified input and runtime become known during claim. On
         // exhaustion discard every provisional effect, including any pins.
+        if let Some(frame) = &mut sample {
+            frame.observe_load(&tx);
+        }
         tx.execute_batch("SAVEPOINT prepare_attempt")?;
         let o = &mut b.orders[idx];
         if resuming {
@@ -2730,6 +2759,9 @@ impl Store {
         )?;
         b.save(&tx, &p.name)?;
         tx.commit()?;
+        if let (Some(history), Some(sample)) = (&mut self.schedule_replay, sample) {
+            history.record(sample, &p.name, &b.orders[idx].id, &run);
+        }
         Ok(ControlOutcome::plain(result))
     }
 
