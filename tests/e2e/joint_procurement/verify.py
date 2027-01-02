@@ -1,18 +1,22 @@
 """W21 offline evidence checker. No model calls, daemon, Git or supplier access."""
 import argparse
+from contextlib import contextmanager
 import csv
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
+import stat
 import tempfile
 
 
 # Frozen separately from the writer. Prices are per supplier, in CNY cents after conversion.
 SOURCE = "11d5a58baeac295f40e97e253861c088d16bb89168647e3c8fe227f7c6154964"
 EXPECTED = {"A": 281618, "B": 274782, "C": 291205}
+MAX_BYTES = 65536
 # Only the three original fault injections can establish a repair baseline.
 FAULTS = {
     "49ba8ac3b02fa8fe09583e86265b8c096d22172a88d7f5ae38725a88e5e74dfb": "currency",
@@ -36,20 +40,40 @@ def require(ok, code):
         raise InvalidArtifact(code)
 
 
-def snapshot(root, groups):
-    """Read each bounded file once. Never open a path supplied inside a document."""
+@contextmanager
+def opened(name, parent=None, *, directory=False):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(name, flags | (os.O_DIRECTORY if directory else 0), dir_fd=parent)
+    except OSError:
+        raise InvalidArtifact("case_layout" if directory else "regular_file_required") from None
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def snapshot_at(base, groups):
+    """Read only fixed names, checking the actual opened files before reading."""
     result = {}
-    require(not root.is_symlink() and {e.name for e in root.iterdir()} == set(groups), "case_layout")
+    require(set(os.listdir(base)) == set(groups), "case_layout")
     for group in groups:
-        folder = root / group
-        require(not folder.is_symlink() and {e.name for e in folder.iterdir()} == FILES[group], group)
-        for name in FILES[group]:
-            path = folder / name
-            require(not path.is_symlink() and path.is_file(), "regular_file_required")
-            info = path.stat()
-            require(info.st_nlink == 1 and info.st_size <= 65536, "unsafe_file")
-            result[f"{group}/{name}"] = path.read_bytes()
+        with opened(group, base, directory=True) as folder:
+            require(set(os.listdir(folder)) == FILES[group], group)
+            for name in FILES[group]:
+                with opened(name, folder) as fd:
+                    info = os.fstat(fd)
+                    require(stat.S_ISREG(info.st_mode), "regular_file_required")
+                    require(info.st_nlink == 1 and info.st_size <= MAX_BYTES, "unsafe_file")
+                    body = os.read(fd, MAX_BYTES + 1)
+                    require(len(body) == info.st_size, "unsafe_file")
+                    result[f"{group}/{name}"] = body
     return result
+
+
+def snapshot(root, groups):
+    with opened(root, directory=True) as base:
+        return snapshot_at(base, groups)
 
 
 def hashes(data):
@@ -64,15 +88,23 @@ def table(blob):
     return list(csv.reader(io.StringIO(blob.decode("utf-8"), newline=""), strict=True))
 
 
+def rows_of(path, blob):
+    # Decode after splitting so Markdown and repair count the same physical lines.
+    if path.endswith(".csv"):
+        return table(blob)
+    return [line.decode("utf-8") for line in blob.splitlines()]
+
+
 def rounded(value):
     return value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
 def calculate(data):
     policy = json.loads(data["source/purchase.json"])
+    as_of = date.fromisoformat(policy["as_of"])
     offers = [json.loads(data[f"source/{k}.json"]) for k in EXPECTED]
     for q in offers:
-        require(date.fromisoformat(q["from"]) <= date(2026, 11, 10) <= date.fromisoformat(q["through"]),
+        require(date.fromisoformat(q["from"]) <= as_of <= date.fromisoformat(q["through"]),
                 "quote_out_of_date")
     raw = {k: v for k, v in data.items() if k.startswith("source/")}
     require(fingerprint(raw) == SOURCE, "source_or_grant_changed")
@@ -120,8 +152,7 @@ def verify(data, exporting=False):
     for path, rows in expected.items():
         if exporting and path.startswith("finance/"):
             continue
-        actual = table(data[path]) if path.endswith(".csv") else data[path].decode("utf-8").splitlines()
-        if actual != rows:
+        if rows_of(path, data[path]) != rows:
             errors.append(path)
     if not exporting:
         for filename, body in projection.items():
@@ -132,14 +163,17 @@ def verify(data, exporting=False):
 
 
 def export(root):
-    data = snapshot(root, ("source", "research"))
-    projection = verify(data, exporting=True)
-    with tempfile.TemporaryDirectory(dir=root) as parent:
-        staged = Path(parent) / "batch"
-        staged.mkdir(mode=0o700)
-        for name, blob in projection.items():
-            (staged / name).write_bytes(blob)
-        staged.rename(root / "handoff")
+    with opened(root, directory=True) as base:
+        data = snapshot_at(base, ("source", "research"))
+        projection = verify(data, exporting=True)
+        # An interrupted staging directory must not become part of the next input.
+        with tempfile.TemporaryDirectory(dir=root.absolute().parent, prefix=".w21-") as parent:
+            staged = Path(parent) / "batch"
+            staged.mkdir(mode=0o700)
+            for name, blob in projection.items():
+                (staged / name).write_bytes(blob)
+            require("handoff" not in os.listdir(base), "case_layout")
+            os.rename(staged, "handoff", dst_dir_fd=base)
     return {"fields_checked": True, "sha256": hashes(projection)}
 
 
@@ -158,11 +192,11 @@ def repair(previous, current):
             changed[name] = "replacement"
             continue
         lines = []
-        for n, (left, right) in enumerate(zip(before.splitlines(True), after.splitlines(True), strict=True), 1):
+        old, new = before.splitlines(True), after.splitlines(True)
+        require(len(old) == len(new), "line_count_changed")
+        for n, (left, right) in enumerate(zip(old, new), 1):
             if left != right:
-                same = table(left) == table(right) if name.endswith(".csv") else (
-                    left.splitlines() == right.splitlines())
-                require(not same, "unrelated_line_edit")
+                require(rows_of(name, left) != rows_of(name, right), "unrelated_line_edit")
                 lines.append(n)
         changed[name] = lines
     return {"fault": code, "changed": changed, "reused": reused}
