@@ -549,8 +549,8 @@ impl App {
         );
         if client.uses_local_socket() && accepted["snapshot_id"].is_string() {
             self.notice.push_str(tr(
-                " · Retrieve files from F7 → Completed → Original request → V → T",
-                " · 取回文件请按 F7 → 已结束 → 原交办 → V → T",
+                " · For linked assignments only, retrieve via F7 → Completed → Original request → V → T",
+                " · 仅关联个人交办时可从 F7 → 已结束 → 原交办 → V → T 取回文件",
             ));
         }
         if op == Operation::PrepareLocal {

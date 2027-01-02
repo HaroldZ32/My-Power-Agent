@@ -99,7 +99,7 @@ def accept(lab, ref, submitted):
         tty.keys("F6")
         tty.wait("成果仅限项目内使用", also=("仅验收",), absent=("待批目录交付单",))
         tty.keys("y")
-        tty.wait("验收通过", also=("F7 → 已结束 → 原交办 → V → T",), absent=("立即交付",))
+        tty.wait("验收通过", also=("仅关联个人交办时可从 F7 → 已结束 → 原交办 → V → T",), absent=("立即交付",))
     receipt = lab.work(PROJECT, action="version.get", revision=2)
     integration = submitted["integration"]
     assert receipt["action"] == "version.promote" and receipt["actor"] == "0"
