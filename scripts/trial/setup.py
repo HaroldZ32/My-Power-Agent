@@ -33,6 +33,7 @@ TEAMS = {
 }
 LABEL = "mpa-try configuration"
 CLOCK = time.monotonic()
+SWITCHES = (b"MPA_MEMBER_SUBMIT_ONCE", b"MPA_SINGLE_REVIEW")
 
 
 def check(ok, what):
@@ -54,6 +55,10 @@ class Office:
     def __init__(self, home, team):
         check(home.is_absolute() and home != Path("/") and home == home.resolve(strict=True),
               "--home must be a canonical absolute path")
+        self.fast_path = team == "dsh-fast"
+        self.runtime_fast_path = None
+        if self.fast_path:
+            team = "dsh"
         self.team = team
         self.worker, _, model = TEAMS[team]
         self.seat = {**model, **self.worker}
@@ -66,6 +71,7 @@ class Office:
         self.socket = self.state / "admin.sock"
         self.bin = base / "release/bin"
         self.receipt = base / "faststart.json"
+        self.pending = base / "faststart.pending"
         self.cwd = base / "home"
         self.language = self.cwd / ".config/mpa/language"
         self.env = dict(HOME=str(self.cwd), AGENT_CHANNEL_STATE_DIR=str(self.state),
@@ -96,6 +102,30 @@ class Office:
               and self.pid in (None, pid), "wrong trial daemon or daemon changed")
         self.pid = pid
 
+    def runtime(self):
+        # A live daemon ignores the environment of later clients. Inspect
+        # only our authenticated peer and never print its environment.
+        self.peer()
+        proc = os.open(f"/proc/{self.pid}", os.O_DIRECTORY | os.O_PATH)
+        try:
+            check(os.path.samestat(os.stat("exe", dir_fd=proc), (self.bin / "agent-channel").stat()),
+                  "trial daemon changed")
+            try:
+                fd = os.open("environ", os.O_RDONLY, dir_fd=proc)
+            except PermissionError:
+                # A restricted /proc cannot attest runtime flags.
+                self.runtime_fast_path = None
+                return
+            with os.fdopen(fd, "rb") as stream:
+                items = stream.read().split(b"\0")
+            for key in SWITCHES:
+                values = [item[len(key)+1:] for item in items if item.startswith(key + b"=")]
+                check(values == [b"on"] if self.fast_path else values in ([], [b"off"]),
+                      "running trial daemon has different experiment settings")
+            self.runtime_fast_path = self.fast_path
+        finally:
+            os.close(proc)
+
     def cmd(self, binary, *args, structured=True):
         if self.pid is not None:
             self.peer()
@@ -123,8 +153,11 @@ class Office:
     def require_new(self):
         for d in (self.state, self.base / "data", self.base / "memory"):
             check(not any(d.iterdir()), "expected a never-started installation")
-        for p in (self.source, self.receipt, self.language, self.base / "setup-failed"):
+        for p in (self.source, self.receipt, self.pending, self.language, self.base / "setup-failed"):
             check(not os.path.lexists(p), "reserved path already exists")
+        if self.fast_path:
+            check(self.entry.read_bytes() == Path(__file__).with_name("mpa-try.ready").read_bytes(),
+                  "dsh-fast needs the matching trial launcher")
 
     def stop_incomplete(self):
         # Never call this when verifying an existing workspace. Refuse to
@@ -151,10 +184,23 @@ class Office:
             print("Incomplete trial paused. Keep its files for recovery.", file=sys.stderr)
 
     def create(self):
+        if not self.fast_path:
+            return self.configure()
+        # Only the setup process can use this provisional choice. A crash
+        # leaves an unlocked file that blocks normal launch until inspection.
+        with self.pending.open("x", encoding="ascii") as marker:
+            fcntl.flock(marker, fcntl.LOCK_EX)
+            marker.write(str(os.getpid()))
+            marker.flush()
+            proof = self.configure()
+            self.pending.unlink()
+            return proof
+
+    def configure(self):
         global LABEL
         LABEL = "fresh daemon"
         empty = self.models()
-        self.peer()
+        self.runtime()
         check(empty["version"] == 0 and not empty["profiles"] and not empty["defaults"]
               and not self.local("mpa_project", "list")["projects"]
               and not self.local("mpa_agent", "list")["agents"], "expected empty catalog and roster")
@@ -230,7 +276,8 @@ class Office:
         changed = self.ask("director", "appoint", epoch=0, agent=manager, projects=[PROJECT], level=2, watch=False)
         check(changed["policy"] == dict(level=2, projects={PROJECT: uid}, watch=False),
               "unexpected appointment scope")
-        return dict(format=1, project=PROJECT, team=self.team, instance=uid, manager=manager,
+        return dict(format=2, project=PROJECT, team=self.team, fast_path=self.fast_path,
+                    instance=uid, manager=manager,
                     leader=board["leader"], member=next(x for x in seats if x != board["leader"]))
 
     def chat_profiles(self, proof, bind=False):
@@ -248,10 +295,14 @@ class Office:
                 check(view["person"]["binding"] == pf, "private profile changed")
 
     def verify(self, proof, initial=False):
-        check(proof["format"] == 1 and proof["project"] == PROJECT, "unsupported receipt")
+        check(type(proof["format"]) is int and proof["format"] in (1, 2)
+              and proof["project"] == PROJECT, "unsupported receipt")
         # Receipts issued before the team option always used Pi.
         check(proof.get("team", "pi") == self.team, "cannot change team in an existing trial")
-        self.peer()
+        choice = proof.get("fast_path", False if proof["format"] == 1 else None)
+        check(choice is self.fast_path and (not choice or proof["format"] == 2),
+              "cannot change experiment settings in an existing trial")
+        self.runtime()
         uid = proof["instance"]
         board = self.read_board()
         check(board["instance"] == uid and board["enabled"] and board["leader"] == proof["leader"]
@@ -333,7 +384,8 @@ def main():
     os.umask(0o077)
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--home", required=True, type=Path, help="owner of .mpa-try created by trial-stage.py")
-    ap.add_argument("--team", choices=TEAMS, default="pi", help="studio team to configure or verify (default pi)")
+    ap.add_argument("--team", choices=(*TEAMS, "dsh-fast"), default="pi",
+                    help="studio team (default pi). dsh-fast opts into member submit once and single review")
     ap.add_argument("--apply", action="store_true", help="configure only a pristine, never-started trial")
     args = ap.parse_args()
     check(sys.platform == "linux" and sys.flags.isolated and os.geteuid() == os.getuid(),
@@ -350,6 +402,7 @@ def main():
         check(not os.path.lexists(office.base / "setup-failed"), "incomplete setup, inspect offline")
         if os.path.lexists(office.receipt):
             LABEL = "verify existing trial"
+            check(not os.path.lexists(office.pending), "incomplete setup, inspect offline")
             verify_path(office.receipt, 0o600, stat.S_ISREG)
             proof = json.loads(office.receipt.read_text())
             office.verify(proof)
@@ -358,7 +411,8 @@ def main():
             LABEL = "fresh installation preflight"
             office.require_new()
             if not args.apply:
-                print(json.dumps(dict(state="pristine", project=PROJECT, team=args.team, manager_scope=[PROJECT],
+                print(json.dumps(dict(state="pristine", project=PROJECT, team=office.team,
+                                      fast_path=office.fast_path, manager_scope=[PROJECT],
                                       manager_level=2, watch=False, expires_ms=None,
                                       profiles=[model for _, _, model in office.profiles])))
                 return
@@ -368,7 +422,8 @@ def main():
                 office.stop_incomplete()
                 raise
             state = "configured"
-        print(json.dumps(dict(proof, state=state, team=args.team, elapsed=round(time.monotonic()-CLOCK, 3))))
+        print(json.dumps(dict(proof, state=state, team=office.team, fast_path=office.fast_path,
+                              runtime_fast_path=office.runtime_fast_path, elapsed=round(time.monotonic()-CLOCK, 3))))
     finally:
         os.close(lock)
 

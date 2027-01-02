@@ -93,6 +93,50 @@ if ((offline)); then
 fi
 [[ ! -e $base/setup-failed && ! -L $base/setup-failed ]] ||
     trial_error "incomplete setup; use doctor --storage and preserve the trial"
+# Never import switches from the caller. Before the final receipt exists,
+# only setup's own children may use its exclusively locked selection.
+receipt=$base/faststart.json
+pending=$base/faststart.pending
+if [[ -e $pending || -L $pending || -e $receipt || -L $receipt ]]; then
+    choice=$(exec -c /usr/bin/python3 -I -B - "$pending" "$receipt" "$PPID" <<'PY'
+import fcntl, json, os, stat, sys
+
+pending, receipt, parent = sys.argv[1:]
+starting = os.path.lexists(pending)
+path = pending if starting else receipt
+try:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 16384):
+            sys.exit(1)
+        if starting:
+            if os.path.lexists(receipt) or stream.read() != parent.encode():
+                sys.exit(1)
+            try:
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("on")
+            else:
+                sys.exit(1)
+        else:
+            proof = json.load(stream)
+            version = proof["format"]
+            enabled = proof.get("fast_path", False if version == 1 else None)
+            if (type(version) is not int or version not in (1, 2) or proof["project"] != "studio"
+                    or type(enabled) is not bool or (enabled and (version != 2 or proof["team"] != "dsh"))):
+                sys.exit(1)
+            print("on" if enabled else "off")
+except (OSError, ValueError, KeyError, TypeError):
+    sys.exit(1)
+PY
+    ) || trial_error "invalid or incomplete setup; inspect the trial offline"
+    case $choice in
+        on) common+=(MPA_MEMBER_SUBMIT_ONCE=on MPA_SINGLE_REVIEW=on) ;;
+        off) ;;
+        *) trial_error "unknown trial configuration" ;;
+    esac
+fi
 for asset in dsh/{captain,member,subagent}.patch.yml dsh/guard-plugin.mjs \
              pi/{host.mjs,extensions/agent-channel.js,package.json}; do
     trial_owned "$plugins/$asset"
