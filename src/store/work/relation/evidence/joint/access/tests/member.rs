@@ -509,7 +509,7 @@ fn joint_member_final_delivery_requires_a_live_confirmed_observation() -> Result
                 "accepted"
             );
         }
-        let output = capture(&mut s, &c, &run, reply, seal)?;
+        let output = capture(&mut s, &c, &run, reply.clone(), seal)?;
         if case == "revoked" {
             assert_eq!(local(&mut s, &revoke(&c, &grant))?["state"], "revoked");
         }
@@ -527,6 +527,19 @@ fn joint_member_final_delivery_requires_a_live_confirmed_observation() -> Result
             assert_eq!(delivery["verification_ref"], receipt["verification_ref"]);
             assert_eq!(delivery["output"], output);
             assert_eq!(delivery["matches"], true);
+            let (p, board) = active(&s.db, &c.uid)?;
+            let step = &board.orders[board.index(&c.step_id)?];
+            assert!(step.result.is_none());
+            let evidence = field(&reply, "evidence")?;
+            for actor in ["0", &c.leader.id, &c.member.id] {
+                assert!(!board.view(&p, actor).to_string().contains(evidence));
+            }
+            let sealed: String = s.db.query_row(
+                "SELECT result->>'evidence' FROM work_runs WHERE id=?",
+                [&run],
+                |r| r.get(0),
+            )?;
+            assert_eq!(sealed, evidence);
         } else {
             assert_eq!(finished["error"], unavailable().code(), "{case}");
             assert!(stored.is_none());

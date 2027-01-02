@@ -427,6 +427,10 @@ impl ControlPlaneHandle {
                     &Value::Object(args.clone()),
                 )
                 .err()
+            } else if scope.role == ServiceRole::Secretary
+                && progress::opaque_assignment_target(req)
+            {
+                Some("assignment_project_name_required")
             } else if scope.role == ServiceRole::Personal
                 && scope.context["dispatch_protocol"] == 2
                 && scope.context["dispatch_role"].is_string()
