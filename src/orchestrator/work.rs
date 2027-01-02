@@ -506,6 +506,9 @@ impl ControlPlaneHandle {
         if !lease.live() {
             return Some(json!({"ok":false,"error":"stale_run"}));
         }
+        if local::joint::blocks(lease, r) {
+            return Some(json!({"ok":false,"error":"run_operation_denied"}));
+        }
         match self.observe_attempt(job["run"].as_str()?, signal).await {
             Ok(_) if lease.live() => {}
             Err(e) if e == "unknown_mcp_protocol" => return Some(json!({"ok":false,"error":e})),
@@ -662,6 +665,7 @@ impl ControlPlaneHandle {
         };
         if payload.is_object()
             && payload["ok"] != false
+            && job["joint_member"] != true
             && !matches!(r["op"].as_str(), Some("direct" | "run_protocol"))
         {
             if let Ok(pending) = self.work(mailbox("notice", Value::Null)).await {

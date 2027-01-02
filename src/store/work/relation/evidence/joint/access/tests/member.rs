@@ -1,6 +1,6 @@
 //! Only mailbox protocol data. Claim the actual read-only child, then
 //! supply the host observations and projected digests at their boundaries.
-use super::super::member::testing;
+use super::super::member::{test_mode, testing};
 use super::*;
 use crate::orchestrator::environment::{AttemptUpdate, RunUpdate, MCP_VERSIONS};
 use crate::snapshot::{Ledger, Op, RunOp, Snapshot, Source};
@@ -487,16 +487,132 @@ fn capture(s: &mut Store, c: &Context, run: &str, reply: Value, seal: Value) -> 
 }
 
 #[test]
+fn joint_member_restricts_outbound_tools_for_the_whole_run() -> Result<()> {
+    let _enabled = testing();
+    let (mut s, c, _, _manager) = setup()?;
+    let progress =
+        json!({"action":"progress","request_id":mint_random_hex(16)?,"text":mint_random_hex(16)?});
+    let run = claim(&mut s, &c, false)?;
+    assert_eq!(
+        interact(&mut s, &c, &run, progress.clone(), &Value::Null)?["status"],
+        "recorded"
+    );
+
+    let (mut s, c, request, _manager) = setup()?;
+    let (run, grant, packet) = begin(&mut s, &c, &request)?;
+    let deny = |s: &mut Store| -> Result<()> {
+        for req in [
+            progress.clone(),
+            json!({"action":"checkpoint","request_id":mint_random_hex(16)?}),
+            json!({"action":"assistant.reserve","request_id":mint_random_hex(16)?}),
+        ] {
+            let error = interact(s, &c, &run, req, &json!({"retry_only":true})).unwrap_err();
+            assert_eq!(error.code(), "invalid_work_tool_action");
+        }
+        assert!(matches!(s.work_control(WorkCommand::DirectRun {
+            run:run.clone(),actor:c.member.id.clone(),op:"direct".into(),
+            request:json!({"action":"send"})
+        }), Err(e) if e.code()=="run_operation_denied"));
+        assert!(!s
+            .db
+            .prepare("SELECT 1 FROM work_interactions WHERE run=?")?
+            .exists([&run])?);
+        Ok(())
+    };
+    deny(&mut s)?;
+    access(&mut s, &run, &c.member.id, Some(packet))?;
+    deny(&mut s)?;
+    test_clock::at(c.expires_ms, || deny(&mut s))?;
+    let _disabled = test_mode(false);
+    deny(&mut s)?;
+    assert_eq!(local(&mut s, &revoke(&c, &grant))?["state"], "revoked");
+    deny(&mut s)?;
+    Ok(())
+}
+
+#[test]
+fn joint_member_cannot_publish_extra_fields_or_fallback_errors_when_disabled() -> Result<()> {
+    let _enabled = testing();
+    let (mut s, c, request, _manager) = setup()?;
+    let approval = grant_request(&request, &local(&mut s, &request)?);
+    let (run, grant, packet) = begin(&mut s, &c, &request)?;
+    let observation = access(&mut s, &run, &c.member.id, Some(packet))?;
+    let _disabled = test_mode(false);
+    for operation in [&request, &approval] {
+        assert_eq!(
+            local(&mut s, operation).unwrap_err().code(),
+            "joint_member_disabled"
+        );
+    }
+    assert!(access(&mut s, &run, &c.member.id, None).is_err());
+    let private = mint_random_hex(16)?;
+    for bad in [
+        json!({"action":"submit","evidence":private}),
+        json!({"action":"submit","evidence":private,"passed":true,"verification_ref":observation["verification_ref"]}),
+        json!({"action":"wait","note":private,"options":[private]}),
+        json!({"action":"wait","note":private,"project_handoff":{"progress":private,"remaining":private,"verify":private}}),
+        json!({"action":"wait","note":private,"actions":[]}),
+        json!({"action":"wait","note":private,"knowledge":[]}),
+    ] {
+        let preview = json!({"action":"preview","result":bad});
+        assert!(interact(
+            &mut s,
+            &c,
+            &run,
+            preview,
+            &json!({"seal":mint_random_hex(32)?,"changed":0})
+        )
+        .is_err());
+    }
+    assert_eq!(local(&mut s, &revoke(&c, &grant))?["state"], "revoked");
+    ledger(
+        &mut s,
+        &c,
+        Op::Run(run.clone(), RunOp::Keep(private.clone())),
+    )?;
+    let finished = s.work_control(WorkCommand::Finish { run })?.value;
+    assert_eq!(finished["state"], "FAILED");
+    let (p, board) = active(&s.db, &c.uid)?;
+    assert!(!board.view(&p, &c.leader.id).to_string().contains(&private));
+    Ok(())
+}
+
+// Exercise the actual staging, snapshot ledger and final board transaction.
+// The sealed read-only output has the same tree as the member's input. No
+// real archive is created by this mailbox-only test.
+#[test]
 fn joint_member_final_delivery_requires_a_live_confirmed_observation() -> Result<()> {
     let _enabled = testing();
-    for case in ["confirmed", "unconfirmed", "revoked", "different_seal"] {
+    for case in [
+        "confirmed",
+        "unconfirmed",
+        "revoked",
+        "different_seal",
+        "wait",
+        "direct_wait",
+        "revoked_wait",
+        "disabled_wait",
+    ] {
         let (mut s, c, request, _manager) = setup()?;
         let (run, grant, packet) = begin(&mut s, &c, &request)?;
         let receipt = access(&mut s, &run, &c.member.id, Some(packet))?;
-        let reply = json!({"action":"submit","evidence":mint_random_hex(16)?,
-            "passed":true,"verification_ref":receipt["verification_ref"]});
+        let pause = matches!(
+            case,
+            "wait" | "direct_wait" | "revoked_wait" | "disabled_wait"
+        );
+        let _disabled = (case == "disabled_wait").then(|| test_mode(false));
+        if case == "revoked_wait" {
+            assert_eq!(local(&mut s, &revoke(&c, &grant))?["state"], "revoked");
+        }
+        let private = mint_random_hex(16)?;
+        let reply = if pause {
+            json!({"action":"wait","note":private})
+        } else {
+            json!({"action":"submit","evidence":private,
+                "passed":true,"verification_ref":receipt["verification_ref"]})
+        };
         let seal = workspace_seal(&mut s, &c, &run, &reply)?;
-        if case != "unconfirmed" {
+        if !matches!(case, "unconfirmed" | "direct_wait") {
             let hash = if case == "different_seal" {
                 mint_random_hex(32)?
             } else {
@@ -504,10 +620,11 @@ fn joint_member_final_delivery_requires_a_live_confirmed_observation() -> Result
             };
             let observed = json!({"seal":hash,"changed":0});
             let confirm = confirmation(&mut s, &c.member.id, &run, &reply, &observed)?;
-            assert_eq!(
-                interact(&mut s, &c, &run, confirm, &observed)?["status"],
-                "accepted"
-            );
+            let accepted = interact(&mut s, &c, &run, confirm.clone(), &observed)?;
+            assert_eq!(accepted["status"], "accepted");
+            assert!(accepted.get("request_id").is_none());
+            assert!(accepted["ticket"].is_string());
+            assert_eq!(interact(&mut s, &c, &run, confirm, &observed)?, accepted);
         }
         let output = capture(&mut s, &c, &run, reply.clone(), seal)?;
         if case == "revoked" {
@@ -527,22 +644,35 @@ fn joint_member_final_delivery_requires_a_live_confirmed_observation() -> Result
             assert_eq!(delivery["verification_ref"], receipt["verification_ref"]);
             assert_eq!(delivery["output"], output);
             assert_eq!(delivery["matches"], true);
-            let (p, board) = active(&s.db, &c.uid)?;
-            let step = &board.orders[board.index(&c.step_id)?];
-            assert!(step.result.is_none());
-            let evidence = field(&reply, "evidence")?;
-            for actor in ["0", &c.leader.id, &c.member.id] {
-                assert!(!board.view(&p, actor).to_string().contains(evidence));
-            }
-            let sealed: String = s.db.query_row(
-                "SELECT result->>'evidence' FROM work_runs WHERE id=?",
-                [&run],
-                |r| r.get(0),
-            )?;
-            assert_eq!(sealed, evidence);
+        } else if pause {
+            assert_eq!(finished["state"], "WAITING", "{case} {finished}");
+            assert!(stored.is_none());
         } else {
             assert_eq!(finished["error"], unavailable().code(), "{case}");
             assert!(stored.is_none());
+        }
+        if pause || case == "confirmed" {
+            let (p, board) = active(&s.db, &c.uid)?;
+            let step = &board.orders[board.index(&c.step_id)?];
+            assert!(step.result.is_none());
+            assert!(!step.note.contains(&private));
+            assert!(!json!(step.handover).to_string().contains(&private));
+            for actor in ["0", &c.leader.id, &c.member.id] {
+                assert!(!board.view(&p, actor).to_string().contains(&private));
+            }
+            let sealed: String = s.db.query_row(
+                "SELECT coalesce(result->>'evidence',result->>'note') FROM work_runs WHERE id=?",
+                [&run],
+                |r| r.get(0),
+            )?;
+            assert_eq!(sealed, private);
+            let audit: String = s.db.query_row(
+                "SELECT request FROM work_log WHERE request_id=?",
+                [format!("internal:finish-{run}")],
+                |r| r.get(0),
+            )?;
+            assert!(!audit.contains(&private));
+            assert!(s.db.prepare("SELECT 1 FROM work_captures WHERE run=? AND state='skipped' AND reason='private_request'")?.exists([&run])?);
         }
         assert!(access(&mut s, &run, &c.member.id, None).is_err());
     }

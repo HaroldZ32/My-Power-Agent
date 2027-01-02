@@ -97,6 +97,33 @@ async fn joint_compare_expires_with_the_attempt() {
 }
 
 #[test]
+fn joint_compare_restricts_outbound_calls_even_when_not_eligible() {
+    let mut job = claim();
+    let mut protected = lease(&mut job, false);
+    let ordinary = lease(&mut job, false);
+    for valid in [true, false] {
+        protected.member_submit_once = !valid;
+        assert_eq!(eligible(&protected), valid);
+        for action in ["progress", "checkpoint", "submit_once"] {
+            let request = json!({"op":"project_work","action":action});
+            assert!(blocks(&protected, &request));
+            assert!(!blocks(&ordinary, &request));
+        }
+        for op in ["direct", "project_question", "project_context"] {
+            let request = json!({"op":op});
+            assert!(blocks(&protected, &request));
+            assert!(!blocks(&ordinary, &request));
+        }
+        for action in ["read", "receipt", "preview", "confirm", "joint_compare"] {
+            assert!(!blocks(
+                &protected,
+                &json!({"op":"project_work","action":action})
+            ));
+        }
+    }
+}
+
+#[test]
 fn joint_compare_projects_only_checked_observations_and_hides_failures() {
     let reference = "d".repeat(32);
     let mut result = json!({"state":"observed","verification_ref":reference,
