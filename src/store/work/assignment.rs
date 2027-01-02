@@ -7,6 +7,7 @@ use rusqlite::Transaction;
 mod advance;
 pub(super) mod approval;
 mod command;
+pub(super) mod coordinated;
 pub(super) mod creation;
 mod decide;
 mod execution;
@@ -37,7 +38,7 @@ fn supported(capability: &Value) -> bool {
 pub(super) use planning::{alerts, questions, recover_attention, refresh_attention, runtime};
 mod tools;
 mod view;
-pub use tools::{assignment_tools, is_assignment_tool};
+pub use tools::{assignment_tools, configure_coordinated_tools, is_assignment_tool};
 
 pub(in crate::store) use advance::consume;
 pub(super) use command::{can_intake, consumed_answer, execute, Input};

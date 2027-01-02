@@ -528,6 +528,13 @@ fn begin_with_read_policy(db: &Connection, req: &Value, business_reads: bool) ->
         if selected["origin"] == "secretary" {
             body["origin_node"] = json!(assignment::origin(db)?);
             body["assignment_capability"] = json!(assignment::CAPABILITY);
+            if arrangements_enabled()
+                && office["agent"].is_string()
+                && office["policy"]["level"] == 2
+                && director::authority::in_term(&office["policy"], time)
+            {
+                body["arrangement_format"] = json!(1);
+            }
             // Stamp the authenticated intake, never a host launch or replay.
             body["appointment_consent_format"] =
                 json!(crate::secretary::APPOINTMENT_CONSENT_FORMAT);
@@ -1108,6 +1115,12 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
                     .collect::<Vec<_>>();
                 db.execute("UPDATE personal_turns SET body=json_set(body,'$.assignment_refs',json(?)) WHERE request_id=?",params![json!(refs).to_string(),key])?;
                 turn["assignments"] = page;
+                if turn["arrangement_format"] == 1
+                    && turn["resume_id"].is_null()
+                    && arrangements_enabled()
+                {
+                    turn["assignments"]["arrangement_format"] = json!(1);
+                }
             }
             turn["open_matters"] = matters::summary_for_turn(db, &turn)?;
             turn["report_references"] = json!(reports::references(db, &turn)?);
