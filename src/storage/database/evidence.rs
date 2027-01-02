@@ -127,6 +127,8 @@ pub(crate) fn verify(db: &Connection, writer: i64) -> rusqlite::Result<()> {
          UNION ALL
          SELECT 1 FROM version_evidence v WHERE NOT EXISTS(
             SELECT 1 FROM version_operations o WHERE o.object_id=v.id AND o.action='relation.version.publish')
+            OR (v.kind='candidate' AND (v.step_digest GLOB '*[^0-9a-f]*'
+              OR v.environment GLOB '*[^0-9a-f]*' OR v.input_digest GLOB '*[^0-9a-f]*'))
          UNION ALL
          SELECT 1 FROM publication_adoptions a LEFT JOIN version_evidence v ON v.id=a.grant_id
           WHERE NOT EXISTS(SELECT 1 FROM version_operations o WHERE o.object_id=a.id AND o.action='relation.adoption.bind')
@@ -136,6 +138,35 @@ pub(crate) fn verify(db: &Connection, writer: i64) -> rusqlite::Result<()> {
         return Err(incompatible("invalid version evidence operation"));
     }
     Ok(())
+}
+
+#[test]
+fn candidate_evidence_checks_every_digest_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mailbox.sqlite3");
+    drop(crate::store::Store::open(&path, 16, Default::default()).unwrap());
+    let db = Connection::open(&path).unwrap();
+    let digest = "a".repeat(64);
+    db.execute(
+        "INSERT INTO version_evidence
+         (id,link,provider,consumer,kind,source,revision,fields,proof,step_digest,environment,input_digest,created_ms,expires_ms)
+         VALUES('v','l','b','a','candidate','o',1,'[\"digest\"]',?1,?1,?1,?1,1,2)",
+        [&digest],
+    ).unwrap();
+    db.execute(
+        "INSERT INTO version_operations (uid,request_id,action,digest,object_id,created_ms)
+         VALUES('b','r','relation.version.publish',?1,'v',1)",
+        [&digest],
+    )
+    .unwrap();
+    verify(&db, MAILBOX_WRITER).unwrap();
+    for field in ["step_digest", "environment", "input_digest"] {
+        let sql = format!("UPDATE version_evidence SET {field}=? WHERE id='v'");
+        db.execute(&sql, ["Z".repeat(64)]).unwrap();
+        assert!(verify(&db, MAILBOX_WRITER).is_err(), "{field}");
+        db.execute(&sql, [&digest]).unwrap();
+    }
+    verify(&db, MAILBOX_WRITER).unwrap();
 }
 
 #[test]
