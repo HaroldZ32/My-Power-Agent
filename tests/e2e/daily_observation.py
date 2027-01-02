@@ -11,6 +11,9 @@ import os
 from pathlib import Path
 import pwd
 import sqlite3
+import sys
+
+from attempt_usage import attempt_rows, report, verified_pools
 
 
 def observe(db):
@@ -161,7 +164,7 @@ def pi_sessions(hosts):
             yield path
 
 
-def sample(root):
+def sample(root, *, attempt_usage=False, pools=None):
     root = root.resolve(strict=True)
     homes = (Path.home(), Path(pwd.getpwuid(os.getuid()).pw_dir))
     if any(root.is_relative_to(home.resolve()) for home in homes):
@@ -176,7 +179,9 @@ def sample(root):
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        result = observe(db)
+        result = attempt_rows(db) if attempt_usage else observe(db)
+    if attempt_usage:
+        return report(result, hosts, verified_pools([] if pools is None else pools))
     result["pi"] = pi_usage(pi_sessions(hosts))
     return result
 
@@ -184,4 +189,13 @@ def sample(root):
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("disposable_lab", type=Path)
-    print(json.dumps(sample(parser.parse_args().disposable_lab), ensure_ascii=False, indent=2))
+    parser.add_argument("--attempt-usage", action="store_true",
+                        help="only measure work order attempts and host usage coverage")
+    parser.add_argument("--verified-pools-stdin", action="store_true",
+                        help="operator-verified source and pool bindings as a JSON list on stdin")
+    options = parser.parse_args()
+    if options.verified_pools_stdin and not options.attempt_usage:
+        parser.error("verified pools require --attempt-usage")
+    pools = json.load(sys.stdin) if options.verified_pools_stdin else None
+    print(json.dumps(sample(options.disposable_lab, attempt_usage=options.attempt_usage, pools=pools),
+                     ensure_ascii=False, indent=2))

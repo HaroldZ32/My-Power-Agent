@@ -100,4 +100,25 @@ python3 -B tests/e2e/daily_observation.py "$DISPOSABLE_LAB"
 
 [观测脚本](../tests/e2e/daily_observation.py)对邮箱开启一个只读事务，取首页、派发、工单、执行、验收和提醒的结构化事实。实验目录放在当前用户主目录之外。Pi 用量只从[隔离会话目录](../src/orchestrator/pi.rs)下的普通文件取，跳过符号链接。会话文件与数据库不共享事务，用量以终态再次核对。按会话和消息身份去重，逐字段报告覆盖数。缺值是未知，空列表不代表未消耗。不能用模型用量推断交付。脚本不观察实际按键或实物可用性，操作者另记这些证据。中途观察损坏也保留在分母。
 
+### W24 工单尝试用量
+
+```sh
+python3 -B tests/e2e/test_attempt_usage.py
+python3 -B tests/e2e/daily_observation.py --attempt-usage "$DISPOSABLE_LAB"
+```
+
+这个选项单独输出[按尝试统计](../tests/e2e/attempt_usage.py)。分母是实验库中的全部 `order_attempts`，同一工单同一轮中断后再次领取也分开计。它不覆盖首页、会议、未领取需求等其他消耗。按[领取时的运行环境](../src/store/work/environment.rs)核对工单、版本、身份、实例与来源，再用[本次运行编号](../src/orchestrator/work/local.rs)核对宿主的 `session-meta` 和外部会话。找不到、错绑、无法解压或无计量的尝试仍计入分母。用 `attempt` 的稳定匿名编号对照多次采样。输出不包含会话路径、外部编号、来源编号、消息正文或推理。
+
+| 宿主 | 计量口径 |
+| --- | --- |
+| [DSH](../src/orchestrator/dsh.rs) | Python 3.14 的 `compression.zstd` 读取 `session.v4.jsonl.zstd`。按 `assistant/message` 的 `seq` 去重，逐条累加 `data.usage`。中断缺数仍计一条。缺少解压支持时标 `zstd_unavailable` |
+| [Pi](../src/orchestrator/pi.rs) | 按助手消息 ID 去重，逐条累加。中断或错误消息中全零的占位用量记未知 |
+| [Codex](../src/orchestrator/codex.rs) | 只读匹配线程的 rollout。按文件行序核对 `token_count.info.total_token_usage` 累计值，各字段取最后可核对值。不同模型共用累计值或数值回退记冲突。缓存写入缺数留空 |
+
+`coverage.with_counts` 统计至少一项有效计数的尝试，`with_all_reported_totals` 统计每条可见计量事件都有总量的尝试。后者也不能证明宿主记录了全部调用。`attempts` 保留每次的请求模型、宿主观测模型和计量事件模型，`by_provider` 按宿主、提供方、模型和已知额度池分组。各字段的 `coverage` 除以该组 `events` 得出覆盖率。只累计有证据的值，字段全缺时为 `null`。同一序号计数冲突或一次会话绑定多个尝试时，整次尝试退出数值汇总。不同宿主对缓存所计范围有别，不跨口径相加。多次采样是重复观察同一批记录，不能将各次输出相加。
+
+额度池默认未知。只有操作者已独立核准来源与额度池的关系时，才加 `--verified-pools-stdin`，从标准输入传入 JSON 数组。每项含 `source_ref`（领取记录中的 `kind`、`source_id`、`revision`）、`provider`、`from_ms`、`until_ms` 与 `pool`。同一池用同一个本地正整数代号。来源版本与事件提供方须一致，整次运行的起止时间都须落在左闭右开的有效期内。默认来源、未结束、凭据冲突或证据不足时不归池。不得传账号或密钥。脚本不读取登录文件，不推断余额、价格、币种、节省或成员专长，也不改变调度。
+
+### 配对试验
+
 [四组对照](plan-m86-m92.zh-CN.md#measurement)各用首对兼作冒烟，满足预登记条件直接计入。首对结果不利也保留，不换题。A 按[同版六项](plan-m86-m92.zh-CN.md#daily-check)配对，前四项覆盖离线新功能与返工、两人按接口配合、凭证复算和有来源的决策，后两项覆盖软件修复和数据清理。强单 Agent 为对照，本页两例只代表 M85。B 比较人工传递及联合核对，C 比较主办者自查与独立验证，D 比较原轮转与新排程。B–D 均包含软件和非软件，每组至少三对，按对交替先后。每对开始前封存同等输入、独立答案、工具与额度、观察窗口和失败条件。A 按六项时限，其他小目标默认观察 30 分钟。没有另给货币上限，限于已授权的模型账户，不新增购买。保留未交付、未启动、失败、观察器异常和耗时未知项。没有真实人工记录的 B 不估计节省。不能用本次两个基线替代 A–D 的实测或独立的跨日观察。
