@@ -13,6 +13,8 @@ pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Clone)]
 pub(crate) struct WorkLease {
     pub(super) job: Value,
+    // Chosen by the daemon from the admitted job, never from MCP arguments.
+    pub(super) member_submit_once: bool,
     // A content-free wakeup scoped to this Run. An MCP connection may
     // finish its bounded wait while its read-only assistant is still busy.
     pub(super) helpers: tokio::sync::watch::Sender<()>,
@@ -23,6 +25,7 @@ impl WorkLease {
     pub(super) fn new(job: Value) -> Self {
         Self {
             job,
+            member_submit_once: false,
             helpers: tokio::sync::watch::channel(()).0,
             end: Arc::new(Mutex::new(Instant::now() + STALL_AFTER)),
         }

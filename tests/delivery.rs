@@ -668,6 +668,9 @@ mod submission;
 #[path = "delivery/handoff.rs"]
 mod handoff;
 
+#[path = "delivery/member_submit.rs"]
+mod member_submit;
+
 #[path = "delivery/cards.rs"]
 mod cards;
 

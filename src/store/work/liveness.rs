@@ -140,6 +140,18 @@ pub(super) fn observe(db: &Connection, run: &str, signal: AttemptUpdate) -> Resu
     let mut command_review = false;
     match signal {
         AttemptUpdate::Authorize => {}
+        AttemptUpdate::Discover(protocol) => {
+            if !crate::orchestrator::environment::MCP_VERSIONS.contains(&protocol.as_str()) {
+                return invalid("unknown_mcp_protocol");
+            }
+            // assignment() verified this live Run and its environment in this
+            // transaction. Each connection can discover tools, but only the
+            // first negotiated version belongs in the diagnostic record.
+            tx.execute(
+                "UPDATE run_environments SET mcp_protocol=? WHERE run=? AND mcp_protocol IS NULL",
+                params![protocol,run],
+            )?;
+        }
         AttemptUpdate::Tool=>{
             if !matches!(phase.as_str(),"sent"|"running"){
                 return conflict("stale_order_attempt");

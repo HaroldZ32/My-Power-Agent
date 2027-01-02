@@ -4,6 +4,7 @@
 use super::*;
 use crate::store::dispatch::OrderEvent;
 
+pub(in crate::store::work) mod answers;
 mod audience;
 mod delivery;
 pub(in crate::store::work) mod origin;
@@ -267,6 +268,15 @@ impl Event {
     }
 
     fn project(&self, db: &Connection, include_body: bool) -> Result<Option<Report>> {
+        self.project_view(db, include_body, false)
+    }
+
+    fn project_view(
+        &self,
+        db: &Connection,
+        include_body: bool,
+        review: bool,
+    ) -> Result<Option<Report>> {
         let Some(project) = db
             .query_row(
                 "SELECT project FROM project_instances WHERE uid=?",
@@ -297,6 +307,11 @@ impl Event {
             "kind":self.fact.kind,"object":self.fact.object,"revision":self.fact.version});
         if matches!(self.state.as_str(), "accepted" | "cancelled" | "superseded") {
             report["status"] = json!(self.state);
+            if review && self.fact.kind == QUESTION && self.state == "superseded" {
+                if let Some(saved) = answers::recorded(db, self, &project)? {
+                    report["answer_receipt"] = saved;
+                }
+            }
             return Ok(Some(Report {
                 view: report,
                 route: Route::LocalOnly,
@@ -348,6 +363,13 @@ impl Event {
                         .map(report_text)
                         .collect();
                     report["options"] = json!({"choices":choices,"multiple":valid["multiple"],"recommended":valid["recommended"]});
+                }
+                // Only a local display requests this proof. No model
+                // summary, notification or project broadcast needs it.
+                if review {
+                    if let Some(pin) = answers::review(db, self, &p, &board)? {
+                        report["answer_review"] = pin;
+                    }
                 }
             }
             SCOPE => {
@@ -445,11 +467,15 @@ pub(in crate::store::work) fn check_answer(
 }
 
 pub(super) fn display(db: &Connection, t: &mut Value) -> Result<()> {
+    display_with_review(db, t, answers::enabled())
+}
+
+pub(super) fn display_with_review(db: &Connection, t: &mut Value, review: bool) -> Result<()> {
     if !t["result_event"].is_number() {
         return Ok(());
     }
     let report = match Event::load(db, t)? {
-        Some(e) => e.resolve(db)?,
+        Some(e) => e.project_view(db, true, review && t["source"] == "order_result")?,
         None => None,
     };
     if let Some(r) = report {

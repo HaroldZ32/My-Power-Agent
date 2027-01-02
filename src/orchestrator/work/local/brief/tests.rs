@@ -39,6 +39,41 @@ fn member_claim(mut order: Value) -> Value {
     job
 }
 
+#[test]
+fn member_submit_once_uses_only_ordinary_dsh_snapshot_claims() {
+    for mut job in [member_claim(delivery()), member_claim(verification())] {
+        job["seat"] = json!({"harness":"dsh"});
+        assert!(member_submit_once(&job, true, false));
+        assert!(!member_submit_once(&job, false, false));
+        assert!(!member_submit_once(&job, true, true));
+        for v in [json!("codex"), json!("pi"), json!("agy"), Value::Null] {
+            let mut other = job.clone();
+            other["seat"]["harness"] = v;
+            assert!(!member_submit_once(&other, true, false));
+        }
+        for field in [
+            "resolution",
+            "scope_request",
+            "git_check",
+            "handover",
+            "reconciliation",
+        ] {
+            let mut other = job.clone();
+            other["order"][field] = json!({});
+            assert!(!member_submit_once(&other, true, false), "{field}");
+        }
+        let mut incomplete = job.clone();
+        incomplete["snapshot"] = Value::Null;
+        assert!(!member_submit_once(&incomplete, true, false));
+        job["order"]["integration_check"]["independent"] = json!(true);
+        assert!(!member_submit_once(&job, true, false));
+    }
+    for mut leader in [claim(), review(), submit()] {
+        leader["seat"] = json!({"harness":"dsh"});
+        assert!(!member_submit_once(&leader, true, false));
+    }
+}
+
 fn review() -> Value {
     let mut job = claim();
     job["order"]["planning"] = json!(false);

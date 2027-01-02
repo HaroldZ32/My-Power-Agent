@@ -65,6 +65,7 @@ impl ControlPlaneHandle {
                 | "personal.notice_ack"
                 | "personal.seen"
                 | "personal.profiles"
+                | "personal.answer_order"
                 | "personal.evidence",
             ) => self.secretary_store(req).await,
             Some("personal.revoke") => {
