@@ -232,6 +232,7 @@ fn failure(code: Option<String>) -> Option<String> {
                 | "wrong_parent"
                 | "issue_locked"
                 | "invalid_evidence"
+                | "evidence_too_long"
                 | "invalid_commit"
                 | "commit_not_from_accepted_child"
                 | "verification_result_required"

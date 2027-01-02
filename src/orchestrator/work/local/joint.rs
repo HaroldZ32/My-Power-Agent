@@ -17,12 +17,14 @@ pub(super) const INSTRUCTIONS: &str = concat!(
     "Never claim approval, review or acceptance."
 );
 
-pub(super) fn lease(context: &mut Value, resumed: bool) -> WorkLease {
+// A restored draft only changes workspace contents. It cannot remove this
+// run's communication restrictions or grant a different run access.
+pub(super) fn lease(context: &mut Value) -> WorkLease {
     let grant = context
         .as_object_mut()
         .and_then(|o| o.remove("joint_member"));
     let mut lease = WorkLease::new(context.clone());
-    if !resumed && grant == Some(Value::Bool(true)) {
+    if grant == Some(Value::Bool(true)) {
         lease.job["joint_member"] = Value::Bool(true);
     }
     lease
@@ -76,7 +78,7 @@ pub fn allows(lease: &WorkLease, request: &Value) -> bool {
 pub fn blocks(lease: &WorkLease, request: &Value) -> bool {
     lease.job["joint_member"] == true
         && match request["op"].as_str() {
-            Some("direct" | "project_question" | "project_context") => true,
+            Some("direct" | "contacts" | "project_question" | "project_context") => true,
             Some("project_work") => !matches!(
                 request["action"].as_str(),
                 Some("read" | "receipt" | "preview" | "confirm" | "joint_compare")

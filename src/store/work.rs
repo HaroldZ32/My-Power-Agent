@@ -486,6 +486,22 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Unicode scalar values, matching the JSON Schema limit on a work report.
+pub const WORK_EVIDENCE_CHARS: usize = 4096;
+
+fn work_evidence(r: &Value) -> Result<&str> {
+    let Some(value) = r["evidence"].as_str() else {
+        return invalid("invalid_evidence");
+    };
+    if value.len() > WORK_EVIDENCE_CHARS && value.chars().nth(WORK_EVIDENCE_CHARS).is_some() {
+        return invalid("evidence_too_long");
+    }
+    if value.trim().is_empty() || value.contains('\0') {
+        return invalid("invalid_evidence");
+    }
+    Ok(value)
+}
+
 fn field<'a>(r: &'a Value, k: &str) -> Result<&'a str> {
     r[k].as_str()
         .filter(|v| !v.trim().is_empty() && v.len() <= 4096 && !v.contains('\0'))
@@ -1660,7 +1676,7 @@ impl Board {
                     "READY"
                 }
                 .into();
-                o.result = Some(field(r, "evidence")?.into());
+                o.result = Some(work_evidence(r)?.into());
                 o.commit = match r.get("commit") {
                     None | Some(Value::Null) => None,
                     Some(Value::String(sha))
@@ -3106,7 +3122,8 @@ impl Store {
         continuation::enqueue(&tx, run, &b.orders[i], &reply, &res, capture, joint)?;
         let mut audit = if joint {
             json!({"action":match reply["action"].as_str() {
-                Some(op @ ("wait" | "submit")) => op,
+                Some("wait") => "wait",
+                Some("submit") => "submit",
                 _ => "failed",
             }})
         } else {

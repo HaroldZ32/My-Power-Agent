@@ -1,6 +1,7 @@
 //! Shape the common preview result at discovery. Execution authority and
 //! validation remain with the authenticated run and the current board.
 use super::{json, tool, Value};
+use agent_channel::store::WORK_EVIDENCE_CHARS;
 
 // Only a live daemon response to this Run can advertise an optional action.
 // Older servers, discovery loss and conflicting grants keep the base schema.
@@ -26,7 +27,7 @@ pub(super) fn offer_run_protocol(tools: &mut Vec<Value>, response: &Value) {
             tools.retain(|t| {
                 !matches!(
                     t["name"].as_str(),
-                    Some("direct" | "project_question" | "project_context")
+                    Some("direct" | "contacts" | "project_question" | "project_context")
                 )
             });
         }
@@ -64,6 +65,16 @@ pub(super) fn allowed_call(work: &Value, args: &serde_json::Map<String, Value>) 
     let Some(action) = args.get("action") else {
         return false;
     };
+    let fields = &schema["result"]["properties"];
+    if fields.get("verification_ref").is_none() {
+        // The daemon returns the business denial for ungranted ordinary
+        // actions (including submit_once). Keep that receipt available.
+        return action != "joint_compare"
+            && args
+                .get("result")
+                .and_then(|v| v.get("verification_ref"))
+                .is_none();
+    }
     if !schema["action"]["enum"]
         .as_array()
         .is_some_and(|a| a.contains(action))
@@ -76,11 +87,6 @@ pub(super) fn allowed_call(work: &Value, args: &serde_json::Map<String, Value>) 
     let Some(result) = args.get("result") else {
         return true;
     };
-    let fields = &schema["result"]["properties"];
-    if fields.get("verification_ref").is_none() {
-        // Ordinary roles can supply additional business fields.
-        return result.get("verification_ref").is_none();
-    }
     matches!(action.as_str(), Some("preview" | "confirm"))
         && matches!(result["action"].as_str(), Some("submit" | "wait"))
         && result
@@ -110,8 +116,9 @@ pub(super) fn definition(leader: bool, snapshot: bool, verification: bool) -> Va
         "description":"Authorized relative files or subtrees. Empty means read-only."});
     let mut fields = json!({
         "action":{"type":"string"},
-        "note":{"type":"string","description":"For wait, explain the dependency or remaining work."},
-        "evidence":{"type":"string","description":"For submit, include the actual result, artifacts and checks."},
+        "note":{"type":"string","description":"For wait, include result.note even when a child action has its own note. Explain the dependency or remaining work in at most 4096 UTF-8 bytes."},
+        "evidence":{"type":"string","minLength":1,"maxLength":WORK_EVIDENCE_CHARS,
+            "description":format!("For submit, include the actual result, artifacts and checks in at most {WORK_EVIDENCE_CHARS} Unicode characters. Report findings concisely without duplicating logs or correspondence.")},
         "handoff":{"type":"string","description":"Decisions, verified versions, evidence locations and remaining work."}
     });
     if leader {
@@ -192,6 +199,11 @@ mod tests {
             "evidence":"opaque","verification_ref":"a".repeat(32)}});
         for snapshot in [true, false] {
             let base = definition(false, snapshot, false);
+            let once = json!({"action":"submit_once","request_id":"opaque",
+                "result":{"action":"submit","evidence":"opaque"}});
+            for role in [&base, &definition(true, snapshot, false)] {
+                assert!(allowed_call(role, once.as_object().unwrap()));
+            }
             assert!(!allowed_call(&base, call.as_object().unwrap()));
             assert!(!allowed_call(&base, submit.as_object().unwrap()));
             for response in [
@@ -215,6 +227,7 @@ mod tests {
             let mut tools = vec![
                 base,
                 json!({"name":"direct"}),
+                json!({"name":"contacts"}),
                 json!({"name":"project_question"}),
                 json!({"name":"project_context"}),
                 json!({"name":"project_snapshot"}),
@@ -324,6 +337,7 @@ mod tests {
             assert!(allowed_call(ordinary, additional.as_object().unwrap()));
             let result = &args["result"]["properties"];
             assert_eq!(result["evidence"]["type"], "string");
+            assert_eq!(result["evidence"]["maxLength"], WORK_EVIDENCE_CHARS);
             assert_eq!(result["note"]["type"], "string");
             assert_eq!(result["commit"].is_object(), !snapshot && !verification);
             assert_eq!(result["passed"].is_object(), verification);

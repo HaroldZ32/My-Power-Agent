@@ -357,6 +357,7 @@ fn joint_member_confirm_binds_the_exact_observation_and_rechecks_revocation() ->
         assert_eq!(receipt["reviewed"], false);
         assert_eq!(receipt["accepted"], false);
         reply["verification_ref"] = receipt["verification_ref"].clone();
+        reply["evidence"] = json!("界".repeat(4096));
         let mut wrong = reply.clone();
         wrong["passed"] = json!(!passed);
         assert!(interact(&mut s, &c, &run, preflight(&wrong), &seal).is_err());
@@ -505,14 +506,23 @@ fn joint_member_restricts_outbound_tools_for_the_whole_run() -> Result<()> {
             progress.clone(),
             json!({"action":"checkpoint","request_id":mint_random_hex(16)?}),
             json!({"action":"assistant.reserve","request_id":mint_random_hex(16)?}),
+            json!({"action":"assistant.finish"}),
+            json!({"action":"continuation"}),
+            json!({"action":"skills"}),
+            json!({"action":"submit_once","request_id":mint_random_hex(16)?,
+                "result":{"action":"submit","evidence":mint_random_hex(16)?}}),
+            json!({"action":"preview","result":{"action":"wait","note":mint_random_hex(16)?,
+                "options":[]}}),
         ] {
             let error = interact(s, &c, &run, req, &json!({"retry_only":true})).unwrap_err();
             assert_eq!(error.code(), "invalid_work_tool_action");
         }
-        assert!(matches!(s.work_control(WorkCommand::DirectRun {
-            run:run.clone(),actor:c.member.id.clone(),op:"direct".into(),
-            request:json!({"action":"send"})
-        }), Err(e) if e.code()=="run_operation_denied"));
+        for op in ["direct", "contacts", "notice"] {
+            assert!(matches!(s.work_control(WorkCommand::DirectRun {
+                run:run.clone(),actor:c.member.id.clone(),op:op.into(),
+                request:json!({"action":"send"})
+            }), Err(e) if e.code()=="run_operation_denied"));
+        }
         assert!(!s
             .db
             .prepare("SELECT 1 FROM work_interactions WHERE run=?")?

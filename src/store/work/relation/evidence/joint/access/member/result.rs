@@ -25,7 +25,7 @@ fn core(reply: &Value) -> Result<Value> {
     )?;
     if actual["action"] != "submit"
         || !actual["passed"].is_boolean()
-        || field(&actual, "evidence")?.trim().is_empty()
+        || work_evidence(&actual)?.trim().is_empty()
         || !tree::is_hex(field(&actual, "verification_ref")?, 32)
     {
         return Err(unavailable());

@@ -28,6 +28,45 @@ fn selected(s: &mut Store, job: &Value) -> Value {
     )
 }
 #[test]
+fn interactive_unicode_evidence_survives_confirmation_replay_and_board_completion() {
+    let (f, mut s, job) = setup();
+    let report = "界🟩".repeat(2048);
+    let draft =
+        |value: &str| json!({"action":"preview","result":{"action":"submit","evidence":value}});
+    assert_eq!(
+        tool(&mut s, &job, draft(&(report.clone() + "a"))).unwrap_err(),
+        "evidence_too_long"
+    );
+    assert!(selected(&mut s, &job).is_null());
+    let mut send = draft(&report);
+    let preview = tool(&mut s, &job, send.clone()).unwrap();
+    send["review_id"] = preview["review_id"].clone();
+    send["request_id"] = json!("confirm-one");
+    send["action"] = json!("confirm");
+    let mut altered = send.clone();
+    altered["result"]["evidence"] = json!("🟩界".repeat(2048));
+    assert_eq!(
+        tool(&mut s, &job, altered).unwrap_err(),
+        "work_preview_changed"
+    );
+    let ack = tool(&mut s, &job, send.clone()).unwrap();
+    assert_eq!(ack["status"], "accepted");
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(tool(&mut s, &job, send).unwrap(), ack);
+    let chosen = selected(&mut s, &job);
+    assert_eq!(chosen["result"]["evidence"], report);
+    assert_eq!(
+        complete(&mut s, &job, chosen["result"].clone())["state"],
+        "SUBMITTED"
+    );
+    assert_eq!(
+        user(&mut s, "a", json!({"action":"list"}))["orders"][0]["result"],
+        report
+    );
+}
+
+#[test]
 fn interactive_preview_rolls_back_batches_then_accepts_one_request_and_commits_one_receipt() {
     let (f, mut s, job) = setup();
     let live = |s: &mut Store| tool(s, &job, json!({"action":"read"})).unwrap();

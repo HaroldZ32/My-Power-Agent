@@ -152,7 +152,7 @@ fn validate(
         return invalid("snapshot_result_contains_reserved_fields");
     }
     if reply["action"] == "submit" {
-        field(reply, "evidence")?;
+        work_evidence(reply)?;
     }
     if reply["action"] == "wait" {
         field(reply, "note")?;
@@ -221,7 +221,7 @@ fn plain_submission(r: &Value, verification: bool) -> Result<()> {
     {
         return invalid("invalid_member_submission");
     }
-    field(result, "evidence")?;
+    work_evidence(result)?;
     Ok(())
 }
 
@@ -251,10 +251,14 @@ pub(super) fn handle(
     let o = &b.orders[b.index(&id)?];
     // Check the durable run binding before replay or any checkpoint work.
     // A stale client may still offer operations absent from discovery.
-    if matches!(
-        r["action"].as_str(),
-        Some("progress" | "checkpoint" | "assistant.reserve" | "assistant.finish")
-    ) && joint_member::bound(&tx, run)?
+    let joint = joint_member::bound(&tx, run)?;
+    // Questions arrive here as a wait with options, even without choices.
+    // Only a private pause and an observed submission can reach validation.
+    if joint
+        && (!matches!(
+            r["action"].as_str(),
+            Some("preview" | "confirm" | "read" | "receipt")
+        ) || r["result"].get("options").is_some())
     {
         return invalid("invalid_work_tool_action");
     }
@@ -433,7 +437,7 @@ pub(super) fn handle(
         receipt["status"] = json!("accepted");
         // History exposes receipts to later runs. Keep the caller's untrusted
         // idempotency key solely in the ledger for a sealed comparison.
-        if joint_member::bound(&tx, run)? {
+        if joint {
             receipt
                 .as_object_mut()
                 .expect("receipt object")
@@ -464,6 +468,30 @@ pub(super) fn handle(
     )?;
     tx.commit()?;
     Ok(changed(&project, receipt))
+}
+
+#[test]
+fn member_submit_once_evidence_uses_unicode_scalars_and_preserves_the_exact_value() {
+    let attempt = |value: &str| {
+        plain_submission(
+            &json!({"action":"submit_once","request_id":"r",
+            "result":{"action":"submit","evidence":value}}),
+            false,
+        )
+    };
+    for unit in ["a", "界", "🟩"] {
+        let edge = unit.repeat(WORK_EVIDENCE_CHARS);
+        assert!(attempt(&edge).is_ok());
+        assert_eq!(
+            attempt(&(edge + "a")).unwrap_err().code(),
+            "evidence_too_long"
+        );
+    }
+    for invalid in ["", " \n\t", "a\0b"] {
+        assert_eq!(attempt(invalid).unwrap_err().code(), "invalid_evidence");
+    }
+    // Other work fields keep their existing byte budgets.
+    assert!(field(&json!({"note":"界".repeat(2000)}), "note").is_err());
 }
 
 #[test]

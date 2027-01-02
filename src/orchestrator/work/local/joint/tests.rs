@@ -11,7 +11,7 @@ fn claim() -> Value {
 #[test]
 fn joint_compare_requires_an_admitted_read_only_child_on_this_run() {
     let mut context = claim();
-    let mut active = lease(&mut context, false);
+    let mut active = lease(&mut context);
     assert!(context.get("joint_member").is_none());
     let action = json!({"action":"joint_compare"});
     assert_eq!(protocol(&active), json!({"joint_member":true}));
@@ -35,7 +35,12 @@ fn joint_compare_requires_an_admitted_read_only_child_on_this_run() {
     assert!(!allows(&active, &action));
     assert!(!submit_once(&active));
     let mut resumed = claim();
-    assert_eq!(protocol(&lease(&mut resumed, true)), json!({}));
+    resumed["continuation"] = json!({"checkpoint": "opaque"});
+    let restored = lease(&mut resumed);
+    assert_eq!(protocol(&restored), json!({"joint_member":true}));
+    assert!(allows(&restored, &action));
+    assert!(blocks(&restored, &json!({"op":"direct"})));
+    assert!(!submit_once(&restored));
     for (path, invalid) in [
         ("/joint_member", Value::Null),
         ("/joint_member", json!("true")),
@@ -53,7 +58,7 @@ fn joint_compare_requires_an_admitted_read_only_child_on_this_run() {
     ] {
         let mut job = claim();
         *job.pointer_mut(path).unwrap() = invalid;
-        let denied = lease(&mut job, false);
+        let denied = lease(&mut job);
         assert_eq!(protocol(&denied), json!({}), "{path}");
         assert!(!allows(&denied, &action));
     }
@@ -73,12 +78,12 @@ fn joint_compare_requires_an_admitted_read_only_child_on_this_run() {
         } else {
             json!({})
         };
-        assert!(!eligible(&lease(&mut job, false)), "{field}");
+        assert!(!eligible(&lease(&mut job)), "{field}");
     }
     let mut ordinary = claim();
     ordinary.as_object_mut().unwrap().remove("joint_member");
     ordinary["order"]["joint_member"] = json!(true);
-    let mut ordinary = lease(&mut ordinary, false);
+    let mut ordinary = lease(&mut ordinary);
     assert_eq!(protocol(&ordinary), json!({}));
     ordinary.member_submit_once = true;
     assert_eq!(protocol(&ordinary), json!({"member_submit_once":true}));
@@ -88,7 +93,7 @@ fn joint_compare_requires_an_admitted_read_only_child_on_this_run() {
 #[tokio::test(start_paused = true)]
 async fn joint_compare_expires_with_the_attempt() {
     let mut job = claim();
-    let active = lease(&mut job, false);
+    let active = lease(&mut job);
     let action = json!({"action":"joint_compare"});
     assert!(allows(&active, &action));
     tokio::time::advance(crate::secretary::STALL_AFTER).await;
@@ -99,8 +104,8 @@ async fn joint_compare_expires_with_the_attempt() {
 #[test]
 fn joint_compare_restricts_outbound_calls_even_when_not_eligible() {
     let mut job = claim();
-    let mut protected = lease(&mut job, false);
-    let ordinary = lease(&mut job, false);
+    let mut protected = lease(&mut job);
+    let ordinary = lease(&mut job);
     for valid in [true, false] {
         protected.member_submit_once = !valid;
         assert_eq!(eligible(&protected), valid);
@@ -109,7 +114,7 @@ fn joint_compare_restricts_outbound_calls_even_when_not_eligible() {
             assert!(blocks(&protected, &request));
             assert!(!blocks(&ordinary, &request));
         }
-        for op in ["direct", "project_question", "project_context"] {
+        for op in ["direct", "contacts", "project_question", "project_context"] {
             let request = json!({"op":op});
             assert!(blocks(&protected, &request));
             assert!(!blocks(&ordinary, &request));
