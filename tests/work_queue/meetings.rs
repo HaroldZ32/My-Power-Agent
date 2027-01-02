@@ -5,6 +5,8 @@ use super::*;
 mod autonomy;
 #[path = "meetings/resident.rs"]
 mod resident;
+#[path = "meetings/revision_rounds.rs"]
+mod revision_rounds;
 #[path = "meetings/unicode.rs"]
 mod unicode;
 

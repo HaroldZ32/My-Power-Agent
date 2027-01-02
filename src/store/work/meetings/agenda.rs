@@ -2,6 +2,10 @@
 //! the parent assignment admits the agenda and freezes its participants.
 use super::*;
 
+pub(super) fn revision_rounds() -> bool {
+    std::env::var("MPA_MEETING_REVISION_ROUNDS").as_deref() == Ok("on")
+}
+
 pub(in crate::store::work) fn migrate(db: &mut Connection) -> rusqlite::Result<()> {
     // The previous deadline was calculated from round_seconds. Preserve the
     // original clock and counts in the audit log, never turn them into a
@@ -146,9 +150,36 @@ impl Meeting {
         }
     }
 
+    // An explicit local amendment replaces the question and invalidates the
+    // prior decision. Deferrals and chair edits can also bump the revision,
+    // so the counter alone is insufficient. Advancing the round consumes the
+    // amendment atomically, even across a restart or a manual next round.
+    pub(super) fn round_amendment(&self, db: &Connection) -> Result<Option<i64>> {
+        if self.inputs.is_empty() || self.question.revision <= 1 {
+            return Ok(None);
+        }
+        let source = db
+            .query_row(
+                "SELECT seq FROM meeting_events
+                 WHERE uid=? AND meeting=? AND round=? AND actor='0' AND kind='amended'
+                   AND body->>'$.question.question_id'=? AND body->>'$.question.revision'=?
+                 ORDER BY seq DESC LIMIT 1",
+                params![
+                    self.instance,
+                    self.id,
+                    self.round,
+                    self.question.question_id,
+                    self.question.revision
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(source.filter(|seq| self.inputs.contains(seq)))
+    }
+
     // Discard envelope changes (cell IDs, call sequence numbers, lexical
     // whitespace and round counters). An A -> B -> A observation is stale.
-    pub(super) fn new_material(&self, db: &Connection, record: bool) -> Result<bool> {
+    pub(super) fn legacy_new_material(&self, db: &Connection, record: bool) -> Result<bool> {
         let mut facts = BTreeSet::new();
         for v in self.opinions(db)? {
             let opinion = &v["body"]["opinion"];
