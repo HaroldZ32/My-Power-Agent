@@ -739,6 +739,7 @@ pub struct Store {
     db: Connection,
     capacity: i64,
     roster: BTreeSet<String>,
+    schedule_replay: Option<work::replay::History>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1146,6 +1147,7 @@ impl Store {
             db,
             capacity,
             roster,
+            schedule_replay: work::replay::History::configured(),
         })
     }
 

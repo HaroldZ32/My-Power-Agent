@@ -36,6 +36,7 @@ mod history;
 mod promotion;
 mod protocol;
 mod questions;
+pub(super) mod replay;
 mod resident;
 mod retries;
 mod revision;
@@ -2455,6 +2456,7 @@ impl Store {
         let mut selected = None;
         let mut meeting = None;
         let mut best = (i64::MAX, i64::MAX);
+        let mut sample = self.schedule_replay.as_ref().map(|_| replay::Sample::new());
         {
             let mut stmt = tx.prepare(
                 "SELECT work_boards.project FROM work_boards JOIN projects ON name=work_boards.project
@@ -2511,6 +2513,9 @@ impl Store {
                     // On that exact tie alternate ordinary work and attendance,
                     // so a Leader can finish an independent order mid-round.
                     let rank = rank_for(last);
+                    if let Some(frame) = &mut sample {
+                        frame.head(&tx, &uid, &p, &board, o, rank);
+                    }
                     let ordinary_turn = meeting.is_some() && rank == best && last > 0
                         && tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM work_runs w JOIN meeting_runs m ON m.run=w.id WHERE w.rowid=?)",
@@ -2603,6 +2608,9 @@ impl Store {
         };
         // The verified input and runtime become known during claim. On
         // exhaustion discard every provisional effect, including any pins.
+        if let Some(frame) = &mut sample {
+            frame.observe_load(&tx);
+        }
         tx.execute_batch("SAVEPOINT prepare_attempt")?;
         let o = &mut b.orders[idx];
         if resuming {
@@ -2709,6 +2717,9 @@ impl Store {
         )?;
         b.save(&tx, &p.name)?;
         tx.commit()?;
+        if let (Some(history), Some(sample)) = (&mut self.schedule_replay, sample) {
+            history.record(sample, &p.name, &b.orders[idx].id, &run);
+        }
         Ok(ControlOutcome::plain(result))
     }
 
