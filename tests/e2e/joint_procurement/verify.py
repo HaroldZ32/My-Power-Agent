@@ -117,6 +117,7 @@ def calculate(data):
     budget = ["supplier as_of fx_version rate total_cny budget_cny balance_cny".split()]
     advice = [f"# 采购建议 · {rules['as_of']} · {rules['fx_version']}",
               "", "|供应商|汇率|到岸价 CNY|建议|", "|---|---:|---:|---|"]
+    totals = []
     for q in offers:
         vendor = q["supplier"]
         currency = q["currency"]
@@ -133,7 +134,12 @@ def calculate(data):
                         q["shipping"], str(original), rate, str(total)])
         budget.append([vendor, rules["as_of"], rules["fx_version"], rate, str(total),
                        rules["budget"], str(balance)])
-        decision = {"A": "备选", "B": "首选，预算内最低价", "C": "超出预算"}[vendor]
+        totals.append((vendor, rate, total))
+    limit = Decimal(rules["budget"])
+    best = min((total for _, _, total in totals if total <= limit), default=None)
+    for vendor, rate, total in totals:
+        decision = "超出预算" if total > limit else (
+            "首选，预算内最低价" if total == best else "备选")
         advice.append(f"|{vendor}|{rate}|{total}|{decision}|")
     return rules, quotes, {
         "research/sources.csv": sources, "research/quotes.csv": quotes, "research/advice.md": advice,
@@ -167,7 +173,7 @@ def export(root):
         data = snapshot_at(base, ("source", "research"))
         projection = verify(data, exporting=True)
         # An interrupted staging directory must not become part of the next input.
-        with tempfile.TemporaryDirectory(dir=root.absolute().parent, prefix=".w21-") as parent:
+        with tempfile.TemporaryDirectory(dir=Path(root).resolve(strict=True).parent, prefix=".w21-") as parent:
             staged = Path(parent) / "batch"
             staged.mkdir(mode=0o700)
             for name, blob in projection.items():

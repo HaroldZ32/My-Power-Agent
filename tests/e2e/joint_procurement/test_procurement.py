@@ -61,6 +61,18 @@ class Procurement(unittest.TestCase):
         self.cli("generate.py", unused, "--example", "unknown", code=2)
         self.assertFalse(unused.exists())
 
+    def test_export_from_a_nested_directory_stages_outside_the_input(self):
+        root = self.ready()
+        via_child = root / "research" / ".."
+        with patch.object(verifier.tempfile, "TemporaryDirectory",
+                          wraps=tempfile.TemporaryDirectory) as staging:
+            exported = export(str(via_child))
+        self.assertEqual(staging.call_args.kwargs["dir"].resolve(), self.home.resolve())
+        self.assertTrue(exported["fields_checked"])
+        shutil.rmtree(root / "handoff")
+        report = self.cli("verify.py", "export", via_child)
+        self.assertEqual(json.loads(report.stdout), exported)
+
     def test_handoff_excludes_originals(self):
         root = self.ready()
         export(root)
