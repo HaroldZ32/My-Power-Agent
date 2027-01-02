@@ -1302,9 +1302,13 @@ fn discard_prepaint_input(
     app: &mut App,
     pending: &mut std::collections::VecDeque<(pointer::Focus, Event)>,
 ) -> io::Result<bool> {
-    drain_prepaint_input(app, pending, || {
+    let cancelled = drain_prepaint_input(app, pending, || {
         terminal_input_pending()?.then(event::read).transpose()
-    })
+    })?;
+    if cancelled {
+        app.finish_handoff_recheck(None, true);
+    }
+    Ok(cancelled)
 }
 
 fn drain_prepaint_input(
@@ -1317,10 +1321,9 @@ fn drain_prepaint_input(
     // Clear both queues. Even if the old focus returns after a refresh,
     // a key entered before it completed did not acknowledge the new view.
     loop {
-        let event = if let Some((focus, event)) = pending.pop_front() {
-            if matches!(event, Event::Key(k) if k.code == KeyCode::Esc) && focus != app.focus() {
-                continue;
-            }
+        // Focus changes twice between the old confirmation and its new
+        // authorized page. Esc can only veto restoration in this drain.
+        let event = if let Some((_, event)) = pending.pop_front() {
             event
         } else if let Some(event) = read()? {
             event
@@ -1399,6 +1402,14 @@ async fn session(
         app.tray_drawn().await;
         listener.drawn(app).await;
         let next = match pending.pop_front() {
+            Some((_, Event::Key(k)))
+                if k.code == KeyCode::Esc
+                    && k.kind != KeyEventKind::Release
+                    && matches!(app.dialog, Some(Dialog::RecheckingHandoff(_))) =>
+            {
+                app.finish_handoff_recheck(None, true);
+                continue;
+            }
             Some((focus, event)) if focus == app.focus() || matches!(event, Event::Resize(..)) => {
                 Input::Terminal(event)
             }

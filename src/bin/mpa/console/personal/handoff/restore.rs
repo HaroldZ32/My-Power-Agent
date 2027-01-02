@@ -347,6 +347,37 @@ mod tests {
     }
 
     #[test]
+    fn handoff_resume_honors_esc_queued_before_a_focus_change() {
+        for before_mask in [true, false] {
+            let (mut app, board, mut next) = setup(None);
+            let confirmation = app.focus();
+            next["view_epoch"] = json!(nonce().unwrap());
+            app.personal_change(&next);
+            let mask = app.focus();
+            assert!(confirmation != mask);
+            assert!(app.install_page(&next, false));
+            // A new page can restore a different panel or tray before
+            // prepaint input is drained. Use a distinct focus in both cases.
+            let previous = if before_mask {
+                confirmation
+            } else {
+                app.personal.peer["address"]["identity"] = json!(nonce().unwrap());
+                mask
+            };
+            assert!(previous != app.focus());
+            let mut pending = std::collections::VecDeque::from([
+                (previous.clone(), Event::Key(KeyCode::Esc.into())),
+                (previous, Event::Key(KeyCode::Char('Y').into())),
+            ]);
+            let cancel = drain_prepaint_input(&mut app, &mut pending, || Ok(None)).unwrap();
+            assert!(cancel && pending.is_empty());
+            app.personal.peer = next["peer"].clone();
+            app.finish_handoff_recheck(Some(Ok(board)), cancel);
+            assert!(app.personal.handoff.is_none() && app.dialog.is_none());
+        }
+    }
+
+    #[test]
     fn handoff_resume_drains_both_queues_before_restoring_a_confirmation() {
         let key = |c| Event::Key(KeyEvent::from(c));
         let escape = key(KeyCode::Esc);
