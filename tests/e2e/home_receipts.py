@@ -175,6 +175,45 @@ def measure(relay):
     assert p95[0] <= 100 and p95[3] <= 500
 
 
+def long_input(relay):
+    def opaque(size):
+        return "".join(chr(0x4E00 + secrets.randbelow(0x5200)) for _ in range(size))
+
+    def received(*expected):
+        # Wait for the socket replies without sending another key to the PTY.
+        relay.lab.until(lambda: sum(len(t) == 3 for t in relay.timings.copy().values()),
+                        lambda n: n >= len(expected), timeout=10)
+        rows = relay.rows()
+        assert [body for _, body, _ in rows] == list(expected)
+        assert [(r["request_id"], r["text"]) for r in relay.attempts] == [
+            (key, body) for key, body, _ in rows]
+
+    with Terminal(relay.lab).open("zh", 112, 46) as tty:
+        raw = opaque(347)
+        assert len(raw.encode()) == 1041  # byte 1024 starts a new UTF-8 character
+        tty.type(raw)
+        tty.keys("Enter")
+        received(raw)
+        tty.wait(ACK, also=(EMPTY,))
+
+        # Cross two read boundaries and keep cursor edits out of the payload.
+        edited = opaque(690)
+        tty.type(edited)
+        tty.keys("Left", "BSpace", "Enter")
+        edited = edited[:-2] + edited[-1]
+        received(raw, edited)
+
+        # Pasted controls stay inert and sending still requires explicit review.
+        pasted = opaque(347)
+        tty.paste(pasted[:341] + "\x03" + pasted[341:])
+        tty.keys("Enter")
+        tty.wait("本次发送的原话")
+        assert len(relay.attempts) == 2
+        tty.keys("y")
+        received(raw, edited, pasted)
+        print("Long UTF-8 typing, cursor edits and reviewed paste received once each", flush=True)
+
+
 def resume(tty, relay, expected):
     tty.keys("F4")
     tty.wait("原样发送", timeout=2)
@@ -231,8 +270,13 @@ def fault_case(relay):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    cases = ["reject", "unknown", "lost", "normal", "blocked"]
+    cases = ["reject", "unknown", "lost", "normal", "blocked", "long-input"]
     parser.add_argument("--case", choices=cases, action="append")
     for case in parser.parse_args().case or cases:
         with fixture(case) as active:
-            (measure if case in ("normal", "blocked") else fault_case)(active)
+            if case == "long-input":
+                long_input(active)
+            elif case in ("normal", "blocked"):
+                measure(active)
+            else:
+                fault_case(active)
