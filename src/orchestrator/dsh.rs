@@ -1,3 +1,4 @@
+mod activity;
 mod permissions;
 
 use crate::memory::config::ensure_private_dir;
@@ -81,6 +82,7 @@ struct AcpHostHandle {
 
 pub struct DshHost {
     interactions: super::host::native::Interactions,
+    activity: Arc<activity::ModelActivity>,
     role: HostRole,
     events: broadcast::Sender<HostEvent>,
     alive: Arc<AtomicBool>,
@@ -163,6 +165,7 @@ impl DshHost {
             role,
             events: events.clone(),
             interactions: Default::default(),
+            activity: Default::default(),
             alive: AtomicBool::new(false).into(),
             intentional_stop: Arc::new(AtomicBool::new(false)),
             pid: Arc::new(StdRwLock::new(None)),
@@ -1146,6 +1149,7 @@ impl DshHost {
                     prev.abort();
                 }
                 st.turn_buffer.clear();
+                self.activity.reset(&session_id);
                 st.permissions = Permissions::start(req_key.clone());
                 st.turn_active = true;
                 st.cancelled_by_host = false;
@@ -1154,6 +1158,7 @@ impl DshHost {
 
         if stdin_tx.send(line).await.is_err() {
             pending.lock().await.remove(&req_key);
+            self.activity.finish(&req_key);
             let mut guard = self.sessions.lock().await;
             if let Some(st) = guard.get_mut(&session_id) {
                 st.turn_active = false;
@@ -1390,6 +1395,7 @@ impl DshHost {
 
         let events = self.events.clone();
         let pending_reader = pending.clone();
+        let activity = self.activity.clone();
         let sessions_ref = self.sessions.clone();
         let ext_to_mpa_ref = self.ext_to_mpa.clone();
         let stdin_reply_tx = stdin_tx.clone();
@@ -1418,6 +1424,7 @@ impl DshHost {
                 {
                     if let Some(key) = val.get("id").and_then(Self::json_id_key) {
                         if let Some(tx) = pending_reader.lock().await.remove(&key) {
+                            activity.finish(&key);
                             if let Some(err_obj) = val.get("error") {
                                 let code = err_obj["code"].as_i64().unwrap_or(-32603);
                                 let msg = err_obj["message"]
@@ -1514,6 +1521,19 @@ impl DshHost {
 
                     let update = &params["update"];
                     let kind = update["sessionUpdate"].as_str().unwrap_or("");
+                    if work_run && !stopping.load(Ordering::SeqCst) && activity::model_chunk(&val) {
+                        let pending = pending_reader.lock().await;
+                        let sessions = sessions_ref.lock().await;
+                        if let Some(st) = sessions.get(&sid) {
+                            activity.observe(
+                                &sid,
+                                ext_sid,
+                                role,
+                                st,
+                                pending.contains_key(&st.permissions.request),
+                            );
+                        }
+                    }
                     if matches!(kind, "tool_call" | "tool_call_update") {
                         if let Some(st) = sessions_ref.lock().await.get_mut(&sid) {
                             if st.active_for(ext_sid, role) {
@@ -1595,6 +1615,7 @@ impl DshHost {
 
             // Fail any pending RPC waiters on EOF so callers don't wait for timeout
             let mut drained = pending_reader.lock().await;
+            activity.clear();
             for (_, tx) in drained.drain() {
                 let _ = tx.send(Err(HostError::HostStopped("dsh acp stdout closed".into())));
             }
@@ -1978,6 +1999,13 @@ impl DshHost {
 }
 
 impl HarnessHost for DshHost {
+    fn last_model_activity(&self, session_id: &str) -> Option<tokio::time::Instant> {
+        if !self.is_alive() || self.intentional_stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.activity.last(session_id)
+    }
+
     fn kind(&self) -> HarnessKind {
         HarnessKind::Dsh
     }
@@ -2496,6 +2524,7 @@ impl HarnessHost for DshHost {
                                 headless_capture_task: None,
                             });
                     entry.permissions = Permissions::default();
+                    self.activity.reset(session_id);
                     entry.meta = meta.clone();
                 }
 
@@ -2688,6 +2717,7 @@ impl HarnessHost for DshHost {
                     let mut guard = self.sessions.lock().await;
                     if let Some(st) = guard.get_mut(session_id) {
                         st.cancelled_by_host = true;
+                        self.activity.reset(session_id);
                         st.turn_active = false;
                         st.permissions = Permissions::default();
                         st.meta.external_session_id.clone()
@@ -2773,6 +2803,7 @@ impl HarnessHost for DshHost {
                 }
             }
             self.ext_to_mpa.lock().await.clear();
+            self.activity.clear();
             self.active_ext_sessions.lock().await.clear();
 
             self.headless.stop_all().await;
