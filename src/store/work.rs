@@ -2108,13 +2108,25 @@ impl Store {
                 ));
             }
             if p.status != "active"
-                && !matches!(action, "issue.cancel" | "issue.risk" | "relation.revoke")
+                && !matches!(
+                    action,
+                    "issue.cancel"
+                        | "issue.risk"
+                        | "relation.revoke"
+                        | "relation.version.revoke"
+                        | "relation.adoption.cancel"
+                )
             {
                 return conflict("project_not_active");
             }
             if matches!(action, "relation.sources" | "relation.adoption.preview") {
                 return Ok(ControlOutcome::plain(relation::adoption::inspect(
                     tx, &scope, &b, req,
+                )?));
+            }
+            if action.starts_with("relation.version.") || action.starts_with("relation.adoption.") {
+                return Ok(ControlOutcome::plain(relation::evidence::request(
+                    tx, &p, &scope, &b, req,
                 )?));
             }
         }

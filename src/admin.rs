@@ -1766,6 +1766,19 @@ async fn work_request(
             return Err(ControlError::Invalid("publication_preview_disabled".into()).into());
         }
     }
+    if request["action"].as_str().is_some_and(|op| {
+        op.starts_with("relation.version.")
+            || op.starts_with("relation.adoption.") && op != "relation.adoption.preview"
+    }) {
+        if state.mode != "live-unix" || state.bearer_token.is_some() {
+            return Err(ControlError::Invalid("version_evidence_local_only".into()).into());
+        }
+        if std::env::var("MPA_VERSION_EVIDENCE").as_deref() != Ok("on")
+            || std::env::var("MPA_PUBLICATION_PREVIEW").as_deref() != Ok("on")
+        {
+            return Err(ControlError::Invalid("version_evidence_disabled".into()).into());
+        }
+    }
     if matches!(
         request["action"].as_str(),
         Some("embedding.preview" | "embedding.rebuild")
