@@ -3,6 +3,7 @@ use super::*;
 use knowledge::uid;
 pub(super) mod adoption;
 pub(super) mod evidence;
+pub(super) use evidence::required;
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("

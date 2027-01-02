@@ -116,7 +116,7 @@ fn references(db: &Connection, project: &str, uid: &str, b: &Board) -> Result<Ve
 }
 
 pub(super) fn inputs(db: &Connection, p: &ProjectRecord, uid: &str) -> Result<Value> {
-    let b = Board::load(db, p)?;
+    let b = migration_board(db, p)?;
     if !p.members.is_empty() || !matches!(p.status.as_str(), "active" | "paused") {
         return conflict("migration_not_available");
     }

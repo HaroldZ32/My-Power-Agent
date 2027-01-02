@@ -121,7 +121,11 @@ pub(crate) const ARRANGEMENT_WRITER: i64 = 65;
 // including when creating new evidence is disabled.
 pub(crate) mod evidence;
 pub(crate) const EVIDENCE_WRITER: i64 = 66;
-pub(crate) const MAILBOX_WRITER: i64 = EVIDENCE_WRITER;
+// Old board serializers ignore and then erase required inputs. Keep the
+// writer fence even when creation of new prerequisites is turned off.
+pub(crate) const REQUIRED_INPUT_WRITER: i64 = 67;
+pub(crate) const MAILBOX_WRITER: i64 = REQUIRED_INPUT_WRITER;
+pub(crate) mod required_inputs;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -406,6 +410,7 @@ impl Database {
             retries::verify(db, min_writer)?;
             arrangements::verify(db, min_writer)?;
             evidence::verify(db, min_writer)?;
+            required_inputs::verify(db, min_writer)?;
             // Writer 54 may predate the optional, independent draft table.
             if has_table(db, "secretary_deferred_drafts")? && (
                 min_writer < PROPOSAL_WRITER
