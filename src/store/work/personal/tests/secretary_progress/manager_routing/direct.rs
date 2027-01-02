@@ -1,5 +1,6 @@
 //! Real mailbox transitions with opaque test data. No host is started.
 use super::*;
+mod next_claim;
 mod organization;
 
 fn open(s: &mut Store) -> Value {

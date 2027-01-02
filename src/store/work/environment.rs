@@ -434,30 +434,38 @@ pub(super) fn observe_installed(db: &Connection, installed: &[&str]) -> Result<(
     Ok(())
 }
 
+pub(super) fn installed_hosts(db: &Connection) -> Result<Option<Vec<String>>> {
+    let observed = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema
+            WHERE name='work_execution_hosts')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )?;
+    if observed {
+        Ok(Some(decode(db.query_row(
+            "SELECT names FROM temp.work_execution_hosts WHERE slot=1",
+            [],
+            |r| r.get(0),
+        )?)?))
+    } else {
+        Ok(None)
+    }
+}
+
 impl Board {
     pub(super) fn hydrate_runtimes(
         &mut self,
         db: &Connection,
         project: &str,
         state: Option<&Path>,
+        installed: Option<&[&str]>,
     ) -> Result<()> {
         if !self.enabled {
             return Ok(());
         }
-        let observed = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_temp_schema
-            WHERE name='work_execution_hosts')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )?;
-        let installed: Option<Vec<String>> = if observed {
-            Some(decode(db.query_row(
-                "SELECT names FROM temp.work_execution_hosts WHERE slot=1",
-                [],
-                |r| r.get(0),
-            )?)?)
-        } else {
-            None
+        let installed = match installed {
+            Some(hosts) => Some(hosts.iter().map(|s| (*s).to_owned()).collect()),
+            None => installed_hosts(db)?,
         };
         for (agent, seat) in &self.seats {
             if let Some(hosts) = &installed {
