@@ -180,12 +180,12 @@ fn joint_leader_review_survives_a_sibling_wake_after_open_or_confirmation() -> R
             assert_eq!(review.inspect()?, reference);
             review.accept(reference)?;
         }
-        let accepted_at: u64 = review.store.db.query_row(
+        let accepted_at: i64 = review.store.db.query_row(
             "SELECT review->>'version' FROM joint_member_grants WHERE run=?",
             [&review.member_run],
             |row| row.get(0),
         )?;
-        assert_eq!(accepted_at, version + 1);
+        assert_eq!(u64::try_from(accepted_at), Ok(version + 1));
     }
     Ok(())
 }
