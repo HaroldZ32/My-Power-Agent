@@ -253,27 +253,38 @@ class Usage(unittest.TestCase):
             ALTER TABLE work_log ADD COLUMN response;
             CREATE TABLE project_instances(project,uid);
             INSERT INTO project_instances VALUES ('p','u'),('q','u2');
+            CREATE TABLE snapshot_runs(run,uid,claim,phase,output);
             CREATE TABLE snapshot_compositions(uid,id,plan,detail,output);
-            INSERT INTO snapshot_compositions VALUES ('u','c',
-              '{"target":"o1","leader":"l","verifier":"w","members":[{"order_id":"o2","owner":"w","run":"m"}]}',
-              '{"check_id":"o3"}','snapshot');
-            -- Even colliding composition ids cannot move a verification between instances.
-            INSERT INTO snapshot_compositions SELECT 'u2',id,plan,detail,output FROM snapshot_compositions;
-            INSERT INTO snapshot_compositions
-              SELECT uid,'other',json_set(plan,'$.members[0].run','m2'),detail,output
-              FROM snapshot_compositions WHERE uid='u';
         """)
         expected = {"original": (None, None)}
 
+        def compose(key, members, *, uid="u", verifier="w"):
+            plan = dict(target="o1", leader="l", verifier=verifier, members=members)
+            db.execute("INSERT INTO snapshot_compositions VALUES(?,?,?,?,?)",
+                       (uid, key, json.dumps(plan), '{"check_id":"o3"}', "snapshot"))
+
+        source = dict(order_id="o2", owner="w", run="m", version=4, base="base", snapshot_id="built", commit=None)
+        compose("c", [source])
+        # Even colliding composition ids cannot move a verification between instances.
+        compose("c", [source], uid="u2")
+        compose("other", [dict(source, run="m2")])
+
         def record(run, order, claim, request=None, *, stage=None, path=None, project="p", uid="u",
-                   state="SUBMITTED", result=None, ended=True, error=None, copies=1, logged=7):
+                   state="SUBMITTED", result=None, ended=True, error=None, copies=1, logged=7,
+                   owner=None, capture=None):
             start = 10 + len(expected) * 10
             expected[run] = (stage, path)
-            owner = "l" if order == "o1" else "w"
+            owner = owner or ("l" if order == "o1" else "w")
             db.execute("INSERT INTO work_runs VALUES(?,?,?,?,?,?,?)",
                        (run, order, start, start + 7 if ended else None, owner, project, json.dumps(result)))
             claim = {"instance": uid, "input": "snapshot", **claim}
             db.execute("INSERT INTO run_environments VALUES(?,?,'{}')", (run, json.dumps(claim)))
+            if result is not None:
+                sealed = dict(uid=uid, order_id=order, order_version=claim["order_version"],
+                              base=claim["input"], input=claim["input"], write_paths=claim.get("write_paths", []))
+                sealed.update(capture or {})
+                db.execute("INSERT INTO snapshot_runs VALUES(?,?,?,'cleaned',?)",
+                           (run, uid, json.dumps(sealed), result["snapshot_id"]))
             if request:
                 response = dict(id=order, state=state)
                 if error:
@@ -293,10 +304,10 @@ class Usage(unittest.TestCase):
                 with self.subTest(run=run):
                     self.assertEqual((row["stage"], row["review_path"]), pair)
 
-        return record, verify
+        return record, verify, compose
 
     def test_requested_requires_a_successful_unambiguous_planning_finish(self):
-        record, verify = self.stage_fixture()
+        record, verify, _ = self.stage_fixture()
         claim = dict(reviews={})
         plan = dict(action="wait", actions=[dict(action="create", owner="w", write_paths=["private"])],
                     single_review=dict(checks="private", verifier="w"))
@@ -318,12 +329,12 @@ class Usage(unittest.TestCase):
         verify()
 
     def test_review_path_uses_the_exact_inputs_and_successful_finish(self):
-        record, verify = self.stage_fixture()
-        record("m", "o2", dict(write_paths=["private"], input="base"), stage="member_implement")
-        record("v", "o3", dict(order_version=2), stage="member_verify",
-               result=dict(action="submit", snapshot_id="verified", passed=True))
-        record("m2", "o2", dict(write_paths=["private"]), project="q", uid="u2", stage="member_implement")
-        record("v2", "o3", {}, project="q", uid="u2", stage="member_verify")
+        record, verify, _ = self.stage_fixture()
+        for suffix, project, uid in [("", "p", "u"), ("2", "q", "u2")]:
+            record("m" + suffix, "o2", dict(write_paths=["private"], input="base", order_version=2),
+                   project=project, uid=uid, stage="member_implement", result=dict(action="submit", snapshot_id="built"))
+            record("v" + suffix, "o3", dict(order_version=2), project=project, uid=uid, stage="member_verify",
+                   result=dict(action="submit", snapshot_id="verified", passed=True))
         record("old", "o3", {}, uid="retired")
         record("meeting", "o3", dict(meeting={}))
         record("root", "o3", dict(reviews={}))
@@ -334,7 +345,8 @@ class Usage(unittest.TestCase):
 
         def submit(run, actions, *, joint=False, delivery=None, composition="c", implementation="m",
                    verification="v", stage="leader_submit", refs=None, **options):
-            m = dict(run=implementation, state="SUBMITTED" if joint else "ACCEPTED")
+            m = dict(run=implementation, state="SUBMITTED" if joint else "ACCEPTED",
+                     owner="w", version=3 if joint else 4, snapshot_id="built", commit=None)
             v = {"run": verification, "state": "SUBMITTED", **(delivery or {})}
             claim = dict(reviews=dict(o2=m, o3=v))
             request = dict(action="submit", actions=actions, integration_id=composition)
@@ -380,6 +392,80 @@ class Usage(unittest.TestCase):
             submit(f"bad-ref-{index}", [member, dict(check, review_ref=ref)], joint=True)
         record("bad-review", "o1", dict(reviews=dict(o2="private", o3=dict(run="v", state="SUBMITTED"))),
                dict(action="submit", actions=both, integration_id="c"), stage="leader_submit")
+        verify()
+
+    def test_standard_checks_the_entire_frozen_selection(self):
+        record, verify, compose = self.stage_fixture()
+
+        def member(run, order, owner, *, writable=True, version=2, base="base", initial=None, **options):
+            claim = dict(input=initial or base, order_version=version)
+            if writable:
+                claim["write_paths"] = ["private"]
+            output = run + "-sealed"
+            capture = {"base": base, **options.pop("capture", {})}
+            record(run, order, claim, owner=owner, capture=capture, stage="member_implement" if writable else None,
+                   result=dict(action="submit", snapshot_id=output), **options)
+            return dict(order_id=order, owner=owner, run=run, base=base,
+                        version=version + 2, snapshot_id=output, commit=None)
+
+        a = member("a", "o2", "w")
+        b = member("b", "o4", "x", version=6, base=a["snapshot_id"], initial="prior-draft")
+        doc = member("doc", "o5", "x", writable=False)
+        foreign = member("foreign", "o4", "x", project="q", uid="u2")
+        broken = member("broken", "o4", "x", capture=dict(input="different"))
+        wrong_version = member("old-version", "o4", "x", capture=dict(order_version=3))
+        record("v", "o3", dict(order_version=2), stage="member_verify",
+               result=dict(action="submit", snapshot_id="verified", passed=True))
+
+        def submit(key, selection, *, expected=None, prior=False, implicit=False, joint=False,
+                   changes=None, omit=None):
+            compose(key, selection)
+            reviews = {}
+            for item in selection:
+                if isinstance(item, dict):
+                    reviews[item["order_id"]] = dict(state="ACCEPTED", **{
+                        k: item[k] for k in ("owner", "run", "version", "snapshot_id", "commit")})
+            reviews["o3"] = dict(run="v", state="ACCEPTED" if prior else "SUBMITTED", owner="w",
+                                 version=4 if prior else 3, snapshot_id="verified", commit=None)
+            check = dict(action="accept", id="o3")
+            if not implicit:
+                check["review_ref"] = "b" * 32
+            actions = [] if prior else [check]
+            if joint:
+                child = selection[0]["order_id"]
+                reviews[child]["state"] = "SUBMITTED"
+                reviews[child]["version"] -= 1
+                actions.append(dict(action="accept", id=child, review_ref="a" * 32))
+            for order, fields in (changes or {}).items():
+                reviews[order].update(fields)
+            if omit:
+                del reviews[omit]
+            request = dict(action="submit", integration_id=key, actions=actions)
+            record(key, "o1", dict(reviews=reviews), request, stage="leader_submit", path=expected)
+
+        submit("multiple", [a, b], expected="standard")
+        submit("claimed", [a, b], implicit=True, expected="standard")
+        submit("already-checked", [a, b], prior=True, expected="standard")
+        submit("with-material", [doc, a, b], expected="standard")
+        submit("material-only", [doc])
+        submit("missing-material", [doc, a], omit="o5")
+        submit("changed-material", [doc, a], changes={"o5": dict(snapshot_id="different")})
+        submit("not-single", [a, b], joint=True)
+        submit("different-verifier", [b], joint=True)
+        submit("empty", [])
+        submit("missing-last", [a, b], omit="o4")
+        submit("unaccepted", [a, b], changes={"o4": dict(state="SUBMITTED", version=7)})
+        submit("different-run", [a, b], changes={"o4": dict(run="a")})
+        submit("different-owner", [a, b], changes={"o4": dict(owner="w")})
+        submit("different-version", [a, b], changes={"o4": dict(version=9)})
+        submit("different-output", [a, b], changes={"o4": dict(snapshot_id="different")})
+        for name, invalid in [
+                ("duplicate", a), ("scalar", "private"), ("cross-project", foreign),
+                ("different-input", broken), ("different-claim", wrong_version),
+                ("wrong-owner", dict(b, owner="w")), ("wrong-base", dict(b, base="base")),
+                ("wrong-version", dict(b, version=9)), ("wrong-output", dict(b, snapshot_id="other")),
+                ("same-as-check", dict(b, order_id="o3"))]:
+            submit(name, [a, invalid])
         verify()
 
 

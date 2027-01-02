@@ -63,6 +63,7 @@ def _stages(db):
     if not (_columns(db, "work_runs", "project", "result")
             and _columns(db, "project_instances", "project", "uid")
             and _columns(db, "work_log", "project", "request_id", "response")
+            and _columns(db, "snapshot_runs", "uid", "run", "phase", "claim", "output")
             and _columns(db, "snapshot_compositions", "uid", "id", "plan", "detail", "output")):
         return {}
     result = {}
@@ -75,6 +76,18 @@ def _stages(db):
           WHERE json_type(e.claim,'$.input')='text' AND e.claim->>'meeting' IS NULL),
         members AS (
           SELECT * FROM scoped WHERE json_type(claim,'$.reviews') IS NULL),
+        deliveries AS (
+          -- A reworked member can start from a different input than its base.
+          SELECT m.*,s.output,s.claim->>'base' AS base,json_array_length(s.claim,'$.write_paths') AS writes
+          FROM members m JOIN snapshot_runs s ON s.run=m.run AND s.uid=m.uid
+            AND s.phase IN ('finished','cleaned') AND s.claim->>'order_id'=m.order_id
+            AND s.claim->>'input'=m.claim->>'input' AND m.claim->>'input'<>''
+            AND s.claim->>'order_version'=m.claim->>'order_version'
+            AND json_type(m.claim,'$.order_version')='integer'
+            AND json_type(s.claim,'$.write_paths')='array'
+            AND s.claim->'write_paths'=coalesce(m.claim->'write_paths','[]')
+          WHERE m.result->>'action'='submit' AND json_type(m.result,'$.snapshot_id')='text'
+            AND s.output=m.result->>'snapshot_id' AND s.output<>''),
         checks AS (
           SELECT c.id AS composition,m.*
           FROM snapshot_compositions c JOIN members m ON m.uid=c.uid
@@ -103,6 +116,33 @@ def _stages(db):
         reviews AS (
           SELECT l.run,r.key,CASE WHEN r.type='object' THEN r.value END AS value
           FROM leaders l JOIN json_each(l.claim,'$.reviews') r WHERE l.stage='leader_submit'),
+        selection AS (
+          SELECT c.uid,c.id,c.detail->>'check_id' AS check_id,json_array_length(c.plan,'$.members') AS size,
+                 CASE WHEN j.type='object' THEN j.value END AS item
+          FROM snapshot_compositions c JOIN json_each(c.plan,'$.members') j
+          WHERE json_type(c.plan,'$.members')='array'),
+        implementations AS (
+          -- The frozen plan records the accepted version. single_review projects
+          -- that acceptance while the actual claim still sees SUBMITTED.
+          SELECT l.run,min(m.value->>'state'='ACCEPTED') AS all_accepted,
+                 CASE WHEN count(*)=1 THEN min(m.key) END AS only_child,
+                 CASE WHEN count(*)=1 THEN min(d.owner) END AS only_owner
+          FROM leaders l JOIN selection f ON f.uid=l.uid AND f.id=l.request->>'integration_id'
+          JOIN reviews m ON m.run=l.run AND m.key=f.item->>'order_id' AND m.key<>f.check_id
+          JOIN deliveries d ON d.project=l.project AND d.uid=l.uid AND d.order_id=m.key
+            AND d.run=f.item->>'run' AND d.run=m.value->>'run'
+            AND d.owner=f.item->>'owner' AND d.owner=m.value->>'owner'
+            AND d.base=f.item->>'base' AND d.base<>''
+            AND d.output=f.item->>'snapshot_id' AND d.output=m.value->>'snapshot_id'
+            AND d.ended_ms BETWEEN d.started_ms AND l.started_ms
+          WHERE NOT EXISTS (SELECT 1 FROM checks WHERE run=d.run)
+            AND json_type(f.item,'$.version')='integer' AND json_type(m.value,'$.version')='integer'
+            AND f.item->>'version'=(d.claim->>'order_version')+2
+            AND m.value->>'version'=(f.item->>'version')-
+                CASE m.value->>'state' WHEN 'ACCEPTED' THEN 0 WHEN 'SUBMITTED' THEN 1 END
+          -- selection expands dependencies, including read-only material.
+          GROUP BY l.run HAVING count(*)=max(f.size) AND count(DISTINCT m.key)=max(f.size)
+            AND max(d.writes)>0),
         actions AS (
           SELECT l.run,l.request->'review_refs' AS refs,CASE WHEN a.type='object' THEN a.value END AS action
           FROM leaders l JOIN json_each(l.request,'$.actions') a
@@ -120,10 +160,11 @@ def _stages(db):
           GROUP BY run,child HAVING count(*)=1),
         submissions AS (
           SELECT l.run,
-            CASE WHEN m.value->>'state'='SUBMITTED' AND v.value->>'state'='SUBMITTED'
+            CASE WHEN NOT i.all_accepted AND i.only_owner=vr.owner AND vr.owner<>l.owner
+                      AND v.value->>'state'='SUBMITTED'
                       AND json_array_length(l.request,'$.actions')=2
                       AND ma.direct AND va.direct AND ma.ref<>va.ref THEN 'single_review'
-                 WHEN m.value->>'state'='ACCEPTED' AND (
+                 WHEN i.all_accepted AND (
                       (v.value->>'state'='SUBMITTED' AND json_array_length(l.request,'$.actions')=1
                        AND va.ref IS NOT NULL)
                       OR (
@@ -140,24 +181,22 @@ def _stages(db):
                                    (json_type(l.request,'$.actions')='array' AND json_array_length(l.request,'$.actions')=0))
                               AND NOT EXISTS (SELECT 1 FROM json_each(l.request,'$.review_refs'))
                               AND v.value->>'version'=(vr.claim->>'order_version')+2))
-                        AND v.value->>'snapshot_id'=vr.result->>'snapshot_id'
-                        AND vr.result->>'action'='submit' AND json_type(vr.result,'$.passed')='true'
-                        AND vr.ended_ms BETWEEN vr.started_ms AND l.started_ms))
+                        AND json_type(v.value,'$.snapshot_id')='text' AND v.value->>'snapshot_id'=proof.output))
                    THEN 'standard'
             END AS path
           FROM leaders l JOIN snapshot_compositions c ON c.uid=l.uid
             AND c.id=l.request->>'integration_id' AND c.plan->>'target'=l.order_id
             AND c.plan->>'leader'=l.owner AND c.output=l.claim->>'input'
-          JOIN reviews m ON m.run=l.run AND m.key=c.plan->>'$.members[0].order_id'
+          JOIN implementations i ON i.run=l.run
           JOIN reviews v ON v.run=l.run AND v.key=c.detail->>'check_id'
-          JOIN members mr ON mr.project=l.project AND mr.uid=l.uid AND mr.order_id=m.key
-            AND mr.run=c.plan->>'$.members[0].run' AND mr.run=m.value->>'run'
-            AND mr.owner=c.plan->>'$.members[0].owner' AND json_array_length(mr.claim,'$.write_paths')>0
           JOIN checks vr ON vr.project=l.project AND vr.uid=l.uid AND vr.composition=c.id
             AND vr.run=v.value->>'run' AND vr.order_id=v.key
+          JOIN deliveries proof ON proof.run=vr.run AND proof.base=c.output
+            AND proof.ended_ms BETWEEN proof.started_ms AND l.started_ms
+            AND json_type(proof.result,'$.passed')='true' AND proof.writes=0
           LEFT JOIN accepts va ON va.run=l.run AND va.child=v.key
-          LEFT JOIN accepts ma ON ma.run=l.run AND ma.child=m.key
-          WHERE json_array_length(c.plan,'$.members')=1 AND m.key<>v.key AND l.settled='SUBMITTED'
+          LEFT JOIN accepts ma ON ma.run=l.run AND ma.child=i.only_child
+          WHERE l.settled='SUBMITTED'
             AND coalesce(json_type(l.request,'$.review_refs'),'object')='object')
         SELECT l.run,l.stage,
           CASE WHEN l.stage='leader_plan' AND l.settled='WAITING'
