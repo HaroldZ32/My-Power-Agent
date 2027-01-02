@@ -4,6 +4,13 @@ use personal::tray::{Tray, LANES};
 fn safe(value: &Value) -> String {
     visible(text(value)).replace('\n', " ")
 }
+fn summary(item: &Value) -> String {
+    let mut brief = safe(&item["summary"]);
+    if item["truncated"] == true {
+        brief.push('…');
+    }
+    brief
+}
 fn at(value: &Value) -> String {
     value
         .as_i64()
@@ -28,6 +35,7 @@ fn label(item: &Value) -> &'static str {
         "decision_expired" => tr("Decision expired", "决定已过期"),
         "project_changed" => tr("Project changed", "项目已变化"),
         "pending_approval" | "review_required" => tr("Review needed", "待你审批"),
+        "approval_unavailable" => tr("Approval no longer available", "原审批已失效"),
         "unanswered" => tr("Reply needed", "等你回答"),
         "paused" => tr("Paused", "已暂停"),
         _ if !items(&item["pending"]).is_empty() => tr("Decision needed", "待你决定"),
@@ -79,7 +87,7 @@ fn list(area: Rect, f: &mut Frame, t: &Tray) {
             format!("   {prefix}").fg(ACCENT),
             format!("   ·   {}", at(&item["created_ms"])).fg(MUTED),
         ])];
-        let summary = safe(&item["summary"]);
+        let summary = summary(item);
         if area.height >= 7 {
             lines.push(Line::from(format!("  {summary}")).fg(INK))
         } else {
@@ -98,7 +106,7 @@ fn list(area: Rect, f: &mut Frame, t: &Tray) {
 
 fn timeline(t: &Tray) -> (Vec<Line<'static>>, String) {
     let item = &t.detail;
-    let mut lines = vec![Line::from(safe(&item["summary"])).fg(INK).bold()];
+    let mut lines = vec![Line::from(summary(item)).fg(INK).bold()];
     let owner = match text(&item["handler"]) {
         "human" => tr("You", "你"),
         "manager" => tr("General manager", "总经理"),

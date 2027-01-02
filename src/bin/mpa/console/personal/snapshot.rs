@@ -78,6 +78,20 @@ impl App {
     pub(super) fn install_page(&mut self, page: &Value, older: bool) -> bool {
         match self.personal.cursor.page(page, older) {
             Decision::Apply => {
+                // A connected host changes order_attempts without rotating
+                // the authorization epoch. Re-read the open list or detail
+                // after a newer full page, never on history or stale replies.
+                if !older
+                    && self.personal.tray.as_ref().is_some_and(|tray| {
+                        !tray.refreshing() && tray.checks.is_empty() && tray.result.is_none()
+                    })
+                {
+                    let thread = &mut self.personal;
+                    thread.tray = thread
+                        .tray
+                        .take()
+                        .and_then(|tray| tray.suspend(thread.identity(), &thread.session));
+                }
                 if !older
                     && self.personal.peer["address"]["role"] == "leader"
                     && self.personal.peer["address"] != page["peer"]["address"]

@@ -320,6 +320,35 @@ mod tests {
     }
 
     #[test]
+    fn tray_follows_same_epoch_updates_without_rolling_back_or_interrupting_a_note() {
+        let mut app = home();
+        let peer = json!({"address":{"role":"secretary","identity":opaque()}});
+        let session = opaque();
+        let page = |seq: u64| json!({"view_epoch":"e","snapshot_seq":seq,"peer":peer,"session":session,"items":[]});
+        assert!(app.install_page(&page(9), false));
+        let d = detail(&target());
+        app.personal.tray = Some(Tray {
+            detail: d.clone(),
+            ..Default::default()
+        });
+        app.personal_change(&page(12));
+        assert!(!app.install_page(&page(11), false));
+        assert!(app.install_page(&page(15), true));
+        assert_eq!(app.personal.tray.as_ref().unwrap().detail, d);
+        assert!(app.install_page(&page(12), false));
+        let stale = app.personal.tray.as_ref().unwrap();
+        assert!(stale.refreshing() && stale.detail.is_null());
+        app.personal.tray = Some(Tray {
+            detail: d,
+            checks: vec![json!({"run":opaque()})],
+            note: Some(Editor::default()),
+            ..Default::default()
+        });
+        assert!(app.install_page(&page(13), false));
+        assert!(app.personal.tray.as_ref().unwrap().note.is_some());
+    }
+
+    #[test]
     fn tray_acknowledges_only_the_visible_manager_occurrence_and_revision() {
         let mut row = detail(&target());
         row["notices"] = json!({"items":[]});
