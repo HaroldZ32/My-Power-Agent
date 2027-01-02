@@ -49,14 +49,36 @@ const TRIAL: &str = r#"    enabled = os.environ["TRIAL"] != "off"
         if info["is_leader"]:
             items=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
             if not items:
+                assert bool(job.get("single_review_available"))==(enabled and not independent),job
                 child=create(job["id"],write_paths=["src/result"])
                 child["outcome"]=job["outcome"]
                 reply=wait(child)
+                if os.environ["TRIAL"]!="on":
+                    reply["single_review"]=dict(verifier="62",checks=job["outcome"])
                 if job.get("planning"):
                     reply["plan"]=dict(scope=job["id"],acceptance=job["id"],verification=job["id"],write_paths=child["write_paths"])
                 return reply
             if items[-1]["state"]!="SUBMITTED":return wait()
             review=dict(action="accept",id=items[-1]["id"],note=job["id"])
+            if os.environ["TRIAL"]=="single":
+                assert len(items)==2 and all(c["state"]=="SUBMITTED" for c in items),items
+                group=job["integration"]
+                assert group["kind"]=="single_review" and group["check_id"]==items[1]["id"]
+                assert snap["input"]==group["snapshot_id"] and not snap["write_paths"]
+                assert items[1]["integration_check"]["passed"] and not items[1]["integration_check"]["independent"]
+                actions=[dict(review,id=c["id"]) for c in items]
+                submit=dict(result,actions=actions,integration_id=group["id"])
+                for c,a in zip(items,actions):
+                    assert work(action="preview",result=submit)["error"]=="stale_child_review"
+                    observation=call("project_candidate",action="file",path="src/result",order_id=c["id"],version=c["version"])
+                    a["review_ref"]=observation["review_ref"]
+                assert actions[0]["review_ref"]!=actions[1]["review_ref"]
+                forged=dict(submit,actions=[dict(actions[0],review_ref=actions[1]["review_ref"]),actions[1]])
+                assert work(action="preview",result=forged)["error"]=="stale_child_review"
+                preview=work(action="preview",result=submit)
+                assert preview.get("review_id"),preview
+                assert all(o["state"]=="SUBMITTED" for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"])
+                return submit
             if not job.get("integration"):
                 return dict(wait(review),integrate=dict(orders=[items[0]["id"]],verifier="63" if independent else "62",
                     independent=independent,checks=job["outcome"]))
@@ -92,7 +114,7 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
-    for mode in ["on", "off", "independent", "late"] {
+    for mode in ["single", "on", "off", "independent", "late"] {
         let p = TestProject::new();
         let ws = &p.ws;
         let path = create_stub_harness_bin_dir(&ws.root, &["dsh"]);
@@ -112,6 +134,10 @@ async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
                 ("MPA_DSH_SOURCE_HOME", home.to_str().unwrap()),
                 ("HOME", home.to_str().unwrap()),
                 ("ACKS", home.to_str().unwrap()),
+                (
+                    "MPA_SINGLE_REVIEW",
+                    if mode == "off" { "off" } else { "on" },
+                ),
                 (
                     "MPA_MEMBER_SUBMIT_ONCE",
                     if mode == "off" { "off" } else { "on" },
@@ -172,6 +198,15 @@ async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
             assert!(root["integration"].is_null());
         } else {
             assert_eq!(root["state"], "SUBMITTED", "{mode}: {board}");
+            let history = p.work(json!({"action":"run.history","order_id":root["id"]}));
+            assert_eq!(
+                history["items"].as_array().unwrap().len(),
+                if mode == "single" { 2 } else { 3 },
+                "{mode}: {board}"
+            );
+            assert_eq!(root["integration"]["kind"], "goal");
+            assert_eq!(board["orders"][2]["state"], "ACCEPTED");
+            assert_eq!(board["orders"][3]["state"], "ACCEPTED");
             let v = p.work(approve(&board, 1));
             assert_eq!(v["local_only"], true);
             assert_eq!(v["verification"]["independent"], mode == "independent");

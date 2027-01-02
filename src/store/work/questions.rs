@@ -272,6 +272,13 @@ impl Board {
 }
 
 impl Order {
+    // Saving the first delegation can create a private wait record.
+    // It must never make a real user decision eligible for batching.
+    pub(super) fn only_internal_wait(&self) -> bool {
+        matches!(self.questions.as_slice(), [q] if self.parent.is_none() && q.internal==Some(true)
+            && q.asked_by==self.owner && q.answer.is_none() && q.options.is_null())
+    }
+
     fn open_question(&self) -> Option<&Question> {
         let qid = self.question_id.as_deref()?;
         self.questions

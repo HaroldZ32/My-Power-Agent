@@ -96,6 +96,34 @@ fn submit() -> Value {
 }
 
 #[test]
+fn single_review_requires_offer_then_two_current_submissions() {
+    let mut plan = claim();
+    plan["order"]["planning"] = json!(false);
+    assert!(snapshot(&plan).is_none());
+    plan["order"]["single_review_available"] = json!(true);
+    let brief = snapshot(&plan).unwrap();
+    assert!(brief.contains("result.single_review"));
+    assert!(brief.contains("Omit result.plan"));
+    plan["order"]["require_independent"] = json!(true);
+    assert!(snapshot(&plan).is_none());
+    assert!(!leader_guidance(&plan["order"]).contains("result.single_review"));
+
+    let mut job = submit();
+    job["order"]["integration"]["kind"] = json!("single_review");
+    assert!(snapshot(&job).is_none());
+    job["board"]["orders"][2]["state"] = json!("SUBMITTED");
+    for passed in [true, false] {
+        job["board"]["orders"][0]["integration_check"]["passed"] = json!(passed);
+        assert_eq!(phase(&job), Some(Phase::Joint));
+        assert!(snapshot(&job)
+            .unwrap()
+            .contains("exactly two accept actions"));
+    }
+    job["board"]["orders"][0]["integration_check"]["independent"] = json!(true);
+    assert!(snapshot(&job).is_none());
+}
+
+#[test]
 fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
     for job in [claim(), review(), submit()] {
         let guidance = leader_guidance(&job["order"]);
