@@ -7,9 +7,10 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 
 from harness_profiles import send_event
-from pi_model_activity import Streaming, observation
+from pi_model_activity import observation
 from roadmap_lab import Lab, nonce
 from run_tool_profiles import RunTools
 from work_checkpoint import receipt
@@ -19,24 +20,25 @@ def block(event, **payload):
     return send_event(event, dict(type=event, index=0, **payload))
 
 
-class DshStreaming(Streaming):
+class DshStreaming(RunTools):
     @staticmethod
     def route(api, req):
         reply = RunTools.route(api, req)
-        if api.posts != 1:
+        if api.posts > 2:
             return reply
-        assert req["stream"] and api.checked == 0
+        assert req["stream"] and api.checked == api.posts - 1
         names = [t["name"] for t in req["tools"]]
         for tool in ("whoami", "project_candidate", "project_work"):
             assert any(name.endswith(tool) for name in names), tool
 
-        # One Anthropic message. Delay the entire first tool block until after
-        # the live observation, including its name and empty arguments.
+        # DSH emits ACP updates on committed messages, not on each provider
+        # delta. Commit one real message before the deadline, then withhold
+        # the candidate tool until the second observation.
         head, *events = reply.rstrip("\n").split("\n\n")
         kind = api.delta_kind
         prefix = block("content_block_start", content_block={"type": kind, kind: ""})
         frames = "".join(block("content_block_delta", delta={"type": kind + "_delta", kind: nonce()})
-                         for _ in range(api.frames))
+                         for _ in range(api.frames[api.posts - 1]))
         tail = block("content_block_stop")
         for event in events:
             payload = json.loads(event.split("\ndata: ", 1)[1])
@@ -47,11 +49,42 @@ class DshStreaming(Streaming):
         return head + "\n\n" + prefix + frames + tail
 
     def write_events(self, reply):
-        if self.server.posts == 1:
-            # Only the deltas count toward Streaming's timed frame budget.
-            message, start, reply = reply.split(b"\n\n", 2)
+        api = self.server
+        post = api.posts
+        if post > 2:
+            return super().write_events(reply)
+        try:
+            count = api.frames[post - 1]
+            message, start, *frames, tail = reply.split(b"\n\n", count + 2)
+            assert len(frames) == count
+            started = time.monotonic()
+            if post == 1:
+                api.started = started
             self.wfile.write(message + b"\n\n" + start + b"\n\n")
-        super().write_events(reply)
+            for n, frame in enumerate(frames, 1):
+                self.wfile.write(frame + b"\n\n")
+                self.wfile.flush()
+                if api.stop.wait(max(0, started + n * api.interval - time.monotonic())):
+                    return
+            api.elapsed = time.monotonic() - api.started
+            live = observation(api.lab)
+            assert live["state"] == "running" and live["ended_ms"] is None
+            assert live["progress_ms"] is None and live["checkpoint"] is None
+            assert live["checkpoints"] == 0 and api.posts == post
+            if post == 1:
+                api.live = live
+            else:
+                assert all(live[k] == api.live[k] for k in ("run", "owner", "host_group"))
+                if api.long:
+                    assert live["heartbeat_ms"] - live["started_ms"] >= 299_000
+            print(json.dumps(dict(seconds=round(api.elapsed, 3), frames=count,
+                                  checkpoints=0, tool_calls=post - 1)), flush=True)
+            self.wfile.write(tail)
+        except (AssertionError, OSError, TypeError, ValueError) as exc:
+            api.error = f"stream {post}: {type(exc).__name__} at line {exc.__traceback__.tb_lineno}"
+        finally:
+            if post == 2 or api.error:
+                api.streamed.set()
 
 
 def read_candidate(api, req, turns):
@@ -76,7 +109,7 @@ def exercise(long, text=False):
                                           cwd=folder, text=True, timeout=15).strip()
         assert version, "DSH version unavailable"
         api.lab, api.long = lab, long
-        api.frames, api.interval = (21, 15) if long else (3, 1)
+        api.frames, api.interval = ((16, 5), 15) if long else ((2, 1), 1)
         api.stop, api.streamed = threading.Event(), threading.Event()
         api.delta_kind = "text" if text else "thinking"
         api.required, api.post_limit = "project_candidate", 4
@@ -89,7 +122,7 @@ def exercise(long, text=False):
         lab.profile("reader", model="deepseek-official/deepseek-v4-flash")
         lab.write(action="join", agent=api.owner, harness="dsh", profile_id="reader", revision=1)
         lab.write(action="leader", agent=api.owner)
-        duration = api.frames * api.interval
+        duration = sum(api.frames) * api.interval
         print(json.dumps(dict(dsh=version, planned_seconds=duration, delta=api.delta_kind)), flush=True)
         lab.write(action="create", scope=nonce(), outcome=nonce(), acceptance=nonce(),
                   dispatch_intent="execute", work_kind="read_only")
@@ -118,7 +151,7 @@ def exercise(long, text=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--long", action="store_true", help="315 s of real DSH streaming")
+    mode.add_argument("--long", action="store_true", help="315 s across two DSH messages")
     mode.add_argument("--short", action="store_true", help="3 s protocol smoke (default)")
     parser.add_argument("--text", action="store_true", help="stream text instead of thinking deltas")
     if not __debug__:
