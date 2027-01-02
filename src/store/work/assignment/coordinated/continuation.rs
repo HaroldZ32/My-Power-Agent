@@ -43,6 +43,15 @@ fn eligible(db: &Connection, turn: &Value, r: &facts::Record) -> Result<bool> {
         && live.leader)
 }
 
+// A non-anchor member already belongs to its original objective. Do not
+// treat an issued member as a standalone order, even after a local edit.
+fn standalone(db: &Connection, r: &facts::Record) -> Result<bool> {
+    Ok(r.order.is_some()
+        && !db
+            .prepare_cached("SELECT 1 FROM arrangement_members WHERE assignment_id=?")?
+            .exists([&r.id])?)
+}
+
 // Only secretary-created proposals can be extended here. Locally edited
 // plans remain under the user's control and are never imported by a model.
 pub(in crate::store::work) fn offer(
@@ -74,7 +83,7 @@ pub(in crate::store::work) fn offer(
     ).optional()?;
     let revision = match latest {
         Some((rev, true)) => rev,
-        None if r.order.is_some() => 0,
+        None if standalone(tx, &r)? => 0,
         _ => return Ok(()),
     };
     if !tx.prepare("SELECT 1 FROM assignments WHERE id=? AND origin_turn<>? AND issuer='0' AND device='local'")?
@@ -141,7 +150,7 @@ pub(super) fn append(
          "request_id":call});
     let mut members = Vec::new();
     if previous == 0 {
-        if r.order.is_none() {
+        if !standalone(tx, &r)? {
             return Err(unavailable());
         }
         let start = ext.start.ok_or_else(malformed)?;

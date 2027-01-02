@@ -47,6 +47,8 @@ fn coordinated_continuation_preserves_original_checks_and_only_dispatches_new_sl
     assert_eq!(orders(&s), 2);
     let a = &original["items"][0];
     let t2 = later(&mut s, &t);
+    let member = details(&mut s, &t2, &original["items"][1]);
+    assert!(member.get("continue_from").is_none());
     let expected =
         json!({"assignment_ref":a["assignment_ref"],"revision":1,"arrangement_revision":1});
     let fresh = more(&args, &expected);
@@ -145,6 +147,56 @@ fn coordinated_continuation_will_not_enroll_a_private_revision_or_a_revoked_anch
         );
         verify(&s);
     }
+}
+
+#[test]
+fn coordinated_continuation_rechecks_standalone_membership_at_registration() {
+    let (mut s, t, mut args) = example();
+    args.as_object_mut().unwrap().remove("arrangement");
+    let first = register(&mut s, &t, &args, true).unwrap();
+    assert!(advance(&mut s));
+    for entry in phase(&mut s, "pending", &Value::Null)
+        .unwrap()
+        .as_array()
+        .unwrap()
+    {
+        let single = phase(&mut s, "inspect", entry).unwrap()["ticket"].clone();
+        phase(&mut s, "send", &single).unwrap();
+        tool(&mut s, &single, "manager_submit", &submit(&single)).unwrap();
+        phase(&mut s, "finish", &single).unwrap();
+    }
+    let t2 = later(&mut s, &t);
+    let (a, b) = (&first["items"][0], &first["items"][1]);
+    let pin = details(&mut s, &t2, b)["continue_from"].clone();
+    assert_eq!(pin["arrangement_revision"], 0);
+    let members = first["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            json!({"assignment_ref":o["assignment_ref"],"operation_id":o["operation_id"],
+            "revision":o["revision"],"required":true,"deliverable":mint_random_hex(8).unwrap()})
+        })
+        .collect::<Vec<_>>();
+    let local = json!({"action":"personal.arrangement.save","assignment_ref":a["assignment_ref"],
+        "operation_id":a["operation_id"],"revision":1,"expected_revision":0,
+        "request_id":mint_random_hex(8).unwrap(),"purpose":mint_random_hex(8).unwrap(),"members":members});
+    let tx = s.db.transaction().unwrap();
+    crate::store::work::assignment::arrangement(
+        &tx,
+        t["to"]["identity"].as_str().unwrap(),
+        &local,
+        true,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let mut fresh = more(&args, &pin);
+    fresh["arrangement"]["start"] = json!({"purpose":mint_random_hex(9).unwrap(),
+        "original_deliverable":mint_random_hex(10).unwrap()});
+    assert!(register(&mut s, &t2, &fresh, true).is_err());
+    assert_eq!(count(&s, "SELECT count(*) FROM arrangement_revisions"), 1);
+    assert_eq!(count(&s, "SELECT count(*) FROM assignments"), 2);
+    assert_eq!(orders(&s), 2);
 }
 
 #[test]
