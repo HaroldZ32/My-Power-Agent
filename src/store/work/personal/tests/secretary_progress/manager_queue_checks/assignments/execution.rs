@@ -459,6 +459,87 @@ fn assignment_progress_distinguishes_issuance_and_an_unknown_launch_outcome() {
 }
 
 #[test]
+fn assignment_progress_rechecks_an_off_roster_owner_and_a_missing_attempt() {
+    let (mut s, t, _) = issue_order();
+    let turn = next(&mut s, &t);
+    let root = s.next_work(None).unwrap().value;
+    let child = delegate(&mut s, &root);
+    let run = field(&child, "run").unwrap();
+    unknown(&mut s, run);
+    // The order retains its recorded owner after the seat is gone. Change
+    // the profile and the receipt independently of the board revision.
+    s.db.execute(
+        "UPDATE work_boards SET body=json_remove(body,'$.seats.8382','$.appointments.8382') WHERE project='delta'",
+        [],
+    ).unwrap();
+    s.db.execute(
+        "UPDATE order_attempts SET waiting_for='checked_no_effect' WHERE run=?",
+        [run],
+    )
+    .unwrap();
+    let lookup = |s: &mut Store| {
+        read(
+            s,
+            &turn,
+            "chat_lookup",
+            json!({"view":"attention","project":"delta","order_id":child["order_id"]}),
+        )
+    };
+    let first = lookup(&mut s);
+    assert_eq!(first["order"]["owner"], "8382");
+    assert!(first["order"]["owner_role"].is_null());
+    assert!(first["order"]["execution_attempt"].is_null());
+    assert_eq!(lookup(&mut s)["reused"], true);
+    let identity = address::person(&s.db, "8382").unwrap().address.identity;
+    let replace = |s: &Store, id: &str| {
+        s.db.execute(
+            "UPDATE person_profiles SET identity=? WHERE agent='8382'",
+            [id],
+        )
+        .unwrap();
+    };
+    replace(&s, &opaque());
+    let hidden = lookup(&mut s);
+    assert_ne!(hidden["reused"], true);
+    assert_eq!(hidden["order"]["owner"], "");
+    assert!(hidden["order"]["owner_name"].is_null());
+    replace(&s, &identity);
+    let restored = lookup(&mut s);
+    assert_ne!(restored["reused"], true);
+    assert_eq!(restored["order"]["owner"], "8382");
+    assert_eq!(
+        restored["order"]["owner_name"],
+        first["order"]["owner_name"]
+    );
+    let new_name = opaque();
+    s.db.execute(
+        "UPDATE person_profiles SET display_name=? WHERE agent='8382'",
+        [&new_name],
+    )
+    .unwrap();
+    let renamed = lookup(&mut s);
+    assert_ne!(renamed["reused"], true);
+    assert_eq!(renamed["order"]["owner_name"], new_name);
+    assert!(renamed["order"]["owner_role"].is_null());
+    s.db.execute(
+        "UPDATE order_attempts SET waiting_for=NULL WHERE run=?",
+        [run],
+    )
+    .unwrap();
+    let pending = lookup(&mut s);
+    assert_ne!(pending["reused"], true);
+    assert_eq!(pending["order"]["execution_attempt"], "outcome_unknown");
+    assert_eq!(pending["version"], first["version"]);
+    assert_eq!(pending["activity_version"], first["activity_version"]);
+    let missing = json!({"view":"progress","project":"delta","order_id":opaque()});
+    assert_eq!(
+        read(&mut s, &turn, "chat_lookup", missing.clone())["found"],
+        false
+    );
+    assert_eq!(read(&mut s, &turn, "chat_lookup", missing)["reused"], true);
+}
+
+#[test]
 fn assignment_progress_distinguishes_member_work_and_historical_ownership() {
     let (mut s, t, _) = issue_order();
     let turn = next(&mut s, &t);
@@ -500,7 +581,8 @@ fn assignment_progress_distinguishes_member_work_and_historical_ownership() {
 
 #[test]
 fn assignment_execution_cancel_preserves_the_unknown_result_warning() {
-    let (mut s, rec, job) = issued();
+    let (mut s, t, rec) = issue_order();
+    let job = s.next_work(None).unwrap().value;
     let version = unknown(&mut s, field(&job, "run").unwrap());
     let status = current(&s);
     assert_eq!(status["phase"], "reconcile");
@@ -517,6 +599,23 @@ fn assignment_execution_cancel_preserves_the_unknown_result_warning() {
     assert_eq!(d["state"], "cancelled");
     assert_eq!(d["lane"], "decision");
     assert_eq!(d["actions"], json!(["history", "inspect_run"]));
+    let turn = next(&mut s, &t);
+    let page = read(
+        &mut s,
+        &turn,
+        "chat_lookup",
+        json!({"view":"progress","project":"delta"}),
+    );
+    assert_eq!(page["orders"][0]["owner_role"], "historical_owner");
+    assert_eq!(page["orders"][0]["execution_attempt"], "outcome_unknown");
+    s.db.execute(
+        "UPDATE work_boards SET body=json_set(body,'$.leader','8382') WHERE project='delta'",
+        [],
+    )
+    .unwrap();
+    let receipt = view(&mut s, &rec);
+    assert_eq!(receipt["assigned_to"], "8381");
+    assert_eq!(receipt["assigned_role_at_issue"], "project_leader");
 }
 
 #[test]

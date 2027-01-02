@@ -760,7 +760,7 @@ impl Call<'_> {
         let Some(via) = delivered_via else {
             return Ok(None);
         };
-        if !fresh_for_turn(self.db, resource, &orig_result, self.turn["seq"].as_i64())? {
+        if !fresh_for_turn(self, resource, &orig_result, self.turn["seq"].as_i64())? {
             return Ok(None);
         }
 
@@ -4179,11 +4179,12 @@ fn history_version_and_count(
 }
 
 pub(super) fn fresh_for_turn(
-    db: &Connection,
+    call: &Call<'_>,
     resource: &Value,
     result: &Value,
     turn_seq: Option<i64>,
 ) -> Result<bool> {
+    let db = call.db;
     let Some(view) = resource["view"].as_str() else {
         return Ok(false);
     };
@@ -4314,25 +4315,33 @@ pub(super) fn fresh_for_turn(
                 return Ok(true);
             }
             if matches!(view, "progress" | "attention") {
-                // A profile or original receipt can change separately from
-                // the board. Recheck just the facts this page disclosed.
+                // A profile or original receipt can change in either direction
+                // without a board write. Recheck even previously empty fields.
+                let mut names =
+                    db.prepare_cached("SELECT display_name FROM person_profiles WHERE agent=?")?;
                 for row in result["orders"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .chain(result.get("order"))
+                    .chain(result.get("order").filter(|v| v.is_object()))
                 {
-                    if row["owner_role"].is_null() && row["execution_attempt"].is_null() {
-                        continue;
-                    }
                     let Some(o) = board.orders.iter().find(|o| row["order_id"] == o.id) else {
                         return Ok(false);
                     };
+                    let (owner, name) = if o.owner_verified {
+                        let name: String = names.query_row([&o.owner], |r| r.get(0))?;
+                        (o.owner.as_str(), json!(display_excerpt(&name, 64)))
+                    } else {
+                        ("", Value::Null)
+                    };
                     let mut facts = json!({});
-                    describe_progress(db, uid, &board, o, &mut facts)?;
-                    if row["owner_role"] != facts["owner_role"]
+                    if call.secretary() {
+                        describe_progress(db, uid, &board, o, &mut facts)?;
+                    }
+                    if row["owner"] != owner
+                        || row["owner_name"] != name
+                        || row["owner_role"] != facts["owner_role"]
                         || row["execution_attempt"] != facts["execution_attempt"]
-                        || row["owner_role"].is_string() && row["owner"] != o.owner
                     {
                         return Ok(false);
                     }
