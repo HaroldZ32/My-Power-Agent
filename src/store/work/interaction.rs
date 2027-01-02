@@ -239,6 +239,11 @@ pub(super) fn handle(
         "skills" => return continuation::skills(&tx, actor, r).map(ControlOutcome::plain),
         "read" => {
             let mut view = b.agent_page(&p, actor, r)?;
+            if b.leader(actor) && personal::reports::answers::enabled() {
+                if let Some(refs) = claim.get("member_question_refs") {
+                    view["member_questions"] = personal::reports::members::page(&view, refs);
+                }
+            }
             view["instance"] = claim["instance"].clone();
             view["observed_ms"] = json!(now_ms());
             view["receipts"] = history(&tx, &project, &id, actor)?;

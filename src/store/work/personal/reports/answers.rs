@@ -1,4 +1,4 @@
-//! Local home replies to one root question. A sibling advancing the board
+//! Local home replies to one root or referred member question. A sibling advancing the board
 //! need not invalidate the user's selection. Every actual write still uses
 //! the ordinary answer transaction at the verified current board version.
 use super::*;
@@ -32,6 +32,9 @@ fn answer_key(e: &Event) -> String {
 // answer. Only the committed work log proves the last one. Never replay
 // a retired question, the labels or free text into the home feed.
 pub(super) fn recorded(db: &Connection, e: &Event, project: &str) -> Result<Option<Value>> {
+    let Some((target, question)) = e.fact.question_subject() else {
+        return Ok(None);
+    };
     let Some(key) = e.key.as_deref() else {
         return Ok(None);
     };
@@ -49,16 +52,16 @@ pub(super) fn recorded(db: &Connection, e: &Event, project: &str) -> Result<Opti
     if request["action"] != "answer"
         || request["order_report"] != key
         || request["expected_instance"] != e.uid
-        || request["id"] != e.fact.root
-        || request["question_id"] != e.fact.object
+        || request["id"] != target
+        || request["question_id"] != question
         || request["question_revision"] != e.fact.version
         || review["instance"] != e.uid
-        || review["order_id"] != e.fact.root
-        || review["question_id"] != e.fact.object
+        || review["order_id"] != target
+        || review["question_id"] != question
         || review["revision"] != e.fact.version
         || !review["review_id"].is_string()
         || !review["asked_by"].is_string()
-        || response["id"] != e.fact.root
+        || response["id"] != target
         || !response["version"].is_u64()
     {
         return Ok(None);
@@ -70,7 +73,7 @@ pub(super) fn recorded(db: &Connection, e: &Event, project: &str) -> Result<Opti
         .filter_map(Value::as_u64)
         .collect();
     Ok(Some(
-        json!({"status":"answered","question_id":e.fact.object,"revision":e.fact.version,
+        json!({"status":"answered","question_id":question,"revision":e.fact.version,
         "choices":indices,"has_text":request["note"].is_string()||request["text"].is_string(),
         "version":response["version"]}),
     ))
@@ -82,7 +85,21 @@ pub(super) fn review(
     p: &ProjectRecord,
     board: &Board,
 ) -> Result<Option<Value>> {
-    let order = &board.orders[board.index(&e.fact.root)?];
+    let order = if e.fact.kind == members::KIND {
+        let Some(child) = members::target(board, &e.fact) else {
+            return Ok(None);
+        };
+        child
+    } else {
+        let root = &board.orders[board.index(&e.fact.root)?];
+        if root.parent.is_some()
+            || !board.leader(&root.owner)
+            || reference(root).as_ref() != Some(&e.fact)
+        {
+            return Ok(None);
+        }
+        root
+    };
     let Some(question) = order.reportable_question() else {
         return Ok(None);
     };
@@ -90,12 +107,9 @@ pub(super) fn review(
         return Ok(None);
     };
     if !board.enabled
-        || order.parent.is_some()
         || !order.owner_verified
-        || !board.leader(&order.owner)
         || !board.seats.contains_key(&order.owner)
         || question["asked_by"] != order.owner
-        || reference(order).as_ref() != Some(&e.fact)
     {
         return Ok(None);
     }
@@ -109,7 +123,7 @@ pub(super) fn review(
     else {
         return Ok(None);
     };
-    // Pin the exact order and option mapping, including the current lead's
+    // Pin the exact order and option mapping, including the author's
     // immutable identity and appointment. The proof carries no authority.
     let proof = sha256_hex(
         &json!([
@@ -134,7 +148,7 @@ pub(super) fn review(
     );
     Ok(Some(
         json!({"review_id":proof,"instance":e.uid,"order_id":order.id,"order_version":order.version,
-        "question_id":e.fact.object,"revision":e.fact.version,"asked_by":order.owner}),
+        "question_id":question["question_id"],"revision":e.fact.version,"asked_by":order.owner}),
     ))
 }
 
@@ -157,7 +171,10 @@ pub(in crate::store::work) fn answer(
     let Some(e) = Event::load(tx, &turn)? else {
         return conflict("report_unavailable");
     };
-    if turn["source"] != "order_result" || e.fact.kind != QUESTION {
+    let Some((target, question)) = e.fact.question_subject() else {
+        return conflict(STALE);
+    };
+    if turn["source"] != "order_result" {
         return conflict(STALE);
     }
     // A prior decision is never evidence of a current read grant.
@@ -167,7 +184,7 @@ pub(in crate::store::work) fn answer(
     let project = field(&report.view, "project")?;
     let request_id = answer_key(&e);
     let mut answer = json!({"action":"answer","order_report":key,"request_id":request_id,
-        "id":e.fact.root,"question_id":e.fact.object,"question_revision":e.fact.version,
+        "id":target,"question_id":question,"question_revision":e.fact.version,
         "expected_instance":e.uid,"answer_review":req["review"]});
     let Some(choices) = req["choices"].as_array() else {
         return invalid("invalid_choice");

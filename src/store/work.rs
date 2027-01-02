@@ -610,6 +610,7 @@ impl Board {
             shortages::reconcile(db, project, self)?;
         }
         self.dispatch.save(db, project)?;
+        personal::reports::members::retire(db, project, self)?;
         for o in &mut self.orders {
             o.capture_report_version();
         }
@@ -2670,6 +2671,9 @@ impl Store {
                 }
             }
             result["questions"] = questions::claim(&b, o);
+            if b.leader(&o.owner) && personal::reports::answers::enabled() {
+                personal::reports::members::offer(&tx, &p, &b, o, &mut result)?;
+            }
             result["reviews"] = if p.snapshot_id.is_some() {
                 result["snapshot"]["reviews"].clone()
             } else {
@@ -2704,6 +2708,10 @@ impl Store {
         tx.execute_batch("RELEASE prepare_attempt")?;
         result.as_object_mut().unwrap().remove("reviews");
         result.as_object_mut().unwrap().remove("questions");
+        result
+            .as_object_mut()
+            .unwrap()
+            .remove("member_question_refs");
         log(
             &tx,
             &p.name,
@@ -3392,6 +3400,8 @@ impl Board {
                                 | "release"
                                 | "hold"
                                 | "answer"
+                                | "raise_question"
+                                | "withdraw_question"
                                 | "publish"
                                 | "retry"
                                 | "cancel"
@@ -3400,6 +3410,18 @@ impl Board {
                     {
                         return invalid("wrong_parent");
                     }
+                }
+                if matches!(op.as_str(), "raise_question" | "withdraw_question") {
+                    personal::reports::members::apply(
+                        db,
+                        p,
+                        self,
+                        run,
+                        reply,
+                        &a,
+                        personal::reports::answers::enabled(),
+                    )?;
+                    continue;
                 }
                 let res = if op == "scope.decide" {
                     scope::decide(db, p, self, actor, &a)?

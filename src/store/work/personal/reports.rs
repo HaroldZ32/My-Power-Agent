@@ -7,6 +7,7 @@ use crate::store::dispatch::OrderEvent;
 pub(in crate::store::work) mod answers;
 mod audience;
 mod delivery;
+pub(in crate::store::work) mod members;
 pub(in crate::store::work) mod origin;
 mod references;
 pub(super) use references::{by_reference, references};
@@ -23,7 +24,7 @@ const QUESTION: &str = "root_question";
 const SCOPE: &str = "root_scope";
 const RECONCILE: &str = "root_reconcile";
 const FILTER: &str = "audience='human:0' AND kind IN
-    ('root_submitted','root_failed','root_question','root_scope','root_reconcile')";
+    ('root_submitted','root_failed','root_question','root_scope','root_reconcile','member_question')";
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct Fact {
@@ -305,9 +306,20 @@ impl Event {
         };
         let mut report = json!({"instance":self.uid,"project":project,"order_id":root.id,"state":root.state,"version":root.version,
             "kind":self.fact.kind,"object":self.fact.object,"revision":self.fact.version});
+        let member = self.fact.kind == members::KIND;
+        if member {
+            let Some((child, question)) = self.fact.question_subject() else {
+                return Ok(None);
+            };
+            report["root_order_id"] = json!(root.id);
+            report["order_id"] = json!(child);
+            report["object"] = json!(question);
+            report.as_object_mut().unwrap().remove("state");
+            report.as_object_mut().unwrap().remove("version");
+        }
         if matches!(self.state.as_str(), "accepted" | "cancelled" | "superseded") {
             report["status"] = json!(self.state);
-            if review && self.fact.kind == QUESTION && self.state == "superseded" {
+            if review && (member || self.fact.kind == QUESTION) && self.state == "superseded" {
                 if let Some(saved) = answers::recorded(db, self, &project)? {
                     report["answer_receipt"] = saved;
                 }
@@ -322,15 +334,27 @@ impl Event {
         {
             return Ok(None);
         }
-        let Some(target) = board
-            .orders
-            .iter()
-            .find(|o| reference(o).as_ref() == Some(&self.fact))
-        else {
+        let target = if member {
+            members::target(&board, &self.fact)
+        } else {
+            board
+                .orders
+                .iter()
+                .find(|o| reference(o).as_ref() == Some(&self.fact))
+        };
+        let Some(target) = target else {
             return Ok(None);
         };
+        let route = if member {
+            report["forwarded_by"] = json!(root.owner);
+            report["version"] = json!(target.version);
+            report["state"] = json!(target.state);
+            Route::LocalOnly
+        } else {
+            report["result_ref"] = json!(result_ref(target));
+            route
+        };
         report["status"] = json!("current");
-        report["result_ref"] = json!(result_ref(target));
         report["target"] = json!(target.id);
         report["owner"] = json!(target.owner);
         if !include_body {
@@ -350,7 +374,7 @@ impl Event {
                     report["submission"]["verified_candidate"] = link;
                 }
             }
-            QUESTION => {
+            QUESTION | members::KIND => {
                 let q = target.reportable_question().unwrap_or_default();
                 report["question"] = json!(report_text(q["question"].as_str().unwrap_or_default()));
                 let opts = &q["options"];
@@ -448,12 +472,15 @@ pub(in crate::store::work) fn check_answer(
     let Some(event) = Event::load(db, &turn)? else {
         return conflict("report_unavailable");
     };
-    let Some(report) = event.resolve(db)? else {
+    let member = event.fact.kind == members::KIND;
+    let Some(report) = event.project_view(db, true, member)? else {
         return conflict("report_unavailable");
     };
     let q = report.view;
     if turn["source"] != "order_result"
-        || q["kind"] != QUESTION
+        || !(q["kind"] == QUESTION || member)
+        || (member
+            && (!q["answer_review"].is_object() || q["answer_review"] != req["answer_review"]))
         || q["status"] != "current"
         || q["project"] != project
         || q["instance"] != req["expected_instance"]
@@ -475,6 +502,9 @@ pub(super) fn display_with_review(db: &Connection, t: &mut Value, review: bool) 
         return Ok(());
     }
     let report = match Event::load(db, t)? {
+        Some(e) if e.fact.kind == members::KIND && (!review || t["source"] != "order_result") => {
+            None
+        }
         Some(e) => e.project_view(db, true, review && t["source"] == "order_result")?,
         None => None,
     };
