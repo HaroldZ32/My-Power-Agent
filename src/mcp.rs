@@ -1822,7 +1822,8 @@ async fn serve_rpc_stdio(
                             client.call("run_protocol", json!({"protocol":protocol})),
                         )
                         .await;
-                        if matches!(observation, Ok(v) if v["member_submit_once"] == true) {
+                        if matches!(observation, Ok(v) if v["ok"] == true && v["member_submit_once"] == true)
+                        {
                             work::offer_submit_once(&mut tools);
                         }
                     }

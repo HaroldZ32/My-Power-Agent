@@ -27,14 +27,23 @@ const TRIAL: &str = r#"    enabled = os.environ["TRIAL"] != "off"
             Path("outside").unlink()
     # A client environment alone can neither enable discovery nor authorize execution.
     os.environ["MPA_MEMBER_SUBMIT_ONCE"]="on"
-    frames=[("initialize",dict(protocolVersion="2025-06-18")), ("tools/list",{}),
-            ("tools/call",dict(name="project_work",arguments=request))]
-    lines="".join(json.dumps(dict(jsonrpc="2.0",id=i,method=m,params=p))+"\n" for i,(m,p) in enumerate(frames))
-    proc=subprocess.run([os.environ["AGENT_CHANNEL_BIN"],"mcp"],input=lines,capture_output=True,text=True,timeout=12,check=True)
-    replies={r["id"]:r["result"] for r in map(json.loads,proc.stdout.splitlines())}
-    tool=next(t for t in replies[1]["tools"] if t["name"]=="project_work")
-    assert ("submit_once" in tool["inputSchema"]["properties"]["action"]["enum"]) == eligible
-    receipt=replies[2]["structuredContent"]
+    def discover(version, submit=False):
+        frames=[("initialize",dict(protocolVersion=version)), ("tools/list",{})]
+        if submit:
+            frames.append(("tools/call",dict(name="project_work",arguments=request)))
+        lines="".join(json.dumps(dict(jsonrpc="2.0",id=i,method=m,params=p))+"\n" for i,(m,p) in enumerate(frames))
+        proc=subprocess.run([os.environ["AGENT_CHANNEL_BIN"],"mcp"],input=lines,capture_output=True,text=True,timeout=12,check=True)
+        replies={r["id"]:r["result"] for r in map(json.loads,proc.stdout.splitlines())}
+        assert replies[0]["protocolVersion"]==version
+        tool=next(t for t in replies[1]["tools"] if t["name"]=="project_work")
+        assert ("submit_once" in tool["inputSchema"]["properties"]["action"]["enum"]) == eligible
+        return replies
+    if not info["is_leader"]:
+        discover("2025-03-26")
+        assert call("run_protocol",protocol="2099-01-01")["error"]=="unknown_mcp_protocol"
+        assert call("run_protocol",protocol="2025-06-18",member_submit_once=True)["error"]=="run_operation_denied"
+    # A fresh MCP process on the same Run must discover the same capabilities.
+    receipt=discover("2025-06-18",submit=True)[2]["structuredContent"]
     if not eligible:
         assert receipt["error"]=="invalid_work_tool_action",receipt
         if info["is_leader"]:
@@ -139,6 +148,8 @@ async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
         let root = &board["orders"][1];
         assert_eq!(root["id"], issued["order_id"]);
         for child in &board["orders"].as_array().unwrap()[2..] {
+            let history = p.work(json!({"action":"run.history","order_id":child["id"]}));
+            assert_eq!(history["items"][0]["mcp_protocol"], "2025-03-26");
             let ticket = fs::read_to_string(home.join(child["id"].as_str().unwrap())).unwrap();
             let receipt = p.work(json!({"action":"run.receipt","ticket":ticket}));
             assert_eq!(receipt["order_id"], child["id"]);
