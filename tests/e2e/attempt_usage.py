@@ -20,6 +20,8 @@ NATIVE = {
     "codex": ("input_tokens", "output_tokens", "cached_input_tokens", None, "total_tokens"),
 }
 TRANSPORT = {"pi": "pi-stdio", "dsh": "acp", "codex": "app-server"}
+ATTEMPT_STATES = ("claimed", "sent", "running", "waiting", "completed", "failed",
+                  "cancelled", "interrupted", "unknown")
 HEX_ID = re.compile("[a-f0-9]{32}")
 SEGMENT = re.compile("[a-zA-Z0-9_-]{1,128}")
 ORDER_ID = re.compile("WO-[a-f0-9]{20}")
@@ -37,7 +39,7 @@ def attempt_rows(db):
     # Reused seat numbers and project names cannot establish historical identity.
     return [dict(row) for row in db.execute("""
         SELECT a.rowid AS attempt_row,COUNT(*) AS joins,
-               a.run,a.order_id,a.round,a.started_ms,a.ended_ms,r.project,r.owner,
+               a.run,a.uid,a.order_id,a.input_version,a.round,a.state,a.started_ms,a.ended_ms,r.project,r.owner,
                r.started_ms AS run_start,r.ended_ms AS run_end,i.memory_key,
                e.claim->>'harness' AS harness,e.claim->'source_ref' AS source_ref,
                e.claim->>'requested_model' AS requested_model,
@@ -77,6 +79,17 @@ def _source(ref):
             or not HEX_ID.fullmatch(ref["source_id"]) or not _number(ref["revision"])):
         raise ValueError("invalid model source")
     return ref["kind"], ref["source_id"], ref["revision"]
+
+
+def _source_key(source):
+    # Same array and compact encoding as Head::capture in store/work/replay.rs.
+    return sha256(json.dumps(source, separators=(",", ":")).encode()).hexdigest()
+
+
+def claim_key(attempt, instance, project, order, version, owner, source):
+    """Bind one run to one queue selection without exporting private seat identifiers."""
+    values = [attempt, instance, project, order, version, owner, source]
+    return sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
 
 
 def verified_pools(records):
@@ -357,7 +370,8 @@ def _attempt(row, occurrences):
     result = dict(attempt=key, order_id=order if isinstance(order, str) and ORDER_ID.fullmatch(order) else None,
                   round=_number(row["round"]), started_ms=_number(row["started_ms"]),
                   ended_ms=_number(row["ended_ms"]), run_started_ms=start, run_ended_ms=end, run_ms=elapsed,
-                  harness=harness if harness in (*TRANSPORT, "agy") else None, status="unbound", groups=[])
+                  harness=harness if harness in (*TRANSPORT, "agy") else None, status="unbound", groups=[],
+                  claim_key=None, attempt_state=row["state"] if trusted and row["state"] in ATTEMPT_STATES else None)
     for key in ("host_version", "host_model", "requested_effort", "requested_model", "effort", "effort_status"):
         result[key] = host_label(row[key]) if trusted else None
     if conflict:
@@ -382,6 +396,14 @@ def _summary(attempts):
     return list(combined.values())
 
 
+def meter_status(groups):
+    if not any(value is not None for g in groups for value in g["observed"].values()):
+        return "missing"
+    if all(g["coverage"]["totalTokens"] == g["events"] for g in groups):
+        return "reported_totals"
+    return "partial"
+
+
 def report(rows, hosts, pools, *, alias=None):
     """The database snapshot is closed before reading any host files."""
     occurrences = Counter(row["run"] for row in rows)
@@ -394,13 +416,24 @@ def report(rows, hosts, pools, *, alias=None):
         if harness not in TRANSPORT:
             attempt["status"] = "unsupported"
             continue
-        if row["transport"] not in (TRANSPORT[harness], "headless"):
-            continue
-        if harness == "dsh" and zstd is None:
-            attempt["status"] = "zstd_unavailable"
+        # SQL -> returns the string "null" for an explicit default source.
+        # An absent field cannot establish even that much. Never try another
+        # seat's default runtime just because the historical source is missing.
+        if row["source_ref"] is None:
             continue
         try:
-            source = _source(json.loads(row["source_ref"]) if row["source_ref"] else None)
+            source = _source(json.loads(row["source_ref"]))
+            # Preserve the claim even if the host failed at startup.
+            if ((source is None or source[0] == harness) and attempt["order_id"] and _number(row["input_version"])
+                    and all(isinstance(row[k], str) and row[k] for k in ("uid", "project", "owner"))):
+                attempt["claim_key"] = claim_key(
+                    attempt["attempt"], row["uid"], row["project"], row["order_id"],
+                    row["input_version"], row["owner"], _source_key(source) if source else None)
+            if row["transport"] not in (TRANSPORT[harness], "headless"):
+                continue
+            if harness == "dsh" and zstd is None:
+                attempt["status"] = "zstd_unavailable"
+                continue
             base, ext, cwd = _runtime(hosts, row, source)
             session, expected = _session(hosts, alias, harness, base, ext, cwd)
             key = harness, session
@@ -419,12 +452,7 @@ def report(rows, hosts, pools, *, alias=None):
                 group["matches_host"] = _model_match(attempt["host_model"], provider, model)
                 group["pool"], group["pool_basis"] = _pool(pools, source, provider, row)
             attempt["groups"] = groups
-            if not any(value is not None for g in groups for value in g["observed"].values()):
-                attempt["status"] = "missing"
-            elif all(g["coverage"]["totalTokens"] == g["events"] for g in groups):
-                attempt["status"] = "reported_totals"
-            else:
-                attempt["status"] = "partial"
+            attempt["status"] = meter_status(groups)
         except Conflict as error:
             attempt.update(status="conflict", reason=str(error), groups=[])
         except FileNotFoundError:
