@@ -81,6 +81,11 @@ pub(super) fn intake(
         {
             return conflict("arrangement_unavailable");
         }
+        // A continuation's anchor is not in this turn's new items. Recheck
+        // its visibility too before returning the historical reference.
+        if original["arrangement"].get("continue_from").is_some() {
+            view::check_evidence(db, field(&input.turn["to"], "identity")?, &receipt)?;
+        }
         return Ok(Some(Registration::Replay(json!({"state":"proposed",
             "assignment_ref":receipt["assignment_ref"],"arrangement_revision":receipt["arrangement_revision"]}))));
     }
@@ -102,7 +107,10 @@ pub(super) fn intake(
         return conflict("review_required");
     }
     if db
-        .prepare("SELECT 1 FROM dispatch_call_items WHERE source_id=?")?
+        .prepare(
+            "SELECT 1 FROM dispatch_call_items WHERE source_id=?1
+            UNION ALL SELECT 1 FROM assignments WHERE source_id=?1",
+        )?
         .exists([source])?
     {
         return conflict("assignment_source_sealed");

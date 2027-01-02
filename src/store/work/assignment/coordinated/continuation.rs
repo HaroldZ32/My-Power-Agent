@@ -63,6 +63,9 @@ pub(in crate::store::work) fn offer(
            JOIN arrangement_members m ON m.anchor_id=r.anchor_id AND m.revision=r.revision
              AND m.assignment_id=v.assignment_id AND m.assignment_revision=v.revision
            WHERE c.id=r.request_id AND c.tool='assignment_create' AND c.session=?3
+             AND c.result->>'state'='registered'
+             AND c.result->>'$.arrangement.assignment_ref'=r.anchor_id
+             AND c.result->>'$.arrangement.arrangement_revision'=r.revision
              AND json_type(c.args,'$.arrangement')='object')
          FROM arrangement_revisions r WHERE r.anchor_id=?1 AND r.issuer='0'
            AND r.device='local' AND r.audience=?2 ORDER BY r.revision DESC LIMIT 1",
@@ -95,6 +98,15 @@ pub(super) fn append(
     let base = &ext.continue_from;
     let t = input.turn;
     let id = field(base, "assignment_ref")?;
+    models::check_fields(
+        base,
+        &["assignment_ref", "revision", "arrangement_revision"],
+    )
+    .map_err(|_| malformed())?;
+    let revision = base["revision"]
+        .as_i64()
+        .filter(|v| *v > 0)
+        .ok_or_else(malformed)?;
     let previous = base["arrangement_revision"]
         .as_i64()
         .filter(|v| *v >= 0)
@@ -103,20 +115,21 @@ pub(super) fn append(
     // Require this exact reference in a completed lookup in this session.
     let shown = tx
         .prepare(
-            "SELECT result->'$.assignment.continue_from' FROM chat_calls
+            "SELECT 1 FROM chat_calls
          WHERE session=? AND turn=? AND tool='assignment_read' AND result->>'state'='verified'
-           AND result->>'$.assignment.assignment_ref'=?",
+           AND result->>'$.assignment.assignment_ref'=?3
+           AND result->>'$.assignment.continue_from.assignment_ref'=?3
+           AND result->>'$.assignment.continue_from.revision'=?4
+           AND result->>'$.assignment.continue_from.arrangement_revision'=?5",
         )?
-        .query_map(
-            params![field(t, "session")?, field(t, "request_id")?, id],
-            |row| row.get::<_, Option<String>>(0),
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if !shown
-        .iter()
-        .flatten()
-        .any(|receipt| serde_json::from_str::<Value>(receipt).ok().as_ref() == Some(base))
-    {
+        .exists(params![
+            field(t, "session")?,
+            field(t, "request_id")?,
+            id,
+            revision,
+            previous
+        ])?;
+    if !shown {
         return Err(unavailable());
     }
     let r = facts::load(tx, id)?;
@@ -147,7 +160,7 @@ pub(super) fn append(
              "arrangement_revision":previous}),
             false,
         )?;
-        if prior["state"] != "proposed" {
+        if prior["state"] != "proposed" || prior["latest_revision"] != previous {
             return Err(unavailable());
         }
         for k in ["purpose", "deadline_ms", "joint_checks"] {
