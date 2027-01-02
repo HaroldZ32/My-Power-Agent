@@ -3105,7 +3105,8 @@ impl Store {
         continuation::enqueue(&tx, run, &b.orders[i], &reply, &res, capture, joint)?;
         let mut audit = if joint {
             json!({"action":match reply["action"].as_str() {
-                Some(op @ ("wait" | "submit")) => op,
+                Some("wait") => "wait",
+                Some("submit") => "submit",
                 _ => "failed",
             }})
         } else {

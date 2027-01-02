@@ -64,6 +64,16 @@ pub(super) fn allowed_call(work: &Value, args: &serde_json::Map<String, Value>) 
     let Some(action) = args.get("action") else {
         return false;
     };
+    let fields = &schema["result"]["properties"];
+    if fields.get("verification_ref").is_none() {
+        // The daemon returns the business denial for ungranted ordinary
+        // actions (including submit_once). Keep that receipt available.
+        return action != "joint_compare"
+            && args
+                .get("result")
+                .and_then(|v| v.get("verification_ref"))
+                .is_none();
+    }
     if !schema["action"]["enum"]
         .as_array()
         .is_some_and(|a| a.contains(action))
@@ -76,11 +86,6 @@ pub(super) fn allowed_call(work: &Value, args: &serde_json::Map<String, Value>) 
     let Some(result) = args.get("result") else {
         return true;
     };
-    let fields = &schema["result"]["properties"];
-    if fields.get("verification_ref").is_none() {
-        // Ordinary roles can supply additional business fields.
-        return result.get("verification_ref").is_none();
-    }
     matches!(action.as_str(), Some("preview" | "confirm"))
         && matches!(result["action"].as_str(), Some("submit" | "wait"))
         && result
@@ -192,6 +197,11 @@ mod tests {
             "evidence":"opaque","verification_ref":"a".repeat(32)}});
         for snapshot in [true, false] {
             let base = definition(false, snapshot, false);
+            let once = json!({"action":"submit_once","request_id":"opaque",
+                "result":{"action":"submit","evidence":"opaque"}});
+            for role in [&base, &definition(true, snapshot, false)] {
+                assert!(allowed_call(role, once.as_object().unwrap()));
+            }
             assert!(!allowed_call(&base, call.as_object().unwrap()));
             assert!(!allowed_call(&base, submit.as_object().unwrap()));
             for response in [
