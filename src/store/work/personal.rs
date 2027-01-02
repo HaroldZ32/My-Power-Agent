@@ -1307,6 +1307,19 @@ pub(super) fn arrangements_enabled() -> bool {
     std::env::var("MPA_SHARED_ARRANGEMENTS").as_deref() == Ok("on")
 }
 
+// This switch only enriches an authorized local read. Disabling it must
+// leave the original proposal, history and ordinary work flows intact.
+fn readiness_enabled() -> bool {
+    arrangements_enabled()
+        && [
+            "MPA_JOINT_READINESS",
+            "MPA_VERSION_EVIDENCE",
+            "MPA_PUBLICATION_PREVIEW",
+        ]
+        .iter()
+        .all(|key| std::env::var(key).as_deref() == Ok("on"))
+}
+
 fn matter_detail(tx: &Transaction<'_>, audience: &str, req: &Value) -> Result<Value> {
     let mut item = assignment::matters(tx, audience, req)?;
     // Previews and lists keep their original scope. Only the authorized
@@ -1315,7 +1328,7 @@ fn matter_detail(tx: &Transaction<'_>, audience: &str, req: &Value) -> Result<Va
         let read = json!({"action":"personal.arrangement.get",
             "assignment_ref":req["assignment_ref"],"revision":req["revision"],
             "operation_id":req["operation_id"]});
-        match assignment::arrangement(tx, audience, &read, false) {
+        match assignment::arrangement(tx, audience, &read, readiness_enabled()) {
             Ok(view) => item["arrangement"] = view,
             Err(Error::NotFound(code)) if code == "arrangement_not_found" => {}
             // A private brief may still be visible without proof of its
@@ -1360,7 +1373,11 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
             let who = peer(tx, &Value::Null)?;
             matter_detail(tx, &who.address.identity, req)
         }
-        "personal.arrangement.get" | "personal.arrangement.save" => {
+        "personal.arrangement.get" => {
+            let who = peer(tx, &Value::Null)?;
+            assignment::arrangement(tx, &who.address.identity, req, readiness_enabled())
+        }
+        "personal.arrangement.save" => {
             let who = peer(tx, &Value::Null)?;
             assignment::arrangement(tx, &who.address.identity, req, arrangements_enabled())
         }
