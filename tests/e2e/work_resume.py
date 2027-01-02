@@ -88,6 +88,8 @@ def trial(changed):
             history = lambda: lab.work(action="run.history", order_id=child["id"])["items"]
             first, = history()
             assert first["attempt"]["state"] == "unknown"
+            held = first["attempt"]["retry"]
+            assert held["phase"] == "unknown" and held["spent_micros"] is None and not held["extra"]
             assert first["attempt"]["file_checkpoint"]["pinned"] and len(started) == 1
             if changed:
                 original.write_text(nonce())
@@ -98,6 +100,9 @@ def trial(changed):
             board = lab.until(lab.board, lambda b: b["orders"][1]["state"] == "SUBMITTED", 30)
             first, second = history()
             assert len(started) == 2 and second["run"] == started[1]
+            assert first["attempt"]["retry"] == held
+            assert second["attempt"]["retry"]["phase"] == "finished"
+            assert second["attempt"]["retry"]["extra"] is False
             assert second["claim"]["input"] == first["claim"]["input"]
             restored = second["claim"]["file_resume"]
             if changed:

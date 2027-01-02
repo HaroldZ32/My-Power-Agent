@@ -28,6 +28,10 @@ fn verified_resume_fences_old_drafts_to_one_checked_successor() {
         let initial = history();
         let first = &initial["items"][0];
         assert_eq!(first["attempt"]["state"], "unknown");
+        let original_charge = &first["attempt"]["retry"];
+        assert_eq!(original_charge["phase"], "unknown");
+        assert_eq!(original_charge["extra"], false);
+        assert!(original_charge["spent_micros"].is_null());
         let file = &first["attempt"]["file_checkpoint"];
         assert_eq!(file["pinned"], true);
         let workspace =
@@ -76,6 +80,10 @@ fn verified_resume_fences_old_drafts_to_one_checked_successor() {
         let record = history();
         let attempts = record["items"].as_array().unwrap();
         assert_eq!(attempts.len(), 2, "{record}");
+        assert_eq!(attempts[0]["attempt"]["retry"], *original_charge);
+        let resumed = &attempts[1]["attempt"]["retry"];
+        assert_eq!(resumed["phase"], "finished");
+        assert_eq!(resumed["extra"], false);
         assert_ne!(attempts[1]["run"], run);
         assert_eq!(attempts[1]["claim"]["input"], file["input"]);
         let receipt = &attempts[1]["claim"]["file_resume"];
