@@ -332,6 +332,13 @@ fn project_relative_write_limits_keep_same_named_outputs_distinct() {
     let root = one(&input).effective_scope(unrestricted()).unwrap();
     assert!(root.allows("result"));
     assert!(!root.allows("new/result"));
+    input["write_scope"] =
+        json!({"mode":"restricted","allow":["new","other"],"exclude":["new/source"]});
+    let scoped = one(&input).effective_scope(unrestricted()).unwrap();
+    assert!(!scoped.allows("new/source"));
+    assert!(!scoped.allows("new/source/file"));
+    assert!(scoped.allows("other/source"));
+    assert!(scoped.allows("new/result"));
 }
 
 #[test]

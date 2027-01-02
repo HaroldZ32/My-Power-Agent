@@ -227,7 +227,7 @@ fn snapshot_brief_requires_bound_checks_and_revisions() {
 fn planning_instructions_require_an_explicit_live_grant() {
     let active = planning(&claim()["order"]);
     assert!(active.contains("include result.plan"));
-    assert!(active.contains("project_candidate"));
+    assert!(snapshot(&claim()).unwrap().contains(INPUT_LOCATIONS));
     assert!(snapshot(&claim()).unwrap().contains(active));
     let inactive = planning(&json!({}));
     assert!(inactive.contains("Omit result.plan"));
@@ -235,6 +235,7 @@ fn planning_instructions_require_an_explicit_live_grant() {
     for mut job in [review(), submit()] {
         job["order"].as_object_mut().unwrap().remove("planning");
         assert!(snapshot(&job).unwrap().contains(inactive));
+        assert!(snapshot(&job).unwrap().contains(INPUT_LOCATIONS));
     }
     for value in [Value::Null, json!(false), json!("true"), json!(1)] {
         assert_eq!(planning(&json!({"planning":value})), inactive);
@@ -246,6 +247,7 @@ fn planning_instructions_require_an_explicit_live_grant() {
         let prompt = snapshot(&job).unwrap();
         assert!(!prompt.contains("result.plan"));
         assert!(!prompt.contains(inactive));
+        assert!(!prompt.contains(INPUT_LOCATIONS));
         assert_eq!(prompt.contains(VERIFY_LOCATIONS), verifying);
     }
 }

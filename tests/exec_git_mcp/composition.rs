@@ -3,6 +3,13 @@ use super::*;
 const COMPOSE: &str = r#"    if info["is_leader"]:
         children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
         if not children:
+            first=call("project_candidate",action="tree",path="src",limit=1)
+            assert first["data"]["next"]==1 and "review_ref" not in first,first
+            args=dict(action="tree",path="src",offset=first["data"]["next"],limit=1)
+            second=call("project_candidate",version=first["version"],**args)
+            assert second["data"]["next"] is None and "review_ref" not in second,second
+            assert [page["data"]["items"][0]["path"] for page in (first,second)]==["src/data","src/deleted"]
+            assert call("project_candidate",version=first["version"]+1,**args)["error"]=="stale_child_review"
             return wait(create("a",ref="a",write_paths=["src/a"]),
                 create("b",ref="b",depends_on=["a"],write_paths=["src/b"]),
                 dict(create("d",ref="d",depends_on=["a"],write_paths=["src/d"]),owner="63"),

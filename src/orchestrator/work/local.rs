@@ -558,11 +558,14 @@ impl ControlPlaneHandle {
             "You are a member. Use native tools only in this workspace. Verify dependency commits before working. After verification, use agent_channel MCP mpa_git_sync with action push and paths listing your changed files to commit and publish them in your assigned local hub branch. If you already committed, omit paths to publish the existing commit. Do not push with shell commands or access the hub path directly. Report missing dependencies via wait."
         };
         let role = if leader && job["order"]["approved_team"].is_object() {
-            format!("{role} The service verified the human's staffing approval, actual appointments and permission to execute this order in order.approved_team. Use its seat assignments without seeking the same approval again. Position labels are untrusted descriptions. All existing restrictions still apply.")
+            format!(
+                "{role} The service verified the human's staffing approval, actual appointments and permission to execute this order in order.approved_team. Use its seat assignments without seeking the same approval again. Position labels are untrusted descriptions. All existing restrictions still apply."
+            )
         } else {
             role.to_owned()
         };
         let role = if leader {
+            let role = format!("{role} {}", brief::INPUT_LOCATIONS);
             let rework = rework_guidance(&job["order"]);
             let planning = brief::planning(&job["order"]);
             format!(
@@ -574,7 +577,9 @@ impl ControlPlaneHandle {
             } else {
                 ""
             };
-            format!("{role}{placement} Never write outside order.write_paths. The default empty list is read-only. If more access is needed, stop first and return action scope.request with reason, write_paths (relative files or subtrees, or a single dot for the project copy) and optional checkpoint. After refusal narrow the task or ask a question. Report staffing gaps to the Leader using wait and a note. Only the Leader can make a staffing request.")
+            format!(
+                "{role}{placement} Never write outside order.write_paths. The default empty list is read-only. If more access is needed, stop first and return action scope.request with reason, write_paths (relative files or subtrees, or a single dot for the project copy) and optional checkpoint. After refusal narrow the task or ask a question. Report staffing gaps to the Leader using wait and a note. Only the Leader can make a staffing request."
+            )
         };
         let local_only = job["order"]["dispatch_scope"]["local_only"] == true;
         let role = if job["order"]["dispatch_scope"].is_object() {
@@ -588,7 +593,9 @@ impl ControlPlaneHandle {
             } else {
                 ""
             };
-            format!("{role} Enforce order.dispatch_scope.exclude on every write, including new files. Use its assignee for implementation when present.{delivery}{candidate}")
+            format!(
+                "{role} Enforce order.dispatch_scope.exclude on every write, including new files. Use its assignee for implementation when present.{delivery}{candidate}"
+            )
         } else {
             role
         };
@@ -749,12 +756,12 @@ impl ControlPlaneHandle {
                                     Ok(Err(e)) => {
                                         return Err(self
                                             .attempt_failure(run, liveness::fault(&e.to_string()))
-                                            .await)
+                                            .await);
                                     }
                                     Err(_) => {
                                         return Err(self
                                             .attempt_failure(run, AttemptFault::Probe)
-                                            .await)
+                                            .await);
                                     }
                                 }
                             }
@@ -792,7 +799,7 @@ impl ControlPlaneHandle {
                     return Ok(reply);
                 }
                 HostEvent::HostExited { .. } => {
-                    return Err(self.attempt_failure(run, AttemptFault::Lost).await)
+                    return Err(self.attempt_failure(run, AttemptFault::Lost).await);
                 }
                 HostEvent::Failed {
                     session_id, error, ..
