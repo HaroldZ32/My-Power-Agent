@@ -52,6 +52,9 @@ def exercise(lab):
             tty.keys("y")
             dst = lab.home / (PROJECT + "-v2")
             tty.wait("本机交付完成", timeout=25, also=(draft, dst.name))
+            order, = lab.work(PROJECT, action="delivery.list")["items"]
+            assert order["state"] == "SUCCEEDED" and order["attempt"] == 1
+            assert order["receipt"]["operation_id"] == order["operation_id"]
             assert (dst / "login.py").read_bytes() == original
             assert (lab.home / ("input-" + PROJECT) / "login.py").read_text() == "# stub"
             assert not chat.posts and engine.checked == 7
