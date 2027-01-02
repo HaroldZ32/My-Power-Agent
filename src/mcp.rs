@@ -1907,7 +1907,15 @@ async fn serve_rpc_stdio(
                         .keys()
                         .all(|key| definition["inputSchema"]["properties"].get(key).is_some())
                     {
-                        reply(&output, rpc_error(id, -32602, "Unexpected tool argument")).await?;
+                        let message = if name == "assignment_create"
+                            && args.contains_key("project_ref")
+                            && definition["inputSchema"]["properties"]["project_name"].is_object()
+                        {
+                            "For an existing project use project_name from the exact project_refs entry. Omit project_ref."
+                        } else {
+                            "Unexpected tool argument"
+                        };
+                        reply(&output, rpc_error(id, -32602, message)).await?;
                         continue;
                     }
                 } else {
@@ -2155,6 +2163,10 @@ mod tests {
                         tool["name"] == "assignment_create"
                     );
                     if tool["name"] == "assignment_create" {
+                        for properties in [fields, &fields["items"]["items"]["properties"]] {
+                            assert_eq!(properties["project_name"]["type"], "string");
+                            assert!(properties.get("project_ref").is_none());
+                        }
                         let delivery = &fields["constraints"]["properties"]["delivery"];
                         assert_eq!(delivery["default"], "policy");
                         assert!(delivery["description"]
@@ -2169,6 +2181,9 @@ mod tests {
                             .iter()
                             .find(|t| t["name"] == "assignment_revise")
                             .unwrap();
+                        let changes = &edit["inputSchema"]["properties"]["changes"]["properties"];
+                        assert_eq!(changes["project_name"]["type"], "string");
+                        assert!(changes.get("project_ref").is_none());
                         assert_eq!(
                             delivery,
                             &edit["inputSchema"]["properties"]["changes"]["properties"]
