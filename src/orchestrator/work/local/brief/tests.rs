@@ -222,3 +222,44 @@ fn snapshot_brief_requires_bound_checks_and_revisions() {
     job["board"]["orders"][0]["integration_check"]["verifier"] = json!("other");
     assert!(snapshot(&job).is_none());
 }
+
+#[test]
+fn planning_instructions_require_an_explicit_live_grant() {
+    let active = planning(&claim()["order"]);
+    assert!(active.contains("include result.plan"));
+    assert!(snapshot(&claim()).unwrap().contains(active));
+    let inactive = planning(&json!({}));
+    assert!(inactive.contains("Omit result.plan"));
+    for mut job in [review(), submit()] {
+        job["order"].as_object_mut().unwrap().remove("planning");
+        assert!(snapshot(&job).unwrap().contains(inactive));
+    }
+    for value in [Value::Null, json!(false), json!("true"), json!(1)] {
+        assert_eq!(planning(&json!({"planning":value})), inactive);
+    }
+    for job in [member_claim(delivery()), member_claim(verification())] {
+        assert!(!snapshot(&job).unwrap().contains("result.plan"));
+    }
+}
+
+#[test]
+fn parallel_review_keeps_full_guidance_for_all_inputs() {
+    let mut job = review();
+    job["order"].as_object_mut().unwrap().remove("planning");
+    job["board"]["seats"]["second"] = json!({"harness":"pi"});
+    job["board"]["orders"] = json!([job["order"], delivery(),
+        {"id":"peer","parent":"root","owner":"second","state":"RUNNING","write_paths":["other"]}]);
+    job["board"]["total_orders"] = json!(3);
+    assert!(snapshot(&job).is_none());
+    assert!(planning(&job["order"]).contains("Omit result.plan"));
+    for term in [
+        "depends_on",
+        "pinned input",
+        "result.integrate.orders",
+        "result.integrate.verifier",
+        "result.integrate.checks",
+        "order.integration.check_id",
+    ] {
+        assert!(DELEGATION.contains(term), "{term}");
+    }
+}
