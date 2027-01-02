@@ -35,3 +35,26 @@ L2 总经理在直聊中可以一次查看任内跨项目争用。`chat_lookup` 
 管理客户端在 `coordination.list` 的 `conflicts[].review` 中读取提案。向 `coordination.decide` 提交原 `problem`、`epoch`、`proposal_id` 和布尔值 `approve`。服务端从当前队列计算目标和位置，拒绝复用过期提案。用 `coordination.receipt` 和 `problem` 补读回执。
 
 调序保留现有任职。补员按具体缺口核对候选人，新增任职、招聘与免职都要确认。秘书负责转交原话和工作事实，不能代替总经理作决定。
+
+## W26 跨项目优先领取一次
+
+仅在隔离实验启动守护进程时设 `MPA_CROSS_PRIORITY=on`。默认关闭。开关只提供入口，旧任命、主动核对选项和同项目调序权限均不授予跨项目排序权。
+
+1. 在本机工作台打开 `/coordinate`，选定两个项目争用同一人的记录。点「委托一次跨项目调序」，核对项目、执行人、经理、任期和到期时间。确认后，在任 L2 经理可以决定让任一项目的就绪新工作先领一次。另一项工作可能推迟。面板将期限限制在打开页面后 15 分钟以内，也不会超出经理任期。
+2. 经理沿用现有排期核对入口。已开启主动核对时可由经理自行处理，也可点「请总经理核对」。经理可先提出建议，再由你授权，也可在授权后提出建议。已有建议不需再次调用模型。只有委托和经理选择都有效，程序才会在领取时调整次序。没有建议、没有授权或核对期间，普通排期照常运行。
+3. 要撤回时，随时打开 `/coordinate` 选择「撤销调序委托」。即使原冲突已不在列表中，也可撤回。这会废止已绑定到该委托的建议和仍在核对的选择。重新授权不会恢复旧选择。取消未确认的预览不会撤回经理建议。清理过期委托时，过期后才开始核对的新建议也会保留。已领取的工作继续按原流程执行。重启会清除所有未用委托和选择，移除开关后重启即可退出。
+
+只在恰有两个普通项目队首、没有可领取的会议且两项工作由同一人执行时考虑交换。出现第三个就绪项目时不做跨项目调序。两项都须从未领取，均通过原派工、阻塞、人员互斥、宿主和权限检查。领取事务复核两个实例、任职、配置、看板和工单版本。已有同项目单次调序优先处理。只有成功换序并提交领取才消耗一次授权。调序不改看板排序、长期优先级、目标、数据权限、人员、账号或模型。
+
+### 本机 Admin 接口
+
+仅无 Bearer 认证的 `live-unix` 套接字允许以下 `POST /api/v1/director` 操作。按 `coordination.owner` 的 `epoch`、`conflicts[].agent` 和 `requests[].instance` 核对引用。每位执行人同一时间只保留一项委托。
+
+| 操作 | 参数和结果 |
+| --- | --- |
+| `coordination.priority.preview` | 传 `owner`、`epoch`、两个不同实例组成的 `instances`、`strategy="shared_heads_once"` 和明确的 UTC 毫秒 `expires_ms`。核对返回的 `scope`、到期时间、影响和 `revoke` 入口。预览没有执行权 |
+| `coordination.priority.grant` | 只传最新预览的 `review_id`。确认后返回 `active`。重复确认不会增加次数 |
+| `coordination.priority.list` | 无附加参数。查看本连接的预览、有效和失效委托 |
+| `coordination.priority.revoke` | 只传原 `review_id`。原经理卸任或项目消失后也能撤销 |
+
+经理在对应的 `manager_submit` 中选择 `cross_once` 和两个已提供实例之一的 `project_ref`。用原 `problem` 查询 `coordination.receipt`。`suggestion` 表示仅记录选择，`next=local_delegation` 表示尚无匹配授权。`applied` 和 `mode=automatic_cross_once` 表示实际领取已提交，可用 `attempt` 对照 [W25 本机留样](daily-baseline.zh-CN.md#W25-普通工单离线排期)。回执本身无法授权或再次执行。实验只使用连接临时表保存有效委托和待用选择，持久化的审查历史沿用现有写入版本。

@@ -2250,5 +2250,7 @@ mod arrangement_writer;
 mod dispatch_writer;
 #[path = "storage/evidence_writer.rs"]
 mod evidence_writer;
+#[path = "storage/joint_member_writer.rs"]
+mod joint_member_writer;
 #[path = "storage/required_input_writer.rs"]
 mod required_input_writer;

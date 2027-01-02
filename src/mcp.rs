@@ -678,12 +678,15 @@ fn resident_meeting_tools() -> [Value; 2] {
     let positive = json!({"type":"integer","minimum":1});
     let id = json!({"type":"string","minLength":1,"maxLength":128});
     let text = json!({"type":"string","minLength":1});
+    let note = json!({"type":"string","minLength":1,"maxLength":1024});
+    let notes = json!({"description":"One note or an ordered list of notes. Up to 1024 characters total per field. An empty list means no notes.",
+        "anyOf":[note,{"type":"array","items":note,"maxItems":1024}]});
     let reply = json!({"type":"object","additionalProperties":false,"required":["action"],
         "properties":{"action":{"type":"string","enum":["ready","opinion","round","ask","conclude"]},
             "position":text,"fact":text,"basis":text,"assumption":text,"question":text,
             "impact":text,"reserved":{"type":"boolean"},"agent":id,"options":{"type":"array","items":text},
             "sources":{"type":"array","items":positive},"conclusion":text,"conditions":text,
-            "dissent":text,"unresolved":text,"kind":text,"decision_source":positive}});
+            "dissent":notes,"unresolved":notes,"kind":text,"decision_source":positive}});
     [
         tool("requirement_meeting_get",
             "Read your frozen seat and current meeting material using a notice_id from project_plan work list meeting_inbox. A read does not submit attendance.",
@@ -872,6 +875,26 @@ fn configure_staffing_resume(available: &mut Vec<Value>) {
     });
 }
 
+fn manager_review_fields(role: &str, scope: &str) -> Value {
+    if role == "manager_issue" {
+        return json!({"choice":{"type":"string","enum":["wait","repair"]},
+            "issue_id":{"type":"string","description":"Required only for repair. Select a supplied issue."}});
+    }
+    let mut choices = vec!["wait", "move"];
+    if matches!(scope, "manager.move_once.v1" | "manager.both_once.v1") {
+        choices.push("move_once");
+    }
+    let mut fields = json!({});
+    if matches!(scope, "manager.cross_once.v1" | "manager.both_once.v1") {
+        choices.push("cross_once");
+        fields["project_ref"] = json!({"type":"string",
+            "description":"Required only for cross_once. Prefer this instance from cross_once.instances."});
+    }
+    choices.push("staff");
+    fields["choice"] = json!({"type":"string","enum":choices});
+    fields
+}
+
 fn coordinated_scope(role: &str, scope: &str, available: &mut [Value]) {
     let verification = role == "delegated_manager" && scope == "manager.verification.v1";
     if verification || scope == "coordinated" {
@@ -944,14 +967,8 @@ fn tools_for_env(
         }
         if matches!(role, "manager_coordination" | "manager_issue") {
             available.retain(|t| t["name"] == "whoami");
-            let fields = if role == "manager_issue" {
-                json!({"choice":{"type":"string","enum":["wait","repair"]},
-                    "issue_id":{"type":"string","description":"Required only for repair. Select a supplied issue."}})
-            } else if std::env::var("MPA_CHAT_SCOPE").as_deref() == Ok("manager.move_once.v1") {
-                json!({"choice":{"type":"string","enum":["wait","move","move_once","staff"]}})
-            } else {
-                json!({"choice":{"type":"string","enum":["wait","move","staff"]}})
-            };
+            let fields =
+                manager_review_fields(role, &std::env::var("MPA_CHAT_SCOPE").unwrap_or_default());
             available.push(tool(
                 "manager_submit",
                 "Recommend one option for the current review. This does not grant authority.",
@@ -1893,7 +1910,15 @@ async fn serve_rpc_stdio(
                         .keys()
                         .all(|key| definition["inputSchema"]["properties"].get(key).is_some())
                     {
-                        reply(&output, rpc_error(id, -32602, "Unexpected tool argument")).await?;
+                        let message = if name == "assignment_create"
+                            && args.contains_key("project_ref")
+                            && definition["inputSchema"]["properties"]["project_name"].is_object()
+                        {
+                            "For an existing project use project_name from the exact project_refs entry. Omit project_ref."
+                        } else {
+                            "Unexpected tool argument"
+                        };
+                        reply(&output, rpc_error(id, -32602, message)).await?;
                         continue;
                     }
                 } else {
@@ -2017,6 +2042,25 @@ mod tests {
     }
 
     #[test]
+    fn cross_once_fields_are_only_offered_for_the_negotiated_conflict() {
+        for (scope, cross, same) in [
+            ("", false, false),
+            ("manager.move_once.v1", false, true),
+            ("manager.cross_once.v1", true, false),
+            ("manager.both_once.v1", true, true),
+        ] {
+            let fields = manager_review_fields("manager_coordination", scope);
+            let choices = fields["choice"]["enum"].as_array().unwrap();
+            assert_eq!(choices.contains(&json!("cross_once")), cross);
+            assert_eq!(choices.contains(&json!("move_once")), same);
+            assert_eq!(fields.get("project_ref").is_some(), cross);
+            assert!(manager_review_fields("manager_issue", scope)
+                .get("project_ref")
+                .is_none());
+        }
+    }
+
+    #[test]
     fn staffing_resume_tools_are_trimmed_after_personal_v2() {
         let role = "personal_secretary";
         let mut available = tools_for_env(Some(role), true, true, false, false, false, false);
@@ -2122,6 +2166,10 @@ mod tests {
                         tool["name"] == "assignment_create"
                     );
                     if tool["name"] == "assignment_create" {
+                        for properties in [fields, &fields["items"]["items"]["properties"]] {
+                            assert_eq!(properties["project_name"]["type"], "string");
+                            assert!(properties.get("project_ref").is_none());
+                        }
                         let delivery = &fields["constraints"]["properties"]["delivery"];
                         assert_eq!(delivery["default"], "policy");
                         assert!(delivery["description"]
@@ -2136,6 +2184,9 @@ mod tests {
                             .iter()
                             .find(|t| t["name"] == "assignment_revise")
                             .unwrap();
+                        let changes = &edit["inputSchema"]["properties"]["changes"]["properties"];
+                        assert_eq!(changes["project_name"]["type"], "string");
+                        assert!(changes.get("project_ref").is_none());
                         assert_eq!(
                             delivery,
                             &edit["inputSchema"]["properties"]["changes"]["properties"]
@@ -2348,6 +2399,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resident_meeting_review_notes_accept_text_and_lists_only() {
+        let submit = &resident_meeting_tools()[1];
+        let fields = &submit["inputSchema"]["properties"]["reply"]["properties"];
+        for field in ["dissent", "unresolved"] {
+            let choices = &fields[field]["anyOf"];
+            assert_eq!(choices[0]["type"], "string");
+            assert_eq!(choices[1]["type"], "array");
+            assert_eq!(choices[1]["items"], choices[0]);
+        }
+        assert_eq!(fields["conditions"]["type"], "string");
     }
 
     #[test]

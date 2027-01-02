@@ -12,6 +12,81 @@ fn count(v: &Value) -> u64 {
     v.as_u64().unwrap_or_default()
 }
 
+fn shared_pair(scope: &Value) -> String {
+    let projects = items(&scope["projects"])
+        .iter()
+        .map(|p| view::visible(text(&p["project"])))
+        .collect::<Vec<_>>()
+        .join(" ↔ ");
+    format!(
+        "{} · #{} · {} #{} · {} {}",
+        projects,
+        text(&scope["owner"]),
+        tr("manager", "总经理"),
+        text(&scope["manager"]),
+        tr("term", "任期"),
+        scope["epoch"]
+    )
+}
+
+fn delegation_details(scope: &Value) -> String {
+    let mut detail = shared_pair(scope);
+    for project in items(&scope["projects"]) {
+        detail.push_str(&format!(
+            "\n{} · {}",
+            view::visible(text(&project["project"])),
+            view::visible(text(&project["instance"]))
+        ));
+    }
+    detail
+}
+
+fn priority_option(page: &Value, row: &Value) -> Option<Value> {
+    let requests = items(&row["requests"]);
+    let expires = page["priority"]["offer_until_ms"].as_i64()?;
+    if page["level"] != 2
+        || row["manager_in_scope"] != true
+        || requests.len() != 2
+        || requests[0]["instance"] == requests[1]["instance"]
+        || items(&page["priority"]["items"])
+            .iter()
+            .any(|p| p["status"] != "preview" && p["scope"]["owner"] == row["agent"])
+    {
+        return None;
+    }
+    Some(
+        json!({"action":"coordination.priority.preview","owner":row["agent"],
+        "epoch":page["epoch"],"instances":[requests[0]["instance"],requests[1]["instance"]],
+        "strategy":"shared_heads_once","expires_ms":expires}),
+    )
+}
+
+#[test]
+fn cross_once_console_proposes_only_the_visible_pair_and_offered_expiry() {
+    let mut page = json!({"level":2,"epoch":7});
+    let mut row = json!({"manager_in_scope":true,"agent":"42","requests":[
+        {"instance":"uid-a","project":"A"},{"instance":"uid-b","project":"B"}]});
+    assert!(priority_option(&page, &row).is_none());
+    page["priority"] = json!({"items":[],"offer_until_ms":1000});
+    assert_eq!(
+        priority_option(&page, &row),
+        Some(json!({
+        "action":"coordination.priority.preview","owner":"42","epoch":7,
+        "instances":["uid-a","uid-b"],"strategy":"shared_heads_once","expires_ms":1000}))
+    );
+    page["priority"]["items"] = json!([{"status":"active","scope":{"owner":"42"}}]);
+    assert!(priority_option(&page, &row).is_none());
+    page["priority"]["items"] = json!([]);
+    row["manager_in_scope"] = json!(false);
+    assert!(priority_option(&page, &row).is_none());
+    row["manager_in_scope"] = json!(true);
+    row["requests"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"instance":"uid-c"}));
+    assert!(priority_option(&page, &row).is_none());
+}
+
 fn describe(row: &Value) -> String {
     let mut lines = vec![format!(
         "{} #{} · {}",
@@ -75,12 +150,19 @@ fn describe(row: &Value) -> String {
         let choice = match text(&review["choice"]) {
             "wait" => tr("wait", "等待"),
             "move" => tr("reorder", "调序"),
+            "move_once" => tr("one claim", "同项目一次领取"),
+            "cross_once" => tr("one cross-project claim", "跨项目一次领取"),
             "staff" => tr("staffing", "补员"),
             _ => "",
         };
         let status = match text(&review["status"]) {
             "reviewing" => tr("Checking", "核对中"),
-            "applied" if review["mode"] == "automatic" => {
+            "applied"
+                if matches!(
+                    text(&review["mode"]),
+                    "automatic" | "automatic_once" | "automatic_cross_once"
+                ) =>
+            {
                 tr("Applied by manager", "总经理已自动执行")
             }
             "applied" => tr("Confirmed and applied", "已确认并执行"),
@@ -95,6 +177,26 @@ fn describe(row: &Value) -> String {
             _ => tr("Suggestion", "建议"),
         };
         lines.push(format!("{status} · {choice}"));
+        if review["choice"] == "cross_once" {
+            let pair = &review["candidate"];
+            lines.push(format!(
+                "{} {} · {} {}",
+                tr("Prefer", "优先"),
+                view::visible(text(&pair["preferred"]["project"])),
+                tr("May delay", "可能推迟"),
+                view::visible(text(&pair["deferred"]["project"]))
+            ));
+            if review["status"] == "suggestion" {
+                lines.push(
+                    if review["next"] == "next_claim" {
+                        tr("Rechecked at claim time.", "领取时将再次核对。")
+                    } else {
+                        tr("No matching local delegation.", "暂无匹配的本机委托。")
+                    }
+                    .into(),
+                );
+            }
+        }
         if review["contact"].is_object() {
             lines.push(
                 match text(&review["contact"]["availability"]) {
@@ -143,6 +245,21 @@ fn render(v: &Value) -> String {
         )
         .into(),
     );
+    for permission in items(&v["priority"]["items"])
+        .iter()
+        .filter(|p| p["status"] != "preview")
+    {
+        lines.push(format!(
+            "{} · {} · {}",
+            if permission["status"] == "active" {
+                tr("One delegated exchange", "已委托一次调序")
+            } else {
+                tr("Inactive delegation", "委托已失效")
+            },
+            shared_pair(&permission["scope"]),
+            conversation::time_label(permission["expires_ms"].as_i64().unwrap_or_default())
+        ));
+    }
     let conflicts = items(&v["conflicts"]);
     if conflicts.is_empty() {
         lines.push(tr("No competing demand.", "暂无跨项目争用。").into())
@@ -218,6 +335,8 @@ fn change_label(code: &str) -> &str {
         "people" => tr("people or workload", "人员或负载"),
         "mandates" => tr("authority or staffing pool", "职责范围或补员候选池"),
         "candidate" => tr("alternative", "候选工单"),
+        "cross_once" => tr("one-time project order", "跨项目单次调序"),
+        "revoked" => tr("delegation revoked", "调序委托已撤销"),
         "expired" => tr("expired", "提案过期"),
         "demand" => tr("competing work", "争用状态"),
         _ => tr("work state", "工作状态"),
@@ -226,6 +345,21 @@ fn change_label(code: &str) -> &str {
 
 fn receipt(v: &Value) -> String {
     match text(&v["status"]) {
+        "active" if v["scope"]["strategy"] == "shared_heads_once" => tr(
+            "One exchange permitted. No work has been claimed by this permission.\n",
+            "已授权一次调序，授权本身不会领取工作。\n",
+        )
+        .into(),
+        "revoked" => tr(
+            "Delegation revoked. Existing claims are unchanged.\n",
+            "已撤销委托，已领取的工作不变。\n",
+        )
+        .into(),
+        "inactive" => tr(
+            "No active delegation remains for this receipt.\n",
+            "这份回执对应的委托已失效。\n",
+        )
+        .into(),
         "stale" => {
             let changes = items(&v["changed"])
                 .iter()
@@ -280,6 +414,8 @@ pub(super) enum Pick {
     Add(usize, usize),
     Ask(usize),
     Decide(usize, bool),
+    Priority(usize),
+    Revoke(usize),
 }
 
 pub(super) fn impact(summary: &Value, action: &str) -> Vec<String> {
@@ -390,6 +526,21 @@ pub(super) fn result(item: &Value) -> String {
 impl App {
     pub(super) fn conflict_menu(&mut self) {
         let mut options = vec![];
+        for (index, permission) in items(&self.coordination.view["priority"]["items"])
+            .iter()
+            .enumerate()
+        {
+            if permission["status"] != "preview" {
+                options.push((
+                    format!(
+                        "{} · {}",
+                        tr("Revoke delegation", "撤销调序委托"),
+                        shared_pair(&permission["scope"])
+                    ),
+                    composer::Choice::Perform(Op::Conflict(Pick::Revoke(index))),
+                ));
+            }
+        }
         for (i, row) in items(&self.coordination.view["conflicts"])
             .iter()
             .enumerate()
@@ -447,6 +598,16 @@ impl App {
             }
             if row["manager_in_scope"] == true && row["review"].is_null() {
                 add(tr("Ask manager", "请总经理核对").into(), Pick::Ask(i));
+            }
+            if priority_option(&self.coordination.view, row).is_some() {
+                add(
+                    tr(
+                        "Delegate one exchange · up to 15 min",
+                        "委托一次跨项目调序 · 最长 15 分钟",
+                    )
+                    .into(),
+                    Pick::Priority(i),
+                );
             }
         }
         self.composer.menu = Some(composer::Search {
@@ -512,6 +673,47 @@ impl App {
         value: &str,
     ) -> Result<()> {
         let stale = || tr("Open coordination again.", "请重新查看跨项目协调。").to_owned();
+        if let Op::Conflict(pick @ (Pick::Priority(_) | Pick::Revoke(_))) = op {
+            let page = &self.coordination.view;
+            let (preview, request) = match pick {
+                Pick::Priority(i) => {
+                    let req = priority_option(page, &page["conflicts"][i]).ok_or_else(stale)?;
+                    let review = client.director(req).await?;
+                    if review["status"] != "preview" || !review["review_id"].is_string() {
+                        return Err(stale());
+                    }
+                    let until =
+                        conversation::time_label(review["expires_ms"].as_i64().ok_or_else(stale)?);
+                    let detail = format!("{}\n{}\n{} {until}\n{}",
+                        tr("Delegate one exchange of new work?", "允许总经理跨项目调整一次新工作领取顺序？"),
+                        delegation_details(&review["scope"]),tr("Expires","到期"),
+                        tr("Either project may go first and delay the other. Current claims and priorities stay unchanged. Revoke here or restart to end the delegation.",
+                            "两个项目都可能先领，另一项可能推迟。已领取工作和长期优先级不变。可在此撤销，重启后自动失效。"));
+                    (
+                        detail,
+                        json!({"action":"coordination.priority.grant","review_id":review["review_id"]}),
+                    )
+                }
+                Pick::Revoke(i) => {
+                    let permission = &page["priority"]["items"][i];
+                    if !permission["review_id"].is_string() {
+                        return Err(stale());
+                    }
+                    (
+                        format!(
+                            "{}\n{}",
+                            tr("Revoke this delegation?", "撤销这项调序委托？"),
+                            delegation_details(&permission["scope"])
+                        ),
+                        json!({"action":"coordination.priority.revoke","review_id":permission["review_id"]}),
+                    )
+                }
+                _ => unreachable!(),
+            };
+            self.coordination.pending = Some((preview.clone(), request));
+            self.dialog = Some(Dialog::Confirm(Op::Coordinate, preview));
+            return Ok(());
+        }
         let mut status = String::new();
         let approve = match op {
             Op::Conflict(Pick::Decide(i, approved)) => Some((i, approved)),
@@ -582,15 +784,26 @@ impl App {
             let response=client.director(json!({"action":"coordination.review","problem":row["problem"],"epoch":v["epoch"]})).await?;
             status = receipt(&response);
         }
-        let v = client
+        let mut v = client
             .director(json!({"action":"coordination.owner"}))
             .await?;
+        if v["cross_priority"] == true && client.uses_local_socket() {
+            v["priority"] = client
+                .director(json!({"action":"coordination.priority.list"}))
+                .await?;
+        }
         let page = format!("{status}{}", render(&v));
-        self.dialog = Some(if items(&v["conflicts"]).is_empty() {
-            Dialog::Notice(page)
-        } else {
-            Dialog::Coordination(page)
-        });
+        self.dialog = Some(
+            if items(&v["conflicts"]).is_empty()
+                && items(&v["priority"]["items"])
+                    .iter()
+                    .all(|p| p["status"] == "preview")
+            {
+                Dialog::Notice(page)
+            } else {
+                Dialog::Coordination(page)
+            },
+        );
         self.coordination.view = v;
         Ok(())
     }

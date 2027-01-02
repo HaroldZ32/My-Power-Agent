@@ -71,6 +71,98 @@ fn decision(batch: &Value) -> Value {
     json!({"items":[submit(&batch["tickets"][1]),submit(&batch["tickets"][0])]})
 }
 
+fn named_pair() -> (Store, Value, Value) {
+    let (s, t, mut args) = example();
+    for (entry, name) in args["items"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(["delta", "omega"])
+    {
+        entry.as_object_mut().unwrap().remove("project_ref");
+        entry["project_name"] = json!(name);
+    }
+    (s, t, args)
+}
+
+#[test]
+fn assignment_target_matches_each_name_to_the_frozen_instance_and_its_receipt() {
+    let (mut s, mut t, args) = named_pair();
+    t["project_refs"].as_array_mut().unwrap().reverse();
+    let (receipt, _) = ready_pair(&mut s, &t, &args);
+    let replay = register(&mut s, &t, &args, true).unwrap();
+    for (i, name) in ["delta", "omega"].into_iter().enumerate() {
+        assert_eq!(receipt["items"][i]["project_name"], name);
+        assert_eq!(replay["items"][i]["project_name"], name);
+        let uid = knowledge::uid(&s.db, name).unwrap();
+        assert!(s
+            .db
+            .prepare(
+                "SELECT 1 FROM assignments a JOIN assignment_revisions r ON a.id=r.assignment_id
+             WHERE a.id=? AND a.bound_uid=? AND r.project_uid=? AND r.project=? AND r.revision=1"
+            )
+            .unwrap()
+            .exists(params![
+                receipt["items"][i]["assignment_ref"].as_str().unwrap(),
+                uid,
+                uid,
+                name
+            ])
+            .unwrap());
+    }
+    assert_eq!(count(&s, "SELECT count(*) FROM assignments"), 2);
+}
+
+#[test]
+fn assignment_target_mismatch_or_stale_directory_rolls_back_every_item() {
+    let (mut s, t, args) = named_pair();
+    for invalid in [
+        "wrong_ref",
+        "absent",
+        "duplicate",
+        "recreated",
+        "malformed",
+        "new",
+        "revoked",
+    ] {
+        let mut req = args.clone();
+        let mut turn = t.clone();
+        let other = knowledge::uid(&s.db, "delta").unwrap();
+        match invalid {
+            "wrong_ref" => req["items"][1]["project_ref"] = json!(other),
+            "absent" => req["items"][1]["project_name"] = json!(mint_random_hex(12).unwrap()),
+            "duplicate" | "recreated" => {
+                let entries = turn["project_refs"].as_array_mut().unwrap();
+                let old = entries
+                    .iter_mut()
+                    .find(|e| e["project"] == "omega")
+                    .unwrap();
+                let mut prior = old.clone();
+                prior["project_ref"] = json!(mint_random_hex(16).unwrap());
+                if invalid == "duplicate" {
+                    entries.push(prior)
+                } else {
+                    *old = prior
+                }
+            }
+            "malformed" => req["items"][1]["project_name"] = Value::Null,
+            "new" => req["items"][1]["new_project"] = json!("omega"),
+            "revoked" => scope::access(&mut s, "omega", false),
+            _ => unreachable!(),
+        }
+        assert!(register(&mut s, &turn, &req, true).is_err(), "{invalid}");
+        assert_eq!(count(&s, "SELECT count(*) FROM assignments"), 0);
+        assert_eq!(
+            count(
+                &s,
+                "SELECT count(*) FROM chat_calls WHERE tool='assignment_create'"
+            ),
+            0
+        );
+        assert_eq!(orders(&s), 0);
+    }
+}
+
 #[test]
 fn coordinated_intake_is_atomic_and_binds_only_explicit_item_numbers() {
     let (mut s, t, args) = example();

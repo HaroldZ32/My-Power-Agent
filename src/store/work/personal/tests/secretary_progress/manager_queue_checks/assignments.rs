@@ -738,6 +738,7 @@ fn assignment_final_handoff_survives_late_exit_before_manager_dispatch() {
         assert_eq!(result["handoff_finished"], true, "{result}");
         let turn = receipt(&s.db, key).unwrap();
         assert_eq!(turn["status"], "done");
+        assert!(turn["answer"].as_str().unwrap().contains(" · delta · "));
         let items = result["items"]
             .as_array()
             .map(Vec::as_slice)

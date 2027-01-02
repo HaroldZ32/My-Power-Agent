@@ -104,6 +104,76 @@ fn meeting_unicode_staged_conclusion_survives_restart_and_handoff_once() {
 }
 
 #[test]
+fn meeting_unicode_review_lists_survive_recovery_and_release_only_settled_work() {
+    let (f, mut s, m) = reviewable("technical");
+    let job = step(&mut s, "review");
+    let mut reply = review(&job, opaque(0, 32));
+    reply["dissent"] = json!([opaque(0x20000, 480), opaque(0x4e00, 544)]);
+    reply["unresolved"] = json!([]);
+    internal(
+        &mut s,
+        W::Stage {
+            run: job["run"].as_str().unwrap().into(),
+            result: reply.clone(),
+        },
+    );
+    drop(s);
+    let mut s = f.open();
+    for _ in 0..2 {
+        internal(&mut s, W::Recover);
+        assert_eq!(get(&mut s, &m)["phase"], "CLOSED");
+        let minutes = op(&mut s, &m, json!({"action":"meeting.minutes"}));
+        assert_eq!(minutes["review"], reply);
+        assert_eq!(minutes["revision"], 2);
+    }
+    let work = internal(&mut s, W::Next);
+    assert_eq!(work["order_id"], m["goal"]);
+    assert_eq!(work["order"]["decisions"].as_array().unwrap().len(), 1);
+    assert!(!work
+        .to_string()
+        .contains(reply["dissent"][0].as_str().unwrap()));
+    assert!(internal(&mut s, W::Next).is_null());
+}
+
+#[test]
+fn meeting_unicode_review_note_lists_validate_every_item_and_keep_holds() {
+    let (_f, mut s, m) = reviewable("technical");
+    for (field, bad) in [
+        ("dissent", json!([opaque(0, 4), 42])),
+        ("dissent", json!([opaque(0, 4), " "])),
+        ("unresolved", json!([[opaque(0, 4)]])),
+        ("unresolved", json!([opaque(0, 4), null])),
+        ("unresolved", json!([opaque(0, 4), "\u{1b}"])),
+        (
+            "dissent",
+            json!([opaque(0x20000, 512), opaque(0x4e00, 513)]),
+        ),
+    ] {
+        let job = step(&mut s, "review");
+        let mut reply = review(&job, opaque(0, 16));
+        reply[field] = bad;
+        let receipt = complete(&mut s, &job, reply);
+        assert!(
+            matches!(
+                receipt["reason"].as_str(),
+                Some("invalid_dissent" | "invalid_unresolved" | "invalid_meeting_text")
+            ),
+            "{receipt}"
+        );
+        let current = get(&mut s, &m);
+        assert!(internal(&mut s, W::Next).is_null());
+        op(&mut s, &current, json!({"action":"meeting.retry"}));
+    }
+    let job = step(&mut s, "review");
+    let mut reply = review(&job, opaque(0, 16));
+    reply["dissent"] = json!([]);
+    reply["unresolved"] = json!([opaque(0, 4), opaque(0, 4)]);
+    complete(&mut s, &job, reply);
+    assert_eq!(get(&mut s, &m)["stopped"], "owner_review_needed");
+    assert!(internal(&mut s, W::Next).is_null());
+}
+
+#[test]
 fn meeting_unicode_invalid_review_stays_stopped_until_explicit_retry() {
     let (f, mut s, m) = reviewable("technical");
     for text in [
