@@ -240,6 +240,51 @@ pub(super) fn validate_reviews(
     Ok(())
 }
 
+// Called after validate_reviews and successful application of the whole
+// batch. An accept can only transition SUBMITTED -> ACCEPTED, so a later
+// wait on the same board cannot rearm the wake by citing an old check.
+pub(super) fn finished_review(b: &Board, p: &ProjectRecord, root: &Order, reply: &Value) -> bool {
+    let (Some(group), Some(actions)) = (&root.integration, reply["actions"].as_array()) else {
+        return false;
+    };
+    if p.snapshot_id.is_none()
+        || root.parent.is_some()
+        || group["kind"] != "goal"
+        || group["state"] != "ready"
+        || root.reconciliation.is_some()
+        || root.issue_wait
+        || root.meeting_first
+        || !b.blockers(root, p).is_empty()
+        || ["options", "continue", "integrate", "hold"]
+            .iter()
+            .any(|k| reply.get(*k).is_some())
+        || actions.iter().any(|a| a["action"] != "accept")
+        || !actions.iter().any(|a| a["id"] == group["check_id"])
+    {
+        return false;
+    }
+    let children = b
+        .orders
+        .iter()
+        .filter(|o| o.parent.as_ref() == Some(&root.id));
+    let mut accepted = false;
+    for child in children {
+        if child.id == group["check_id"] {
+            accepted = child.state == "ACCEPTED"
+                && child.integration_check.as_ref().is_some_and(|c| {
+                    c["passed"] == true
+                        && c["target"] == root.id
+                        && c["composition"] == group["id"]
+                        && c["snapshot_id"] == group["snapshot_id"]
+                        && c["revision"] == group["revision"]
+                });
+        } else if !matches!(child.state.as_str(), "ACCEPTED" | "CANCELLED" | "FAILED") {
+            return false;
+        }
+    }
+    accepted
+}
+
 fn enqueue(
     db: &Connection,
     p: &ProjectRecord,
@@ -828,4 +873,113 @@ pub(super) fn finish(
     b.version += 1;
     b.save(db, &p.name)?;
     Ok(changed(&p.name, group))
+}
+
+#[test]
+fn finished_review_yields_once_without_accepting_an_older_failure() -> Result<()> {
+    let mut store = Store::open(std::path::Path::new(":memory:"), 16, Default::default()).unwrap();
+    store.execute_control(ControlCommand::CreateProject {
+        name: "delta".into(),
+        location: "/unused".into(),
+        hub_git_path: "/unused".into(),
+    })?;
+    let db = &store.db;
+    let mut p = Store::query_project(db, "delta")?.unwrap();
+    let uid = knowledge::uid(db, &p.name)?;
+    let snapshot = mint_random_hex(16)?;
+    p.snapshot_id = Some(snapshot.clone());
+    let mut board = Board {
+        enabled: true,
+        leader: Some("8381".into()),
+        ..Board::default()
+    };
+    for agent in ["8381", "8382"] {
+        board
+            .seats
+            .insert(agent.into(), Seat::native("codex", None));
+    }
+    let root = board.create(
+        "0",
+        &json!({"outcome":"o","scope":"s","acceptance":"a","dispatch_intent":"execute"}),
+    )?;
+    board.create(
+        "8381",
+        &json!({"parent":root,"owner":"8382","outcome":"x","scope":"s","acceptance":"a"}),
+    )?;
+    board.orders[1].state = "FAILED".into();
+    let composition = mint_random_hex(16)?;
+    let check = promotion::delegate(
+        &mut board,
+        &json!({"id":composition,
+        "plan":{"target":root,"leader":"8381","verifier":"8382","checks":"v","revision":1}}),
+        &snapshot,
+    )?;
+    board.orders[0].integration = Some(json!({"id":composition,"state":"ready","kind":"goal",
+        "revision":1,"snapshot_id":snapshot,"check_id":check}));
+    board.orders[0].snapshot_base = Some(snapshot);
+    board.orders[2].state = "RUNNING".into();
+    board.apply(
+        &p,
+        "8382",
+        &json!({"action":"submit","id":check,"passed":true,"evidence":"e"}),
+    )?;
+    board.orders[0].state = "RUNNING".into();
+    let run = mint_random_hex(16)?;
+    let claim = json!({"instance":uid,"reviews":reviews(&board,&board.orders[0])});
+    db.execute(
+        "INSERT INTO work_runs(id,project,owner,order_id,started_ms) VALUES(?,'delta','8381',?,1)",
+        params![run, root],
+    )?;
+    db.execute(
+        "INSERT INTO run_environments(run,claim) VALUES(?,?)",
+        params![run, claim.to_string()],
+    )?;
+    let wait = json!({"action":"wait","note":"n"});
+    let mut review = wait.clone();
+    review["actions"] = json!([{"action":"accept","id":check,"note":"r"}]);
+    let complete = |b: &mut Board, reply: &Value| {
+        b.complete(db, &p, "8381", &root, Completion::Final(&run), reply)
+    };
+    for extra in [json!({"options":[]}), json!({"continue":false})] {
+        let mut b = board.clone();
+        let mut reply = review.clone();
+        reply
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        complete(&mut b, &reply)?;
+        assert_eq!(b.orders[0].state, "WAITING");
+    }
+    for state in ["RUNNING", "READY", "WAITING", "SUBMITTED", "DRAFT"] {
+        let mut b = board.clone();
+        b.orders[1].state = state.into();
+        complete(&mut b, &review)?;
+        assert_eq!(b.orders[0].state, "WAITING");
+    }
+    let mut rejected = board.clone();
+    rejected.orders[2].integration_check.as_mut().unwrap()["passed"] = json!(false);
+    assert_eq!(
+        complete(&mut rejected, &review).unwrap_err().code(),
+        "integration_checks_failed"
+    );
+    complete(&mut board, &review)?;
+    assert_eq!(board.orders[0].state, "READY");
+    assert!(!board.orders[0].pending);
+    assert_eq!(board.orders[1].state, "FAILED");
+    assert_eq!(board.orders[2].state, "ACCEPTED");
+    board.apply(&p, "8381", &json!({"action":"start","id":root}))?;
+    assert_eq!(
+        board
+            .apply(
+                &p,
+                "8381",
+                &json!({"action":"submit","id":root,"evidence":"e"})
+            )
+            .unwrap_err()
+            .code(),
+        "unfinished_children"
+    );
+    complete(&mut board, &wait)?;
+    assert_eq!(board.orders[0].state, "WAITING");
+    Ok(())
 }
