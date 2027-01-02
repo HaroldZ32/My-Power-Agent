@@ -122,6 +122,14 @@ fn rebuild(
                 "SELECT coalesce(min(expires),?3) FROM project_links WHERE caller=?1 AND expires>?2",
                 params![&row.uid,observed_ms,i64::MAX], |r|r.get(0))?;
         }
+        // A provider's revision or status can change without a consumer
+        // board write. Recheck only consumers with open prerequisites.
+        if board.orders.iter().any(|o| {
+            board.required_inputs.contains_key(&o.id)
+                && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
+        }) {
+            deadline = observed_ms;
+        }
         let mut stmt = db.prepare_cached(
             "SELECT agent,display_name,identity FROM person_profiles
              WHERE agent IN (SELECT value FROM json_each(?1))",

@@ -411,6 +411,9 @@ pub(super) fn query_filtered(
                 .verify_owners(|id| people.get(id).map(|p| p.identity.as_str()));
         }
     }
+    for project in &mut projects {
+        project.board.hydrate_inputs(db, &project.project)?;
+    }
     let mut orders = collect(db, &q, &mut people, &projects)?;
     orders.retain(include);
     let mut result = json!({"capabilities":["people.workspace.v1"],"observed_ms":observed});

@@ -489,6 +489,7 @@ fn projects(
         if !board.orders.is_empty() {
             board.hydrate_orders(db, &project, head.as_deref())?;
             board.verify_owners(|id| loads.get(id)?.identity.as_deref());
+            board.hydrate_inputs(db, &project)?;
         }
         for order in &board.orders {
             if matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED" | "RUNNING") {

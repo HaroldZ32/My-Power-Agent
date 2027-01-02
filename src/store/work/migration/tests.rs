@@ -15,6 +15,11 @@ fn each_interrupted_mapping_rebuild_opens_as_an_intact_old_database() {
         let mut db = Store::open(&path, 16, Default::default()).unwrap().db;
         db.execute_batch(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/remove-writer-67.sql"
+        )))
+        .unwrap();
+        db.execute_batch(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
             "/tests/fixtures/remove-writer-66.sql"
         )))
         .unwrap();

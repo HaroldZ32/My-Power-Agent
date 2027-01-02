@@ -58,6 +58,7 @@ fn guide() {
 
 First steps
   mpa                    Open Conversation and Settings
+  mpa --quiet-assignments  Hide home assignment alerts in this terminal
   mpa --legacy           Open the classic dashboard
   mpa 0                  Open the same dashboard as Agent 0
   mpa 0 --help           How to step in as Agent 0
@@ -108,6 +109,7 @@ More commands
 
 第一次使用
   mpa                    打开对话与配置
+  mpa --quiet-assignments  在本次终端隐藏首页交办提醒
   mpa --legacy           打开旧版面板
   mpa 0                  以人类管理员身份打开同一面板
   mpa 0 --help           查看 0 号如何介入、答复和验收
@@ -813,8 +815,10 @@ async fn run(args: &[&str]) -> Result<()> {
         ["--legacy"] => desk::run(args).await,
         ["0" | "desk", tail @ ..] => desk::run(tail).await,
         ["projects"] => desk::projects().await,
-        [] if io::stdin().is_terminal() && io::stdout().is_terminal() => desk::run(&[]).await,
-        [] | ["--help" | "-h" | "help"] | [_, "--help" | "-h"] => {
+        [] | ["--quiet-assignments"] if io::stdin().is_terminal() && io::stdout().is_terminal() => {
+            desk::run(args).await
+        }
+        [] | ["--quiet-assignments" | "--help" | "-h" | "help"] | [_, "--help" | "-h"] => {
             guide();
             Ok(())
         }
