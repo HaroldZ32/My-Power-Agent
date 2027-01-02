@@ -1,6 +1,7 @@
 //! A short, per-host window covers live views and errors that cannot use
 //! the store's verified-result cache. Never keep prompt or result bodies.
 use super::*;
+use crate::store::action::WorkKind;
 
 const MAX_PERIOD: usize = 12;
 const REPEATS: usize = 6;
@@ -116,20 +117,20 @@ pub(super) fn opaque_assignment_target(req: &Value) -> bool {
 
 // Validation failures are structured. Never echo submitted fields or alter
 // a goal, grant or assignment to repair a request on the model's behalf.
-pub(super) fn intake_hint(tool: &str, code: &str) -> Option<&'static str> {
+pub(super) fn intake_hint(tool: &str, code: &str) -> Option<String> {
     if !matches!(
         tool,
         "assignment_create" | "assignment_revise" | "assignment_withdraw"
     ) {
         return None;
     }
-    Some(match code {
+    let hint = match code {
         "assignment_project_name_required" if tool != "assignment_withdraw" => "No changes were made. For each existing project use project_name, the exact name from its project_refs entry. Omit project_ref. Keep the same items and goals. Ask only if the intended project is unclear.",
         "assignment_route_requires_override" if tool=="assignment_create" => "No item was registered by this call. route selects dispatch authority. For manager dispatch to the project leader, omit constraints.route and keep leadership requirements in goal. If the human explicitly requested bypass, preserve that request and report missing authority. Never infer bypass from the recipient.",
         "invalid_assignment_assignee_ref" if tool=="assignment_create" => "No item was registered by this call. The current leader receives the root order without constraints.assignee_ref. For another specified member, use only their verified assignee_ref from this project's team_names. If unavailable, report the blocker. Never drop a requested member.",
-        "assignment_work_kind_required" if tool=="assignment_create" => "No item was registered by this call. For each execution item supply constraints.work_kind as read_only for work without file edits or change for file modifications. Preserve the requested scope, route and item numbers.",
+        "assignment_work_kind_required" if tool=="assignment_create" => return Some(format!("No item was registered by this call. Supply constraints.work_kind for each execution item. {} Preserve the requested scope, route and item numbers.", WorkKind::GUIDANCE)),
         "missing_write_scope" | "invalid_write_scope" | "conflicting_write_scope" | "read_only_goal_has_writes" | "invalid_write_paths" | "empty_write_scope" if tool != "assignment_withdraw" =>
-            "This call made no change. A result without file edits uses constraints.work_kind=read_only, which forbids writes. Omit an empty write_scope on creation. When revising an old empty restriction for confirmed work without file edits, set both work_kind=read_only and write_scope=null. For file changes, preserve all limits with mode=restricted and at least one authorized project-relative path in allow or exclude. Never invent a path, remove a restriction, or change the requested effect. Correct only a clear field error using the same item numbers and references. Ask for a genuinely missing boundary.",
+            return Some(format!("This call made no change. Check constraints.work_kind against the authorized outcome. {} Omit an empty write_scope on creation. When revising an old empty restriction for confirmed work without writes, set both work_kind=read_only and write_scope=null. Preserve explicit write limits with mode=restricted and at least one authorized project-relative path in allow or exclude. Never invent a path, remove a restriction, or change the requested effect. Correct only a clear field error using the same item numbers and references. Ask for a genuinely missing boundary.", WorkKind::GUIDANCE)),
         "assignment_outcome_too_long" if tool != "assignment_withdraw" =>
             "This call made no change. The goal and restrictions together, including their newline separator, must fit 4096 UTF-8 bytes. Remove duplication without losing any requirements or changing item references.",
         "review_required" => "This operation could not open a safe review. Report the blocker without assuming an outage. Do not substitute a message, change the requested authority or retry unchanged.",
@@ -143,7 +144,8 @@ pub(super) fn intake_hint(tool: &str, code: &str) -> Option<&'static str> {
         "invalid_assignment_fields" if tool=="assignment_revise" => "Use item, assignment_ref, expected_revision and changes. Provide only changed fields inside changes. Preserve all other requirements.",
         "invalid_assignment_fields" => "Withdrawal takes only item, assignment_ref and expected_revision.",
         _ => return None,
-    })
+    };
+    Some(hint.to_owned())
 }
 
 #[cfg(test)]
@@ -198,6 +200,19 @@ mod tests {
         assert!(!order_control_fields(&json!("automatic"))
             .unwrap()
             .contains(&"order_id"));
+    }
+
+    #[test]
+    fn work_kind_corrections_keep_the_same_field_semantics() {
+        for (tool, code) in [
+            ("assignment_create", "assignment_work_kind_required"),
+            ("assignment_create", "read_only_goal_has_writes"),
+            ("assignment_revise", "missing_write_scope"),
+        ] {
+            assert!(intake_hint(tool, code)
+                .unwrap()
+                .contains(WorkKind::GUIDANCE));
+        }
     }
 
     #[test]

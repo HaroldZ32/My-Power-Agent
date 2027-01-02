@@ -16,7 +16,7 @@ pub(super) fn tools() -> [Value; 2] {
             "Dispatch one authenticated request to the current project leader. Provide the human goal and constraints. Use a draft or hold only when requested. An order receipt confirms dispatch, not completion.",
             &["project","action","outcome"],
             json!({"project":target,"action":{"type":"string","enum":["create"]},"item":item,
-                "outcome":outcome,"work_kind":{"type":"string","enum":["change","read_only"]},
+                "outcome":outcome,"work_kind":WorkKind::field_schema(),
                 "dispatch":{"type":"string","enum":["queue","register","execute","hold"]},
                 "require_independent":crate::store::action::Create::require_independent_schema(),"write_paths":paths}),false),
         mcp_tool("chat_order",
