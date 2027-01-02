@@ -3422,7 +3422,20 @@ impl Board {
                 }
             }
         }
-        if continuing {
+        // A first technical plan can consume the entire planning turn. If
+        // there is no child to wake the leader, give the same order its
+        // execution turn. Explicit questions and requested holds stay put.
+        // plan() has validated and consumed the one-shot planning flag.
+        let initial_plan_only = op == "wait"
+            && reply.get("plan").is_some()
+            && !self.orders[index].read_only
+            && !planned
+            && reply.get("continue").is_none()
+            && reply.get("options").is_none()
+            && reply.get("integrate").is_none()
+            && reply["actions"].as_array().is_none_or(Vec::is_empty)
+            && !self.orders.iter().any(|o| o.parent.as_deref() == Some(id));
+        if continuing || initial_plan_only {
             // A repeated prompt, note or no-op may never wake its own Run.
             // Each accepted batch must add a real assignment or finish the
             // previously missing technical plan.
