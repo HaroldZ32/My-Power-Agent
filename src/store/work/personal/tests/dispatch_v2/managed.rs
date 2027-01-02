@@ -34,6 +34,133 @@ fn staged_dispatch(valid: bool) -> (Store, Value, Value, String) {
 }
 
 #[test]
+fn text_acceptance_of_dispatched_read_only_work_releases_only_accepted_dependents() {
+    let (mut s, _, first, run) = staged_dispatch(true);
+    let end = s.work_control(WorkCommand::Finish { run }).unwrap();
+    assert_eq!(end.value["state"], "SUBMITTED");
+    assert_eq!(count(&s.db, "order_dispatch"), 2);
+    let view = s
+        .director(&json!({"action":"inbox","project":"delta"}), None, None)
+        .unwrap()
+        .value;
+    let board = &view["board"];
+    let root = board["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == first["items"][0]["goal"])
+        .unwrap();
+    assert_eq!(root["read_only"], true);
+    assert_eq!(root["dispatch_scope"]["exclude"], json!([]));
+    assert_eq!(root["dispatch_scope"]["local_only"], false);
+    assert!(root["artifact_id"].is_null() && root["write_paths"].is_null());
+    assert!(root["text_acceptance"]["review_id"].is_string());
+    let accept = json!({"action":"accept","id":root["id"],"version":board["version"],
+        "expected_instance":board["instance"],"request_id":mint_random_hex(8).unwrap(),
+        "text_acceptance":root["text_acceptance"]});
+    let receipt = s.work_request("delta", "0", &accept).unwrap().value;
+    assert_eq!(receipt["id"], root["id"]);
+    assert_eq!(receipt["state"], "ACCEPTED");
+    assert_eq!(count(&s.db, "order_dispatch"), 3);
+    assert_eq!(
+        s.work_request("delta", "0", &accept).unwrap().value,
+        receipt
+    );
+    assert_eq!(count(&s.db, "order_dispatch"), 3);
+}
+
+#[test]
+fn effective_waits_dispatch_tracks_submission_and_acceptance_only_until_issuance() {
+    use crate::store::work::effective_waits::{isolated, Check, Point, Wait};
+    isolated(true, || {
+        let (mut s, _, first, run) = staged_dispatch(true);
+        let uid = knowledge::uid(&s.db, "delta").unwrap();
+        let root = Point::order(&uid, first["items"][0]["goal"].as_str().unwrap());
+        let reverse = |item: usize| {
+            Wait(
+                root.clone(),
+                Point::step(
+                    &uid,
+                    "dispatch",
+                    first["items"][item]["operation_id"].as_str().unwrap(),
+                ),
+            )
+        };
+        let tx = s.db.transaction().unwrap();
+        for item in [1, 2] {
+            assert!(Check::new(&tx).cyclic(&[reverse(item)]).unwrap());
+        }
+        tx.commit().unwrap();
+        let end = s.work_control(WorkCommand::Finish { run }).unwrap();
+        assert_eq!(end.value["state"], "SUBMITTED");
+        assert_eq!(count(&s.db, "order_dispatch"), 2);
+        let tx = s.db.transaction().unwrap();
+        assert!(!Check::new(&tx).cyclic(&[reverse(1)]).unwrap());
+        assert!(Check::new(&tx).cyclic(&[reverse(2)]).unwrap());
+    });
+}
+
+#[test]
+fn effective_waits_detects_reverse_item_and_operation_bindings_without_issues() {
+    use crate::store::work::effective_waits::{check_dispatch, isolated};
+    isolated(true, || {
+        let (mut s, _, first, _) = staged_dispatch(true);
+        let second = first["items"][1]["operation_id"].as_str().unwrap();
+        let third = first["items"][2]["operation_id"].as_str().unwrap();
+        let tx = s.db.transaction().unwrap();
+        // Stage the same two already bound slots as a restoration would
+        // see them. Test both spellings without editing the durable ledger.
+        let stage = |op: &str, edge: Value| {
+            assert_eq!(
+                tx.execute(
+                    "UPDATE dispatch_items SET constraints_json=
+                json_set(constraints_json,'$.create.after',json(?)) WHERE evidence=?",
+                    params![json!([edge]).to_string(), op]
+                )
+                .unwrap(),
+                1
+            );
+        };
+        stage(second, json!({"item":3,"receipt":"submitted"}));
+        check_dispatch(&tx, second).unwrap();
+        stage(third, json!({"operation_id":second,"receipt":"accepted"}));
+        assert_eq!(
+            check_dispatch(&tx, third).unwrap_err().code(),
+            "circular_wait"
+        );
+        stage(third, json!({"operation_id":second,"receipt":"approved"}));
+        check_dispatch(&tx, second).unwrap();
+        tx.rollback().unwrap();
+        assert_eq!(count(&s.db, "order_dispatch"), 1);
+    });
+}
+
+#[test]
+fn effective_waits_skip_recreated_dispatch_without_touching_the_original_receipt() {
+    use crate::store::work::effective_waits::isolated;
+    isolated(true, || {
+        let (mut s, req, _, _) = staged_dispatch(true);
+        let parent = req["request_id"].as_str().unwrap();
+        let tx = s.db.transaction().unwrap();
+        let before = receipt(&tx, parent).unwrap();
+        assert_eq!(
+            tx.execute(
+                "UPDATE project_instances SET uid='replacement' WHERE project='delta'",
+                [],
+            )
+            .unwrap(),
+            1
+        );
+        let mut stale = ControlOutcome::plain(Value::Null);
+        advance_dependencies(&tx, &mut stale).unwrap();
+        assert!(stale.events.is_empty());
+        assert_eq!(receipt(&tx, parent).unwrap(), before);
+        tx.rollback().unwrap();
+        assert_eq!(count(&s.db, "order_dispatch"), 1);
+    });
+}
+
+#[test]
 fn dispatch_v2_managed_completion_and_acceptance_release_only_their_dependents() {
     for recover in [false, true] {
         let (mut s, req, first, run) = staged_dispatch(true);

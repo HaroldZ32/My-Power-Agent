@@ -59,13 +59,14 @@ pub(super) fn order_update(o: &Value) -> String {
         "accepted" => tr("Accepted", "已验收"),
         "cancelled" => tr("Cancelled", "已撤销"),
         "superseded"
-            if o["kind"] == "root_question"
+            if matches!(text(&o["kind"]), "root_question" | "member_question")
                 && o["answer_receipt"]["status"] == "answered"
                 && o["answer_receipt"]["question_id"] == o["object"]
                 && o["answer_receipt"]["revision"] == o["revision"] =>
         {
             tr("Answer recorded", "答复已登记")
         }
+        "superseded" if o["kind"] == "member_question" => tr("Referral closed", "这次上提已结束"),
         "superseded" => tr("Replaced by a newer revision", "已有新修订"),
         "current" => match text(&o["kind"]) {
             "root_submitted" => tr("Submitted · awaiting acceptance", "已提交 · 待验收"),
@@ -85,6 +86,16 @@ pub(super) fn order_update(o: &Value) -> String {
     );
     if o["status"] != "current" {
         return line;
+    }
+    if o["kind"] == "member_question" {
+        line.push_str(&format!(
+            "\n{} #{} · {} #{} · {}",
+            tr("Asked by", "提问人"),
+            view::visible(text(&o["owner"])),
+            tr("Referred by", "上提人"),
+            view::visible(text(&o["forwarded_by"])),
+            view::visible(text(&o["root_order_id"]))
+        ));
     }
     if let Some(target) = o["target"].as_str().filter(|id| *id != o["order_id"]) {
         line.push_str(&format!(" · {}", view::visible(target)));
@@ -130,7 +141,9 @@ pub(super) fn order_update(o: &Value) -> String {
             line.push_str(tr(" · Recommended", " · 建议"));
         }
     }
-    if o["kind"] == "root_question" {
+    if o["kind"] == "root_question"
+        || (o["kind"] == "member_question" && o["answer_review"].is_object())
+    {
         line.push_str(tr(
             "\n/answer  Reply to this order",
             "\n/answer  答复这条工单",

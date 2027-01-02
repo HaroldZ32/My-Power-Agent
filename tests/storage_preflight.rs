@@ -2248,3 +2248,5 @@ fn reply_scope_upgrade_does_not_activate_old_permissions_or_lose_history() {
 mod arrangement_writer;
 #[path = "storage/dispatch_writer.rs"]
 mod dispatch_writer;
+#[path = "storage/evidence_writer.rs"]
+mod evidence_writer;

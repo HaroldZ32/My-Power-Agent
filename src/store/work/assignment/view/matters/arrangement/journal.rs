@@ -2,6 +2,7 @@
 //! of access. Every read, including a replay, resolves all original members.
 use super::*;
 mod changes;
+mod readiness;
 
 const INVALID: &str = "invalid_arrangement";
 
@@ -448,6 +449,9 @@ pub(in crate::store::work) fn request(
     }
     if let Some(digest) = new_digest {
         proposal.insert(tx, audience, req, revision, &digest, &bindings)?;
+    }
+    if !save && enabled && revision == latest && result["joint_checks"][0].is_object() {
+        result["joint_readiness"] = readiness::project(tx, &cache, &result)?;
     }
     Ok(result)
 }

@@ -83,6 +83,59 @@ mpa_project relation --name A '{"action":"adoption.preview","expected_instance":
 
 返回 `preview` 时，`source` 标识来源，`publication` 记录所选修订和字段，`entry` 是供本机用户核对的发布内容，`step` 是拟使用步骤。预览不会保存采用关系、创建等待、向执行人或模型发送资料、批准变更或完成验收。已查看的内容和接收人引用不能替代后续核权。
 
+<a id="version-evidence"></a>
+
+## 隔离验证中的版本采用
+
+仅在隔离副本上，同时设置 `MPA_PUBLICATION_PREVIEW=on` 和 `MPA_VERSION_EVIDENCE=on` 后启动守护进程。下面的管理操作只对本机用户的 Unix 套接字开放。移除任一开关并重启可关闭采用入口。请先阅读[写入版本 66 的备份和回退](storage-preflight.zh-CN.md#开发分支的状态库升级)。
+
+使用方在原有授权下明确选择某个在办步骤。系统从当前工单核对执行人、任职、产物、范围和验收要求，并检查父单的规划、移交和暂停状态。引用固定到该工单修订。其他工单更新看板后仍可核对原引用。改派、更换任职或步骤修订变化时必须重新核权。不能把目录、关注或只读样例当成已采用的版本。
+
+| 具体来源 | 采用前的证据 | 允许核对的字段 |
+| --- | --- | --- |
+| `knowledge` | 原关系下发布的 `ACTIVE` 知识修订。已有发布可直接引用 | 仅既有投影中的 `title`、`content`、`tests`，测试另需 `development` |
+| `supported` | 提供方核对正式版本的原始批准和已成功交付的回执，再通过具有 `receipt` 权限的关系独立声明支持期限。关系的 `applies_to` 对应交付版本，如 `v2`。当前正式版本变化不自动替换仍在支持期内的旧版 | `revision` 和 `digest` 中提供方明确发布的部分 |
+| `candidate` | 提供方的当前目标整合已就绪，真实快照、整合选择和输入一致。授权绑定具有 `development` 权限的关系、具体接收步骤、隔离环境标识和输入摘要 | 仅 `digest`，只用于候选联调核对 |
+
+每次写入带本项目的 `expected_instance`、看板 `version` 和新的 `request_id`。同一实例的版本操作重试使用原请求。返回 `recorded` 和对象 `id` 只证明操作已记录，重放不会返回旧正文，也不能证明当前仍可读。这些操作不改变工单或看板版本。
+
+以下命令演示使用方 A 直接采用知识。替换其中的实例、工单、执行人、修订和关系编号。
+
+```bash
+mpa_project relation --name A '{"action":"adoption.bind","expected_instance":"使用方实例","version":7,"request_id":"use-1","order_id":"WO-替换","order_version":2,"owner":"8","source":{"kind":"knowledge","relation":"R-替换","purpose":"contract","id":"K-替换","revision":1,"fields":["content"]}}'
+mpa_project relation --name A '{"action":"adoption.check","expected_instance":"使用方实例","id":"PA-替换"}'
+mpa_project relation --name A '{"action":"adoption.cancel","expected_instance":"使用方实例","version":7,"request_id":"cancel-1","id":"PA-替换"}'
+```
+
+对另两类来源，提供方通过 `relation.version.publish` 指定 `relation`、`fields`、`expires_ms` 和 `source`，截止时间不得超过关系期限。使用方在 `relation.adoption.bind` 中沿用上面的工单字段，按下表替换 `source`。提供方可通过 `relation.version.revoke` 带发布返回的 `id` 撤销该项支持或联调授权。
+
+| 来源 | 提供方的 `source` | 使用方的 `source` |
+| --- | --- | --- |
+| 已确认交付 | `kind=supported`、`delivery_id`、`revision` | `kind=supported`、发布返回的 `id`、所选 `fields` |
+| 只供联调 | `kind=candidate`、提供方的 `order_id`、`order_version`、`snapshot_id`、`recipient`、`environment`、`input_digest` | `kind=candidate`、发布返回的 `id`、`fields=["digest"]`、原 `environment` 与 `input_digest` |
+
+`recipient` 是使用方的 `expected_instance`、`version`、`order_id`、`order_version` 和 `owner` 组成的对象。`environment` 是操作者限定的隔离环境摘要，`input_digest` 是选定整合快照的树根摘要，两者均用 64 位小写十六进制。核对候选时还须在 `relation.adoption.check` 的顶层提供这两个值。环境声明不会替代执行时的实测证明。
+
+每次核对都重查来源、字段、期限和具体步骤。关系撤销会先标记直接引用失效。知识进入待复核或被取代时，原采用不会随状态恢复而复活。取消单项采用不影响其他使用方。现阶段只向本机用户返回所选字段，不挂接自动领取、模型传输、强制等待、签收、发布或晋升。详见[本地核对协议](../tests/work_queue/projects/adoption.rs)和[候选与正式交付回归](../tests/delivery/version_evidence.rs)。
+
+### 查看原采用是否需要复核
+
+在原使用方项目中，用采用回执的 `id` 查询。沿用上述两个隔离开关及本机 Unix 套接字限制。省略 `wait_ms` 时立即返回，指定 0 到 30000 毫秒时最多等待该时长。重连或重启后用相同的实例和采用编号重新查询。
+
+```sh
+mpa_project relation --name A '{"action":"adoption.status","expected_instance":"使用方实例","id":"PA-替换","wait_ms":15000}'
+```
+
+返回原采用编号、使用方工单及修订、截止时间、状态和原因。查询不读取上游正文，不显示提供方、其他使用者或授权明细。
+
+| 状态 | 本机用户可以据此做什么 |
+| --- | --- |
+| `recorded` | 已登记，尚无永久失效标记且未到期。读取前仍须用 `adoption.check` 核对当前来源、步骤和权限。提供方暂停、候选发生变化或改派等情况仍可能使核对失败 |
+| `needs_review` | 原因包括关系撤回 `relation_revoked`、版本授权撤回 `version_revoked`、知识修订失效 `revision_inactive` 和到期 `expired`。停止沿用原引用，在本方工单核对影响。需要其他版本时重新选择并明确绑定 |
+| `cancelled` | 本方已取消这条采用。其他引用独立保留 |
+
+失效写入提交后，守护进程只唤醒等待该实例和采用编号的本机查询。到期按记录的期限唤醒，超时也会重查。断开时不会排队转发通知或正文。撤权生效无需等待提醒送达。历史回执、已发送材料和用户选定的正式版本保持原状。参见[撤权与隔离回归](../tests/work_queue/projects/adoption/revocation.rs)。
+
 ## 有限委托
 
 不任命总经理也能走完以上流程。L1 可以提议 `issue.authorize`，需本机管理权限确认。单项目设备不能批准跨项目目标。L3 默认关闭，启用时需给出两个项目、有效关系、类别及当前任期。可以按需要指定截止时间。一次任期只委托一条定向关系。仅允许为已报告或重开的对应问题创建修复目标，记录实际操作者和委托人。没有 Git 合并权限。

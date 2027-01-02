@@ -2,6 +2,7 @@
 //! an approval, a dispatch or a navigation target.
 use super::*;
 mod changes;
+mod readiness;
 
 fn owner(member: &Value) -> String {
     match text(&member["owner_status"]) {
@@ -180,6 +181,7 @@ pub(super) fn append(lines: &mut Vec<Line<'static>>, proposal: &Value) {
         lines.push(
             Line::from(format!("{label}  {}", check_label(members, changes, check))).fg(ACCENT),
         );
+        readiness::append(lines, proposal, check);
     }
 }
 
