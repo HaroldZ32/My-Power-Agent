@@ -380,6 +380,11 @@ fn retry_and_reconcile_never_take_ownership_of_an_unrelated_copy() {
     )
     .unwrap();
     reject(&p, &request(&approved, "execute"));
+    // Wait for a later row on this same startup pass before checking
+    // that the observer rejected the replaced directory.
+    let barrier = create(&p, &v, "directory", &p.ws.root.join("barrier"));
+    let granted = p.write(authorization(&p, &barrier));
+    reject(&p, &request(&granted, "execute"));
     p.write(json!({"action":"automatic","on":true}));
     daemon.stop();
     db.execute("DROP TRIGGER lose_directory", []).unwrap();
@@ -396,6 +401,7 @@ fn retry_and_reconcile_never_take_ownership_of_an_unrelated_copy() {
         .unwrap()
         .success());
     let _daemon = p.start();
+    p.until(|_| p.work(request(&barrier, "get"))["state"] == "SUCCEEDED");
     let unknown = p.work(request(&order, "reconcile"));
     assert_eq!(unknown["state"], "UNCERTAIN");
     let mut retry = request(&unknown, "retry");

@@ -244,9 +244,11 @@ pub(in crate::store::work) fn execute(
             reference,
             observed,
         } => {
+            if crate::storage::maintenance::blocked(db)? {
+                return conflict("maintenance_active");
+            }
             let o = load(db, uid, field(&reference, "id")?)?;
-            if crate::storage::maintenance::blocked(db)?
-                || o["project"] != project
+            if o["project"] != project
                 || o["state"] != "UNCERTAIN"
                 || !matches!(o["method"].as_str(), Some("directory" | "archive"))
                 || ["method", "operation_id", "serial", "attempt"]
@@ -267,6 +269,7 @@ pub(in crate::store::work) fn execute(
             grant(db, &o)?;
             match observed {
                 None => Ok(ControlOutcome::plain(o)),
+                Some(seal) if o["issued"]["seal"] != seal => Ok(ControlOutcome::plain(Value::Null)),
                 // Second authorization check and receipt are one transaction.
                 Some(seal) => execute(
                     db,
@@ -453,7 +456,7 @@ pub(in crate::store::work) fn local_receipts(
     through: Option<i64>,
 ) -> Result<ControlOutcome> {
     if crate::storage::maintenance::blocked(db)? {
-        return Ok(ControlOutcome::plain(Value::Null));
+        return conflict("maintenance_active");
     }
     let through = match through {
         Some(last) => last,
@@ -471,7 +474,9 @@ pub(in crate::store::work) fn local_receipts(
            AND d.method IN ('directory','archive')
            AND CASE WHEN json_valid(d.body) THEN
              json_type(d.body,'$.operation_id')='text' AND json_type(d.body,'$.serial')='integer'
-             AND json_type(d.body,'$.attempt')='integer' ELSE 0 END
+             AND json_type(d.body,'$.attempt')='integer'
+             AND typeof(d.body->>'serial')='integer' AND typeof(d.body->>'attempt')='integer'
+           ELSE 0 END
          ORDER BY d.rowid LIMIT 16",
     )?;
     let items = stmt.query_map(params![after,through], |r| Ok(json!({
@@ -505,4 +510,31 @@ pub(in crate::store::work) fn recover(db: &mut Connection) -> Result<()> {
     }
     tx.commit()?;
     Ok(())
+}
+
+#[test]
+fn local_receipts_resume_from_zero_and_skip_out_of_range_json_integers() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        r#"CREATE TABLE maintenance(phase TEXT);
+           INSERT INTO maintenance VALUES('draining');
+           CREATE TABLE project_instances(uid TEXT,project TEXT);
+           INSERT INTO project_instances VALUES('u','p');
+           CREATE TABLE delivery_orders(uid TEXT,id TEXT,method TEXT,state TEXT,body TEXT);
+           INSERT INTO delivery_orders VALUES
+           ('u','a','directory','UNCERTAIN','{"operation_id":"a","serial":9223372036854775808,"attempt":1}'),
+           ('u','b','archive','UNCERTAIN','{"operation_id":"b","serial":1,"attempt":-9223372036854775809}'),
+           ('u','c','directory','UNCERTAIN','{"operation_id":"c","serial":7,"attempt":1}');"#,
+    )
+    .unwrap();
+    assert_eq!(
+        local_receipts(&db, 0, None).unwrap_err().code(),
+        "maintenance_active"
+    );
+    db.execute("UPDATE maintenance SET phase='released'", [])
+        .unwrap();
+    let page = local_receipts(&db, 0, None).unwrap().value;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!(page["items"][0]["id"], "c");
+    assert_eq!(page["items"][0]["cursor"], page["through"]);
 }
