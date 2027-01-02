@@ -90,10 +90,11 @@ const TRIAL: &str = r#"    reference = os.environ["TRIAL"] == "reference"
             if not items:
                 assert bool(job.get("single_review_available"))==(enabled and not independent),job
                 child=create(job["id"],write_paths=["src/result"])
-                child["outcome"]=job["outcome"]
+                checks=[job["outcome"],job["id"]] if os.environ["TRIAL"]=="list" else job["outcome"]
+                child["outcome"]="\n".join(checks) if isinstance(checks,list) else checks
                 reply=wait(child)
                 if os.environ["TRIAL"]!="on" and not reference:
-                    reply["single_review"]=dict(verifier="62",checks=job["outcome"])
+                    reply["single_review"]=dict(verifier="62",checks=checks)
                 if job.get("planning"):
                     reply["plan"]=dict(scope=job["id"],acceptance=job["id"],verification=job["id"],write_paths=child["write_paths"])
                 if reference:
@@ -103,7 +104,7 @@ const TRIAL: &str = r#"    reference = os.environ["TRIAL"] == "reference"
                 return reply
             if items[-1]["state"]!="SUBMITTED":return wait()
             review=dict(action="accept",id=items[-1]["id"],note=job["id"])
-            if os.environ["TRIAL"]=="single":
+            if os.environ["TRIAL"] in ("single","list"):
                 assert len(items)==2 and all(c["state"]=="SUBMITTED" for c in items),items
                 group=job["integration"]
                 assert group["kind"]=="single_review" and group["check_id"]==items[1]["id"]
@@ -176,7 +177,15 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
-    for mode in ["reference", "single", "on", "off", "independent", "late"] {
+    for mode in [
+        "reference",
+        "single",
+        "list",
+        "on",
+        "off",
+        "independent",
+        "late",
+    ] {
         let p = TestProject::new();
         let ws = &p.ws;
         let path = create_stub_harness_bin_dir(&ws.root, &["dsh"]);
@@ -306,7 +315,11 @@ async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
             let history = p.work(json!({"action":"run.history","order_id":root["id"]}));
             assert_eq!(
                 history["items"].as_array().unwrap().len(),
-                if mode == "single" { 2 } else { 3 },
+                if matches!(mode, "single" | "list") {
+                    2
+                } else {
+                    3
+                },
                 "{mode}: {board}"
             );
             assert_eq!(root["integration"]["kind"], "goal");

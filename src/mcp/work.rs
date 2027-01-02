@@ -1,6 +1,7 @@
 //! Shape the common preview result at discovery. Execution authority and
 //! validation remain with the authenticated run and the current board.
 use super::{json, tool, Value};
+use agent_channel::store::WORK_EVIDENCE_CHARS;
 
 pub(super) fn offer_confirm_preview(tools: &mut [Value]) {
     let Some(work) = tools.iter_mut().find(|t| t["name"] == "project_work") else {
@@ -42,8 +43,9 @@ pub(super) fn definition(leader: bool, snapshot: bool, verification: bool) -> Va
         "description":"Authorized relative files or subtrees. Empty means read-only."});
     let mut fields = json!({
         "action":{"type":"string"},
-        "note":{"type":"string","description":"For wait, explain the dependency or remaining work."},
-        "evidence":{"type":"string","description":"For submit, include the actual result, artifacts and checks."},
+        "note":{"type":"string","description":"For wait, include result.note even when a child action has its own note. Explain the dependency or remaining work in at most 4096 UTF-8 bytes."},
+        "evidence":{"type":"string","minLength":1,"maxLength":WORK_EVIDENCE_CHARS,
+            "description":format!("For submit, include the actual result, artifacts and checks in at most {WORK_EVIDENCE_CHARS} Unicode characters. Report findings concisely without duplicating logs or correspondence.")},
         "handoff":{"type":"string","description":"Decisions, verified versions, evidence locations and remaining work."}
     });
     if leader {
@@ -157,6 +159,7 @@ mod tests {
             assert_eq!(args["result"]["additionalProperties"], true);
             let result = &args["result"]["properties"];
             assert_eq!(result["evidence"]["type"], "string");
+            assert_eq!(result["evidence"]["maxLength"], WORK_EVIDENCE_CHARS);
             assert_eq!(result["note"]["type"], "string");
             assert_eq!(result["commit"].is_object(), !snapshot && !verification);
             assert_eq!(result["passed"].is_object(), verification);

@@ -102,12 +102,13 @@ pub fn assignment_tools() -> Vec<Value> {
     limits["override_manager"] = json!({"type":"boolean","const":true,"description":"Only when this human explicitly asks to bypass the current manager. Requires route leader, override_source and separate human approval. Omit both override fields for a vacant office."});
     limits["override_source"] = json!({"type":"string","description":"Copy this project's authenticated override_source_ref only for a bypass explicitly requested by the current human."});
     limits["after"]["description"]=json!("For one-time direct dispatch, wait for the specified receipts of other items in this same user request.");
-    limits["restrictions"] = json!({"type":"string","minLength":1,"description":"One string for hard requirements, including any staffing limits, roles, models and exclusions. Keep the user's meaning."});
+    limits["restrictions"] = json!({"type":"string","minLength":1,"description":"One string for hard requirements, including deliverable limits, staffing limits, roles, models and exclusions. Shared with the team alongside goal. Keep the user's meaning."});
     limits["review"]["description"] = json!("Review of project work before dispatch. Approval of a staffing plan is a separate decision.");
     let mut delta = json!({"type":"object","additionalProperties":false,"minProperties":1,"properties":{
         "project_name":reference,"new_project":{"type":"string","minLength":1,"description":"Name requested for a project that does not yet exist."},
         "intent":{"type":"string","enum":["create","staff","record","execute"],"description":"Scope of this delegation. create: only create a project. staff: delegate a team proposal or formation to the general manager, leaving project work for a separate decision. record: only register privately. execute: delegate project work itself, with any prerequisites on this same item."},
-        "goal":{"type":"string","minLength":1},"constraints":{"type":"object","description":"For intent=execute include work_kind in this object. Preserve all user limits.","additionalProperties":false,"properties":limits},
+        "goal":{"type":"string","minLength":1,"description":"The complete authorized brief for this item. Include the requested deliverable, audience, language, format, length and content limits. Internal verification need not appear in the deliverable."},
+        "constraints":{"type":"object","description":"For intent=execute include work_kind in this object. Preserve all user limits.","additionalProperties":false,"properties":limits},
         "paused":{"type":"boolean"},"source_indices":{"type":"array","description":"Ordered selection from this user turn. With local attachments explicitly select the indices per new goal, or [] for none. On revisions omission preserves the prior selection.","uniqueItems":true,"items":{"type":"integer","minimum":1,"maximum":32}}
     }});
     delta["properties"]["project_name"]["description"] = json!("For an existing project, use the exact name from the intended project_refs entry, including goal_only. The server binds its authenticated instance. Never use an ID or a name for a different item.");

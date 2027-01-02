@@ -54,6 +54,22 @@ def _confirmations(db):
     return result
 
 
+def _valid_review_checks(raw):
+    """Decode the JSON fragment from ->. Older SQLite ->> can truncate a string at NUL."""
+    try:
+        checks = json.loads(raw)
+        if isinstance(checks, str):
+            checks = [checks]
+        if not isinstance(checks, list) or not checks:
+            return False
+        if not all(isinstance(item, str) and item.strip() and "\0" not in item for item in checks):
+            return False
+        return len("\n".join(checks).encode("utf-8")) <= 4096
+    except (ValueError, RecursionError):
+        # Malformed JSON or an unencodable string cannot establish a request.
+        return False
+
+
 def _stages(db):
     """Keep ambiguous evidence out of attribution, never out of the Run count.
 
@@ -67,7 +83,7 @@ def _stages(db):
             and _columns(db, "snapshot_compositions", "uid", "id", "plan", "detail", "output")):
         return {}
     result = {}
-    for run, stage, path in db.execute("""
+    for run, stage, path, proposed_checks in db.execute("""
         WITH scoped AS (
           SELECT r.id AS run,r.project,i.uid,r.order_id,r.owner,r.started_ms,r.ended_ms,e.claim,
                  CASE WHEN json_valid(r.result) THEN r.result END AS result
@@ -198,7 +214,7 @@ def _stages(db):
           LEFT JOIN accepts ma ON ma.run=l.run AND ma.child=i.only_child
           WHERE l.settled='SUBMITTED'
             AND coalesce(json_type(l.request,'$.review_refs'),'object')='object')
-        SELECT l.run,l.stage,
+        SELECT l.run,l.stage,s.path,
           CASE WHEN l.stage='leader_plan' AND l.settled='WAITING'
                  AND json_array_length(l.request,'$.actions')=1
                  AND json_type(l.request,'$.single_review')='object'
@@ -206,18 +222,18 @@ def _stages(db):
                  AND l.request->>'$.single_review.verifier'=l.request->>'$.actions[0].owner'
                  AND json_type(l.request,'$.single_review.verifier')='text'
                  AND l.request->>'$.single_review.verifier'<>l.owner
-                 AND json_type(l.request,'$.single_review.checks')='text'
-                 AND trim(l.request->>'$.single_review.checks')<>''
                  AND json_type(l.request,'$.integrate') IS NULL AND json_type(l.request,'$.options') IS NULL
                  AND json_type(l.request,'$.continue') IS NULL AND json_type(l.request,'$.independent') IS NULL
                  AND json_type(l.request,'$.actions[0].independent') IS NULL
-               THEN 'requested' ELSE s.path END
+               THEN l.request->'$.single_review.checks' END
         FROM leaders l LEFT JOIN submissions s ON s.run=l.run
         UNION ALL
         SELECT m.run,CASE WHEN EXISTS (SELECT 1 FROM checks c WHERE c.run=m.run
                           AND c.project=m.project AND c.uid=m.uid) THEN 'member_verify'
-                          WHEN json_array_length(m.claim,'$.write_paths')>0 THEN 'member_implement' END,NULL
+                          WHEN json_array_length(m.claim,'$.write_paths')>0 THEN 'member_implement' END,NULL,NULL
         FROM members m"""):
+        if proposed_checks is not None and _valid_review_checks(proposed_checks):
+            path = "requested"
         result[run] = (None, None) if run in result else (stage, path)
     return result
 

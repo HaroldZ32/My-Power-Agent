@@ -2030,13 +2030,13 @@ pub(super) fn lookup_reusable(db: &Connection, turn: &Value, result: &Value) -> 
         return Ok(false);
     }
     match call.allowed(&resource) {
-        Ok(Some(true)) => lookup::fresh_for_turn(db, &resource, result, turn["seq"].as_i64()),
+        Ok(Some(true)) => lookup::fresh_for_turn(&call, &resource, result, turn["seq"].as_i64()),
         Ok(None)
             if result["source"]["view"]
                 .as_str()
                 .is_some_and(|view| call.direct_read(view)) =>
         {
-            lookup::fresh_for_turn(db, &resource, result, turn["seq"].as_i64())
+            lookup::fresh_for_turn(&call, &resource, result, turn["seq"].as_i64())
         }
         _ => Ok(false),
     }
@@ -2127,7 +2127,7 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                 Err(_) => (false, Some("scope_changed")),
                 Ok((_, Some(false))) => (false, Some("user_denied_scope")),
                 Ok((res, Some(true))) => {
-                    if lookup::fresh_for_turn(db, &res, &result, turn["seq"].as_i64())? {
+                    if lookup::fresh_for_turn(&call, &res, &result, turn["seq"].as_i64())? {
                         (true, None)
                     } else {
                         (false, Some("data_changed"))
@@ -2138,7 +2138,7 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                         .as_str()
                         .is_some_and(|view| call.direct_read(view)) =>
                 {
-                    if lookup::fresh_for_turn(db, &res, &result, turn["seq"].as_i64())? {
+                    if lookup::fresh_for_turn(&call, &res, &result, turn["seq"].as_i64())? {
                         (true, None)
                     } else {
                         (false, Some("data_changed"))
@@ -2372,7 +2372,7 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value, purpose: TurnUse
         if r["resource"]["view"]
             .as_str()
             .is_some_and(|v| v == "tracking" || lookup::governance::supports(v))
-            && !lookup::fresh_for_turn(db, &r["resource"], &turn["continuation"], None)?
+            && !lookup::fresh_for_turn(&call, &r["resource"], &turn["continuation"], None)?
         {
             return conflict("project_facts_changed");
         }
