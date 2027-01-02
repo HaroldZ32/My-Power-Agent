@@ -123,6 +123,7 @@ mod tests {
             },
             turn_buffer: String::new(),
             permissions: Permissions::start("first".into()),
+            outcomes: outcomes::Calls::default(),
             turn_active: true,
             cancelled_by_host: false,
             prompt_task: None,
