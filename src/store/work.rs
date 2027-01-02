@@ -11,6 +11,7 @@ mod composition;
 pub(super) mod continuation;
 mod delivery;
 pub(super) mod direct;
+mod effective_waits;
 mod environment;
 mod execution_scope;
 pub(in crate::store) mod grants;
@@ -602,6 +603,9 @@ impl Board {
     }
 
     fn save(&mut self, db: &Connection, project: &str) -> Result<()> {
+        if effective_waits::enabled() && effective_waits::board_cycle(db, project, self)? {
+            return conflict("circular_wait");
+        }
         if self.orders.iter().any(|o| !o.meeting_waits.is_empty()) {
             let p = Store::query_project(db, project)?
                 .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
