@@ -33,12 +33,17 @@ TEAMS = {
 }
 LABEL = "mpa-try configuration"
 CLOCK = time.monotonic()
-SWITCHES = (b"MPA_MEMBER_SUBMIT_ONCE", b"MPA_SINGLE_REVIEW")
 
 
 def check(ok, what):
     if not ok:
         raise RuntimeError(what)
+
+
+def receipt_fields(pairs):
+    fields = dict(pairs)
+    check(len(fields) == len(pairs), "duplicate receipt field")
+    return fields
 
 
 def key():
@@ -55,8 +60,9 @@ class Office:
     def __init__(self, home, team):
         check(home.is_absolute() and home != Path("/") and home == home.resolve(strict=True),
               "--home must be a canonical absolute path")
-        self.fast_path = team == "dsh-fast"
-        self.runtime_fast_path = None
+        self.fast_path = team in ("dsh-fast", "dsh-preview")
+        self.confirm_preview = team == "dsh-preview"
+        self.runtime_checked = False
         if self.fast_path:
             team = "dsh"
         self.team = team
@@ -90,6 +96,13 @@ class Office:
               "launcher does not belong to this installation")
         self.pid = None
 
+    @property
+    def experiments(self):
+        flags = dict(fast_path=self.fast_path)
+        if self.confirm_preview:
+            flags["confirm_preview"] = True
+        return flags
+
     def peer(self):
         verify_path(self.socket, kind=stat.S_ISSOCK)
         verify_path(self.state / "daemon.pid", kind=stat.S_ISREG)
@@ -114,15 +127,17 @@ class Office:
                 fd = os.open("environ", os.O_RDONLY, dir_fd=proc)
             except PermissionError:
                 # A restricted /proc cannot attest runtime flags.
-                self.runtime_fast_path = None
+                self.runtime_checked = False
                 return
             with os.fdopen(fd, "rb") as stream:
                 items = stream.read().split(b"\0")
-            for key in SWITCHES:
+            for key, enabled in ((b"MPA_MEMBER_SUBMIT_ONCE", self.fast_path),
+                                 (b"MPA_SINGLE_REVIEW", self.fast_path),
+                                 (b"MPA_CONFIRM_PREVIEW", self.confirm_preview)):
                 values = [item[len(key)+1:] for item in items if item.startswith(key + b"=")]
-                check(values == [b"on"] if self.fast_path else values in ([], [b"off"]),
+                check(values == [b"on"] if enabled else values in ([], [b"off"]),
                       "running trial daemon has different experiment settings")
-            self.runtime_fast_path = self.fast_path
+            self.runtime_checked = True
         finally:
             os.close(proc)
 
@@ -157,7 +172,7 @@ class Office:
             check(not os.path.lexists(p), "reserved path already exists")
         if self.fast_path:
             check(self.entry.read_bytes() == Path(__file__).with_name("mpa-try.ready").read_bytes(),
-                  "dsh-fast needs the matching trial launcher")
+                  "DSH experiments need the matching trial launcher")
 
     def stop_incomplete(self):
         # Never call this when verifying an existing workspace. Refuse to
@@ -190,7 +205,7 @@ class Office:
         # leaves an unlocked file that blocks normal launch until inspection.
         with self.pending.open("x", encoding="ascii") as marker:
             fcntl.flock(marker, fcntl.LOCK_EX)
-            marker.write(str(os.getpid()))
+            marker.write(f"dsh-preview:{os.getpid()}" if self.confirm_preview else str(os.getpid()))
             marker.flush()
             os.fsync(marker.fileno())
             self.sync_directory()
@@ -290,7 +305,7 @@ class Office:
         changed = self.ask("director", "appoint", epoch=0, agent=manager, projects=[PROJECT], level=2, watch=False)
         check(changed["policy"] == dict(level=2, projects={PROJECT: uid}, watch=False),
               "unexpected appointment scope")
-        return dict(format=2, project=PROJECT, team=self.team, fast_path=self.fast_path,
+        return dict(format=3 if self.confirm_preview else 2, project=PROJECT, team=self.team, **self.experiments,
                     instance=uid, manager=manager,
                     leader=board["leader"], member=next(x for x in seats if x != board["leader"]))
 
@@ -309,12 +324,19 @@ class Office:
                 check(view["person"]["binding"] == pf, "private profile changed")
 
     def verify(self, proof, initial=False):
-        check(type(proof["format"]) is int and proof["format"] in (1, 2)
+        version = proof["format"]
+        check(type(version) is int and version in (1, 2, 3)
               and proof["project"] == PROJECT, "unsupported receipt")
         # Receipts issued before the team option always used Pi.
         check(proof.get("team", "pi") == self.team, "cannot change team in an existing trial")
-        choice = proof.get("fast_path", False if proof["format"] == 1 else None)
-        check(choice is self.fast_path and (not choice or proof["format"] == 2),
+        choice = proof.get("fast_path", False if version == 1 else None)
+        if version == 3:
+            check(choice is True and proof.get("confirm_preview") is True and self.team == "dsh",
+                  "invalid preview receipt")
+        else:
+            check("confirm_preview" not in proof and (version != 1 or choice is False),
+                  "invalid legacy receipt")
+        check(choice is self.fast_path and (version == 3) == self.confirm_preview,
               "cannot change experiment settings in an existing trial")
         self.runtime()
         uid = proof["instance"]
@@ -398,8 +420,9 @@ def main():
     os.umask(0o077)
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--home", required=True, type=Path, help="owner of .mpa-try created by trial-stage.py")
-    ap.add_argument("--team", choices=(*TEAMS, "dsh-fast"), default="pi",
-                    help="studio team (default pi). dsh-fast opts into member submit once and single review")
+    ap.add_argument("--team", choices=(*TEAMS, "dsh-fast", "dsh-preview"), default="pi",
+                    help="studio team (default pi). dsh-fast opts into member submit once and single review. "
+                         "dsh-preview also enables confirmation by preview ID")
     ap.add_argument("--apply", action="store_true", help="configure only a pristine, never-started trial")
     args = ap.parse_args()
     check(sys.platform == "linux" and sys.flags.isolated and os.geteuid() == os.getuid(),
@@ -418,7 +441,7 @@ def main():
             LABEL = "verify existing trial"
             check(not os.path.lexists(office.pending), "incomplete setup, inspect offline")
             verify_path(office.receipt, 0o600, stat.S_ISREG)
-            proof = json.loads(office.receipt.read_text())
+            proof = json.loads(office.receipt.read_text(), object_pairs_hook=receipt_fields)
             office.verify(proof)
             state = "verified"
         else:
@@ -426,7 +449,7 @@ def main():
             office.require_new()
             if not args.apply:
                 print(json.dumps(dict(state="pristine", project=PROJECT, team=office.team,
-                                      fast_path=office.fast_path, manager_scope=[PROJECT],
+                                      **office.experiments, manager_scope=[PROJECT],
                                       manager_level=2, watch=False, expires_ms=None,
                                       profiles=[model for _, _, model in office.profiles])))
                 return
@@ -436,8 +459,10 @@ def main():
                 office.stop_incomplete()
                 raise
             state = "configured"
-        print(json.dumps(dict(proof, state=state, team=office.team, fast_path=office.fast_path,
-                              runtime_fast_path=office.runtime_fast_path, elapsed=round(time.monotonic()-CLOCK, 3))))
+        runtime = {f"runtime_{name}": enabled if office.runtime_checked else None
+                   for name, enabled in office.experiments.items()}
+        print(json.dumps(dict(proof, state=state, team=office.team, **office.experiments, **runtime,
+                              elapsed=round(time.monotonic()-CLOCK, 3))))
     finally:
         os.close(lock)
 

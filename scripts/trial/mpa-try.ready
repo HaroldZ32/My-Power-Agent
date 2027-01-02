@@ -101,6 +101,12 @@ if [[ -e $pending || -L $pending || -e $receipt || -L $receipt ]]; then
     choice=$(exec -c /usr/bin/python3 -I -B - "$pending" "$receipt" "$PPID" <<'PY'
 import fcntl, json, os, stat, sys
 
+def receipt_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        sys.exit(1)
+    return fields
+
 pending, receipt, parent = sys.argv[1:]
 starting = os.path.lexists(pending)
 path = pending if starting else receipt
@@ -111,28 +117,41 @@ try:
                 or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 16384):
             sys.exit(1)
         if starting:
-            if os.path.lexists(receipt) or stream.read() != parent.encode():
+            if os.path.lexists(receipt):
                 sys.exit(1)
+            # Retain the PID-only marker for dsh-fast. Older launchers
+            # must reject a preview setup instead of dropping its third flag.
+            modes = {parent.encode(): "dsh-fast", f"dsh-preview:{parent}".encode(): "dsh-preview"}
+            choice = modes[stream.read()]
             try:
                 fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
-                print("on")
+                print(choice)
             else:
                 sys.exit(1)
         else:
-            proof = json.load(stream)
+            proof = json.load(stream, object_pairs_hook=receipt_fields)
             version = proof["format"]
             enabled = proof.get("fast_path", False if version == 1 else None)
-            if (type(version) is not int or version not in (1, 2) or proof["project"] != "studio"
-                    or type(enabled) is not bool or (enabled and (version != 2 or proof["team"] != "dsh"))):
+            if (type(version) is not int or version not in (1, 2, 3) or proof["project"] != "studio"
+                    or type(enabled) is not bool or (enabled and (version == 1 or proof["team"] != "dsh"))):
                 sys.exit(1)
-            print("on" if enabled else "off")
+            if version == 3:
+                if not enabled or proof.get("confirm_preview") is not True:
+                    sys.exit(1)
+                print("dsh-preview")
+            else:
+                if "confirm_preview" in proof:
+                    sys.exit(1)
+                print("dsh-fast" if enabled else "off")
 except (OSError, ValueError, KeyError, TypeError):
     sys.exit(1)
 PY
     ) || trial_error "invalid or incomplete setup; inspect the trial offline"
     case $choice in
-        on) common+=(MPA_MEMBER_SUBMIT_ONCE=on MPA_SINGLE_REVIEW=on) ;;
+        dsh-fast|dsh-preview)
+            common+=(MPA_MEMBER_SUBMIT_ONCE=on MPA_SINGLE_REVIEW=on)
+            if [[ $choice == dsh-preview ]]; then common+=(MPA_CONFIRM_PREVIEW=on); fi ;;
         off) ;;
         *) trial_error "unknown trial configuration" ;;
     esac
