@@ -101,6 +101,8 @@ pub(in crate::store::work::assignment) fn alerts_for(
         alert["notice_id"] = json!(row.get::<_, String>(2)?);
         alert["created_ms"] = receipt["delivered_ms"].clone();
         alert["kind"] = target["notify"]["event"].clone();
+        alert["displayed_ms"] = Value::Null;
+        alert["read_ms"] = Value::Null;
         // An outage may span several revisions of a brief. A previously
         // displayed version never supplies read authority for a new one.
         if ack["operation_id"] == alert["operation_id"] && ack["revision"] == alert["revision"] {
@@ -125,6 +127,13 @@ pub(in crate::store::work::assignment) fn acknowledge(
 ) -> Result<Value> {
     let id = field(req, "notice_id")?;
     let assignment = field(req, "assignment_ref")?;
+    field(req, "operation_id")?;
+    if !req["revision"].as_i64().is_some_and(|v| v > 0) {
+        return invalid("invalid_notice_revision");
+    }
+    if db.is_autocommit() {
+        return conflict("notice_ack_requires_transaction");
+    }
     let mut alert = alerts_for(db, audience, Some(assignment), usize::MAX)?
         .into_iter()
         .find(|a| {

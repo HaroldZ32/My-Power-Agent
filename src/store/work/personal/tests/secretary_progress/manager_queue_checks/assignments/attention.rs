@@ -22,7 +22,9 @@ fn assignment_attention_acknowledging_an_unbound_brief_never_releases_or_dispatc
         json!({"action":"personal.notice_ack","stage":stage,"notice_id":alert["notice_id"],
         "assignment_ref":alert["assignment_ref"], "revision":alert["revision"], "operation_id":alert["operation_id"]})
     };
-    s.secretary(&ack("displayed")).unwrap();
+    assert!(s.secretary(&ack("read")).is_err());
+    let displayed = s.secretary(&ack("displayed")).unwrap().value;
+    assert_eq!(s.secretary(&ack("displayed")).unwrap().value, displayed);
     s.secretary(&ack("read")).unwrap();
     advance(&mut s);
     let read = alerts(&s)[0].clone();

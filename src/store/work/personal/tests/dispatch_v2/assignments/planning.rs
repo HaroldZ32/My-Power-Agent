@@ -250,8 +250,22 @@ fn assignment_planning_acknowledges_only_the_displayed_revision_during_an_outage
     assert!(initial["created_ms"].is_i64());
     assert!(s.secretary(&ack(&initial, "read")).is_err());
     let request = ack(&initial, "displayed");
-    assert!(assignment::inbox::request(&s.db, "foreign", &request).is_err());
+    let audience: String =
+        s.db.query_row(
+            "SELECT audience FROM assignments WHERE id=?",
+            [initial["assignment_ref"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(assignment::inbox::request(&s.db, &audience, &request).is_err());
+    {
+        let tx = s.db.unchecked_transaction().unwrap();
+        assert!(assignment::inbox::request(&tx, "foreign", &request).is_err());
+    }
     for key in ["operation_id", "revision", "assignment_ref", "notice_id"] {
+        let mut incomplete = request.clone();
+        incomplete.as_object_mut().unwrap().remove(key);
+        assert!(s.secretary(&incomplete).is_err());
         let mut stale = request.clone();
         stale[key] = json!(mint_random_hex(8).unwrap());
         assert!(s.secretary(&stale).is_err());
@@ -259,6 +273,8 @@ fn assignment_planning_acknowledges_only_the_displayed_revision_during_an_outage
     assert!(current(&s)["displayed_ms"].is_null());
     let displayed = s.secretary(&request).unwrap().value;
     assert!(displayed["displayed_ms"].is_i64() && displayed["read_ms"].is_null());
+    assert_eq!(displayed.get("read_ms"), Some(&Value::Null));
+    assert_eq!(s.secretary(&request).unwrap().value, displayed);
     drop(s);
     let mut s = Store::open(&path, 32, Default::default()).unwrap();
     drain(&mut s);
