@@ -1761,6 +1761,28 @@ async fn work_request(
             return Err(ControlError::Invalid("publication_preview_disabled".into()).into());
         }
     }
+    if request["action"]
+        .as_str()
+        .is_some_and(|op| op.starts_with("relation.input."))
+    {
+        if state.mode != "live-unix" || state.bearer_token.is_some() {
+            return Err(ControlError::Invalid("required_input_local_only".into()).into());
+        }
+        // An existing prerequisite and its recovery controls survive opt-out.
+        if !matches!(
+            request["action"].as_str(),
+            Some("relation.input.get" | "relation.input.release")
+        ) && [
+            "MPA_REQUIRED_INPUTS",
+            "MPA_VERSION_EVIDENCE",
+            "MPA_PUBLICATION_PREVIEW",
+        ]
+        .iter()
+        .any(|k| std::env::var(k).as_deref() != Ok("on"))
+        {
+            return Err(ControlError::Invalid("required_input_disabled".into()).into());
+        }
+    }
     if request["action"].as_str().is_some_and(|op| {
         op.starts_with("relation.version.")
             || op.starts_with("relation.adoption.") && op != "relation.adoption.preview"

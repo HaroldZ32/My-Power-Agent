@@ -198,7 +198,8 @@ pub(super) fn assignment(
     {
         return conflict("stale_run");
     }
-    if !b.dispatch.permits(o) || !admission::active(tx, run)? {
+    b.require_input(o)?;
+    if !b.dispatch.permits(o) || !admission::active_on(tx, run, Some(&b))? {
         return conflict("write_permission_changed");
     }
     Ok((p, b, id, claim))

@@ -87,7 +87,7 @@ mpa_project relation --name A '{"action":"adoption.preview","expected_instance":
 
 ## 隔离验证中的版本采用
 
-仅在隔离副本上，同时设置 `MPA_PUBLICATION_PREVIEW=on` 和 `MPA_VERSION_EVIDENCE=on` 后启动守护进程。下面的管理操作只对本机用户的 Unix 套接字开放。移除任一开关并重启可关闭采用入口。请先阅读[写入版本 66 的备份和回退](storage-preflight.zh-CN.md#开发分支的状态库升级)。
+仅在隔离副本上，同时设置 `MPA_PUBLICATION_PREVIEW=on` 和 `MPA_VERSION_EVIDENCE=on` 后启动守护进程。下面的管理操作只对本机用户的 Unix 套接字开放。移除任一开关并重启可关闭采用入口。请先阅读[写入版本与回退](storage-preflight.zh-CN.md#开发分支的状态库升级)。
 
 使用方在原有授权下明确选择某个在办步骤。系统从当前工单核对执行人、任职、产物、范围和验收要求，并检查父单的规划、移交和暂停状态。引用固定到该工单修订。其他工单更新看板后仍可核对原引用。改派、更换任职或步骤修订变化时必须重新核权。不能把目录、关注或只读样例当成已采用的版本。
 
@@ -116,7 +116,20 @@ mpa_project relation --name A '{"action":"adoption.cancel","expected_instance":"
 
 `recipient` 是使用方的 `expected_instance`、`version`、`order_id`、`order_version` 和 `owner` 组成的对象。`environment` 是操作者限定的隔离环境摘要，`input_digest` 是选定整合快照的树根摘要，两者均用 64 位小写十六进制。核对候选时还须在 `relation.adoption.check` 的顶层提供这两个值。环境声明不会替代执行时的实测证明。
 
-每次核对都重查来源、字段、期限和具体步骤。关系撤销会先标记直接引用失效。知识进入待复核或被取代时，原采用不会随状态恢复而复活。取消单项采用不影响其他使用方。现阶段只向本机用户返回所选字段，不挂接自动领取、模型传输、强制等待、签收、发布或晋升。详见[本地核对协议](../tests/work_queue/projects/adoption.rs)和[候选与正式交付回归](../tests/delivery/version_evidence.rs)。
+每次核对都重查来源、字段、期限和具体步骤。关系撤销会先标记直接引用失效。知识进入待复核或被取代时，原采用不会随状态恢复而复活。取消单项采用不影响其他使用方。单独的 `adoption.bind` 只建立引用，不影响工单领取和签收。详见[本地核对协议](../tests/work_queue/projects/adoption.rs)和[候选与正式交付回归](../tests/delivery/version_evidence.rs)。
+
+<a id="required-inputs"></a>
+
+## 把已核对的发布列为工单必要输入
+
+在上述两个开关之外设置 `MPA_REQUIRED_INPUTS=on`，重启后可在本机 Unix 管理接口操作。当前只支持按需 Git 项目中已明确范围、处于 `READY` 的普通根单。每单可指定一个已采用且仍为 `ACTIVE` 的知识修订。适用于本机用户亲自核对授权字段的步骤。这里不向模型传送正文，不证明成员实际读取或运行过材料，也不等待供方工单或本单签收。
+
+1. 用 `relation.adoption.bind` 取得对应工单的采用编号。调用 `relation.input.review`，带上使用方 `expected_instance`、原 `order_id` 和采用编号 `id`。核对返回的负责人、成果、范围、验收标准、修订、所选字段和原值。`replaces` 表示将替换的旧编号。
+2. 调用 `relation.input.set`，除上述三个参数外，带上预览返回的 `version` 和 `review_id`，另给新的 `request_id`。操作会推进看板版本。重试相同请求只返回原回执。已生效的限制不依赖开关。
+3. `relation.input.get` 只需 `expected_instance` 和 `order_id`。状态为 `unbound`、`active` 或 `requires_review`。过期、撤权、修订失效、采用取消、任职或工作要求改变，都会阻止该单的后续领取、受管操作和签收。已签收的历史保留。单纯领取、提交或其他工单的变动不会改变本次核对。
+4. 要换版，先把新修订绑定到同一工单，再核对和设置。要明确取消必要条件，调用 `relation.input.release`，带上当前的 `expected_instance`、`order_id`、`id`、`version` 和新的 `request_id`。已提交的结果须先退回返工。运行中或外部效果不明时，先按原路径收尾或对账。仍可取消工单。关闭开关后仍能在本机查询和解除，既有采用记录保留。
+
+可复查[到期、撤权和换版回归](../src/store/work/relation/evidence/required/tests.rs)与[升级和部分恢复回归](../tests/storage/required_input_writer.rs)。
 
 ## 有限委托
 

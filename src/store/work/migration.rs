@@ -332,6 +332,7 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> Result<()> {
             | database::CONSENT_WRITER
             | database::RETRY_WRITER
             | database::ARRANGEMENT_WRITER
+            | database::EVIDENCE_WRITER
     ) {
         return conflict("unexpected_mailbox_writer");
     }
@@ -396,10 +397,21 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> Result<()> {
             return conflict("unexpected_mailbox_writer");
         }
     }
-    database::evidence::install(&tx)?;
+    if writer < database::EVIDENCE_WRITER {
+        database::evidence::install(&tx)?;
+        if tx.execute(
+            "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer=?",
+            params![database::EVIDENCE_WRITER, database::ARRANGEMENT_WRITER],
+        )? != 1
+        {
+            return conflict("unexpected_mailbox_writer");
+        }
+    }
+    // Existing adoptions remain optional. No historical board is rewritten.
+    database::required_inputs::install(&tx)?;
     if tx.execute(
         "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer=?",
-        params![database::EVIDENCE_WRITER, database::ARRANGEMENT_WRITER],
+        params![database::REQUIRED_INPUT_WRITER, database::EVIDENCE_WRITER],
     )? != 1
     {
         return conflict("unexpected_mailbox_writer");

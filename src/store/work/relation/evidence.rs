@@ -3,6 +3,7 @@
 use super::*;
 use adoption::unavailable;
 mod binding;
+pub(in crate::store::work) mod required;
 mod version;
 
 const INVALID: &str = "invalid_version_evidence";
@@ -233,6 +234,10 @@ fn publication_actions_do_not_authorize_a_seated_leader() {
         "relation.adoption.bind",
         "relation.adoption.check",
         "relation.adoption.cancel",
+        "relation.input.review",
+        "relation.input.set",
+        "relation.input.get",
+        "relation.input.release",
         "relation.version.publish",
         "relation.version.revoke",
     ] {
