@@ -1,6 +1,7 @@
 use super::*;
 mod composer_view;
 mod matter_progress;
+mod tray;
 pub(super) use composer_view::visible;
 use ratatui::{
     layout::{Constraint, Layout, Rect},
@@ -329,6 +330,11 @@ fn key_hint<'a>(key: &'a str, label: &'a str) -> [Span<'a>; 2] {
 impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
         self.pointer.frame();
+        if let Some(tray) = &mut self.personal.tray {
+            tray.draw(f, &self.notice);
+            self.appearance.paint(f);
+            return;
+        }
         self.draw_page(f);
         if let Some(panel) = &mut self.personal.panel {
             self.pointer.frame();

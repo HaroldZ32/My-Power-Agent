@@ -112,6 +112,8 @@ pub(super) fn history(db: &Connection, project: &str, id: &str, owner: &str) -> 
         JOIN run_environments e ON e.run=t.run JOIN project_instances i ON i.uid=e.claim->>'instance'
         JOIN person_profiles a ON a.identity=e.claim->>'owner_identity' AND a.agent=r.owner
         WHERE r.project=?1 AND i.project=?1 AND r.order_id=?2 AND r.owner=?3
+        AND (t.kind!='checkpoint' OR
+             CASE WHEN json_valid(t.receipt) THEN t.receipt->>'status'='saved' ELSE 0 END)
         ORDER BY t.created_ms DESC, t.rowid DESC LIMIT 8")?;
     let rows = st
         .query_map(params![project, id, owner], |r| stored_json(r.get(0)?))?

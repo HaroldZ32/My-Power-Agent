@@ -589,6 +589,24 @@ impl App {
         None
     }
 
+    fn operation_failed(&mut self, message: String) {
+        self.notice.clear();
+        if let Some(tray) = &mut self.personal.tray {
+            // The tray owns the whole frame and keyboard. Keep the error
+            // with the draft and require a new preview before any retry.
+            tray.confirm = None;
+            self.notice = message;
+        } else if let Some(panel) = &mut self.models {
+            panel.message = message;
+        } else if let Some(panel) = &mut self.staffing {
+            panel.failed(message);
+        } else if let Some(panel) = &mut self.intake {
+            panel.message = message;
+        } else {
+            self.dialog = Some(Dialog::Notice(message));
+        }
+    }
+
     fn key(&mut self, key: KeyEvent) -> Option<(Op, String)> {
         use KeyCode::*;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == Char('c') {
@@ -596,6 +614,9 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if self.personal.tray.is_some() {
+            return self.tray_key(key);
+        }
         if let Some(panel) = &mut self.personal.panel {
             let decision = panel.key(key)?;
             self.personal.panel = None;
@@ -1252,6 +1273,31 @@ async fn wait_for_action(
     }
 }
 
+fn discard_prepaint_input(
+    app: &mut App,
+    pending: &mut std::collections::VecDeque<(pointer::Focus, Event)>,
+) -> io::Result<()> {
+    app.pointer.reset();
+    // Clear both queues. Even if the old focus returns after a refresh,
+    // a key entered before it completed did not acknowledge the new view.
+    loop {
+        let event = if let Some((_, event)) = pending.pop_front() {
+            event
+        } else if event::poll(Duration::ZERO)? {
+            event::read()?
+        } else {
+            break;
+        };
+        if matches!(event,Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code==KeyCode::Char('c'))
+        {
+            app.quit = true;
+            pending.clear();
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn session(
     app: &mut App,
     listener: &mut briefing::Listener,
@@ -1288,12 +1334,24 @@ async fn session(
         // Navigation can restore a saved App without a new work event.
         // Keep the session's watch authoritative, including an empty inbox.
         app.personal.ready = reviews.borrow_and_update().clone();
+        let before_resume = app.focus();
+        app.expire_personal_view();
+        app.resume_tray().await;
+        // A lease can lapse during the reads. Retire the whole view and
+        // start its authorized refresh before waiting for another event.
         app.expire_personal_view();
         if let Err(error) = app.pump_outbox(jobs) {
             app.notice = error;
         }
+        if before_resume != app.focus() {
+            discard_prepaint_input(app, &mut pending)?;
+        }
+        if app.quit {
+            break;
+        }
         listener.prepare(app);
         terminal.draw(|f| app.draw(f))?;
+        app.tray_drawn().await;
         listener.drawn(app).await;
         let next = match pending.pop_front() {
             Some((focus, event)) if focus == app.focus() || matches!(event, Event::Resize(..)) => {
@@ -1319,8 +1377,17 @@ async fn session(
             app.pointer.release()
         }
         let size = terminal.size()?;
-        let (width, height) = if app.modern() { (32, 12) } else { (44, 14) };
-        if (size.width < width || size.height < height)
+        // The tray owns the whole screen, regardless of the tab beneath it.
+        let (width, height) = if app.personal.tray.is_some() || app.modern() {
+            (32, 12)
+        } else {
+            (44, 14)
+        };
+        // A key can beat the expiry timer after waiting for a display
+        // receipt. Retire the tray before handling it or painting "Working".
+        let expired_tray =
+            app.personal.tray.is_some() && app.personal_deadline() == Some(Duration::ZERO);
+        if (size.width < width || size.height < height || expired_tray)
             && matches!(next, Input::Terminal(_))
             && !matches!(next, Input::Terminal(Event::Key(k)) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c'))
         {
@@ -1345,7 +1412,11 @@ async fn session(
             }
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
+                let had_tray = app.personal.tray.is_some();
                 app.disconnect_views();
+                if had_tray {
+                    discard_prepaint_input(app, &mut pending)?;
+                }
                 if let Some(panel) = &mut app.staffing {
                     panel.failed(tr("Disconnected", "连接中断").into());
                 }
@@ -1413,6 +1484,7 @@ async fn session(
                         || app.conference.is_some()
                         || matches!(app.tab, Tab::Work | Tab::People)));
             let focus = app.focus();
+            let had_tray = app.personal.tray.is_some();
             let closing_native = app
                 .personal
                 .panel
@@ -1462,26 +1534,8 @@ async fn session(
                     }
                 }
             };
-            // Events already buffered by the terminal predate any newly
-            // displayed request. They must not confirm a different revision.
-            if focus != app.focus()
-                && (closing_native
-                    || app.personal.panel.is_some()
-                    || matches!(app.dialog, Some(Dialog::Confirm(..))))
-            {
-                app.pointer.reset();
-                for _ in 0..128 {
-                    if !event::poll(Duration::ZERO)? {
-                        break;
-                    }
-                    let event = event::read()?;
-                    if matches!(event,Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code==KeyCode::Char('c'))
-                    {
-                        app.quit = true
-                    }
-                }
-            }
             app.composer.live.clear();
+            let failed = result.is_err();
             if let Err(e) = result {
                 app.composer.locating = false;
                 let e = if e == "service_unreachable_check_receipt" {
@@ -1500,22 +1554,24 @@ async fn session(
                     e
                 };
                 if op == Op::Refresh {
-                    app.personal.stream = None;
-                    app.reset_personal_view(false);
+                    app.disconnect_views();
                     app.nav.stream = None;
                     app.room.stream = None;
-                    app.composer.disconnected = true;
                 }
-                app.notice.clear();
-                if let Some(panel) = &mut app.models {
-                    panel.message = e;
-                } else if let Some(panel) = &mut app.staffing {
-                    panel.failed(e);
-                } else if let Some(panel) = &mut app.intake {
-                    panel.message = e;
-                } else {
-                    app.dialog = Some(Dialog::Notice(e));
-                }
+                app.operation_failed(e);
+            }
+            // A page can disappear and fall back to the same item. Even
+            // then a queued key must not act on a page not yet painted.
+            let tray = had_tray || app.personal.tray.is_some();
+            if op == Op::Personal(personal::Operation::Tray)
+                || failed && tray
+                || focus != app.focus()
+                    && (tray
+                        || closing_native
+                        || app.personal.panel.is_some()
+                        || matches!(app.dialog, Some(Dialog::Confirm(..))))
+            {
+                discard_prepaint_input(app, &mut pending)?;
             }
         }
     }
@@ -1569,6 +1625,18 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) -> Option<(Op, String)> {
         app.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn tray_prepaint_exit_never_leaves_following_input_for_the_new_focus() {
+        let mut app = App::default();
+        let ctrl = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        let mut pending = std::collections::VecDeque::from([
+            (app.focus(), ctrl),
+            (app.focus(), Event::Key(KeyCode::Enter.into())),
+        ]);
+        discard_prepaint_input(&mut app, &mut pending).unwrap();
+        assert!(app.quit && pending.is_empty());
     }
 
     #[tokio::test(start_paused = true)]

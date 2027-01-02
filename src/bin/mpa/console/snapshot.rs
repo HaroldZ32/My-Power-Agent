@@ -169,6 +169,20 @@ impl Cursor {
         self.epoch.is_some()
     }
 
+    pub(super) fn related_ready(&self) -> bool {
+        !self.blocked && self.ordered() && !self.expired()
+    }
+
+    // A related read cannot establish an identity, roll back a page
+    // or advance the floor for the full conversation.
+    pub(super) fn allows_related(&self, value: &Value) -> bool {
+        !self.blocked
+            && !self.expired()
+            && stamp(value).is_some_and(|(epoch, seq)| {
+                self.epoch.as_deref() == Some(epoch) && seq >= self.floor
+            })
+    }
+
     pub(super) fn expired(&self) -> bool {
         self.deadline.is_some_and(|d| d <= now())
     }
@@ -216,6 +230,10 @@ impl App {
 
     pub(super) fn invalidate_views(&mut self, hint: Option<&Value>) {
         self.reset_personal_view(false);
+        self.invalidate_project_views(hint);
+    }
+
+    fn invalidate_project_views(&mut self, hint: Option<&Value>) {
         self.direct.invalidate(hint);
         self.clear_room(hint);
         self.nav.invalidate();
@@ -226,7 +244,8 @@ impl App {
     pub(super) fn disconnect_views(&mut self) {
         self.view_signals = None;
         self.personal.stream = None;
-        self.invalidate_views(None);
+        self.disconnect_personal_view();
+        self.invalidate_project_views(None);
         self.composer.disconnected = true;
     }
 
