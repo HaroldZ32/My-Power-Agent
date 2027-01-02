@@ -60,12 +60,16 @@ pub fn submit_once(lease: &WorkLease) -> bool {
 
 pub fn protocol(lease: &WorkLease) -> Value {
     if eligible(lease) {
-        json!({"joint_member":true})
-    } else if submit_once(lease) {
-        json!({"member_submit_once":true})
-    } else {
-        json!({})
+        return json!({"joint_member":true});
     }
+    let mut granted = json!({});
+    if submit_once(lease) {
+        granted["member_submit_once"] = json!(true);
+    }
+    if lease.work_preview.is_some() && lease.job["joint_member"] != true {
+        granted["confirm_preview"] = json!(true);
+    }
+    granted
 }
 
 pub fn allows(lease: &WorkLease, request: &Value) -> bool {

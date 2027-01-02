@@ -268,6 +268,23 @@ pub(super) fn member_submit_once(job: &Value, enabled: bool, resumed: bool) -> b
         && matches!(phase(job), Some(Phase::Implement | Phase::Verify))
 }
 
+// This only changes how the caller references the result. Multi-member
+// delegation and review batches still go through both normal transactions.
+pub(super) fn confirm_preview(job: &Value, enabled: bool, resumed: bool) -> bool {
+    let order = &job["order"];
+    enabled
+        && !resumed
+        && job["seat"]["harness"] == "dsh"
+        && job["snapshot"].is_object()
+        && order["dispatch_scope"].is_object()
+        && order["delivery_plan"].is_null()
+        && order["resolution"].is_null()
+        && order["git_check"].is_null()
+        && ["joint_member", "joint_review"]
+            .iter()
+            .all(|key| job[*key].is_null() || job[*key] == false)
+}
+
 pub(super) const SUBMIT_ONCE: &str = "If project_work offers submit_once, you can explicitly choose it for your own final submission after finishing all writes and tests. Send action submit_once, a fresh request_id and result with only action submit and evidence, plus boolean passed only for a verification. This requests preview and confirmation of that exact result together. On acceptance return only the ticket and stop. Retry a lost reply only with the identical request. For anything else use the regular protocol below. ";
 
 // The store omits false on the wire. Never infer a planning grant from
@@ -315,7 +332,12 @@ pub(super) fn snapshot(job: &Value) -> Option<String> {
     Some(format!("{role} Respect every order limit and order.dispatch_scope.exclude including new files. When order.dispatch_scope.local_only is true never propose delivery or export, even for another version."))
 }
 
-pub(super) const SUBMISSION: &str = r#"Use project_work. For preview send an object with outer action "preview" and a complete result object. Always include result.action, including when result.actions is present. Use "wait" with result.note or "submit" with result.evidence. A preview has no effect. Finish writes before preview. After preflight copy the identical result, including evidence and actions, into outer action "confirm" with top-level review_id from preview and a fresh request_id. Do not change files between calls. If anything changes or work_preview_changed occurs, check the live state with read and preview again before confirming. Retry a lost confirmation with the identical request_id and payload. Once accepted, return only the ticket and stop. No more edits, tools or second submission. For clarification use project_question preview then confirm the same question with review_id and a fresh request_id. Keep private data out of progress and reports."#;
+pub(super) fn submission(by_reference: bool) -> String {
+    let confirm = super::super::interaction::confirmation(by_reference);
+    format!(
+        r#"Use project_work. For preview send an object with outer action "preview" and a complete result object. Always include result.action, including when result.actions is present. Use "wait" with result.note or "submit" with result.evidence. A preview has no effect. Finish writes before preview. {confirm} Do not change files between calls. If anything changes or work_preview_changed occurs, check the live state with read and preview again before confirming. Once accepted, return only the ticket and stop. No more edits, tools or second submission. For clarification use project_question preview then confirm the same question with review_id and a fresh request_id. Keep private data out of progress and reports."#
+    )
+}
 
 #[cfg(test)]
 mod tests;

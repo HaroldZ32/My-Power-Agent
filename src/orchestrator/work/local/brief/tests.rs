@@ -40,6 +40,39 @@ fn member_claim(mut order: Value) -> Value {
 }
 
 #[test]
+fn confirm_preview_needs_an_opted_in_dsh_snapshot_lease() {
+    for mut job in [
+        claim(),
+        review(),
+        member_claim(delivery()),
+        member_claim(verification()),
+    ] {
+        job["seat"] = json!({"harness":"dsh"});
+        assert!(confirm_preview(&job, true, false));
+        assert!(!confirm_preview(&job, false, false));
+        assert!(!confirm_preview(&job, true, true));
+        for key in ["joint_member", "joint_review"] {
+            let mut other = job.clone();
+            other[key] = json!(true);
+            assert!(!confirm_preview(&other, true, false));
+        }
+        for key in ["resolution", "delivery_plan", "git_check"] {
+            let mut other = job.clone();
+            other["order"][key] = json!({});
+            assert!(!confirm_preview(&other, true, false));
+        }
+        for key in ["/seat/harness", "/snapshot", "/order/dispatch_scope"] {
+            let mut other = job.clone();
+            *other.pointer_mut(key).unwrap() = Value::Null;
+            assert!(!confirm_preview(&other, true, false));
+        }
+    }
+    for enabled in [true, false] {
+        assert_eq!(submission(enabled).contains("confirm_preview"), enabled);
+    }
+}
+
+#[test]
 fn member_submit_once_uses_only_ordinary_dsh_snapshot_claims() {
     for mut job in [member_claim(delivery()), member_claim(verification())] {
         job["seat"] = json!({"harness":"dsh"});
@@ -244,7 +277,9 @@ fn snapshot_brief_follows_the_bound_stage_and_ignores_prose() {
         "request_id",
         "work_preview_changed",
     ] {
-        assert!(SUBMISSION.contains(field));
+        for enabled in [false, true] {
+            assert!(submission(enabled).contains(field));
+        }
     }
 }
 

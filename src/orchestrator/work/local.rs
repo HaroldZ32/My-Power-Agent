@@ -435,6 +435,13 @@ impl ControlPlaneHandle {
             std::env::var("MPA_MEMBER_SUBMIT_ONCE").as_deref() == Ok("on"),
             resumed,
         );
+        if brief::confirm_preview(
+            job,
+            std::env::var("MPA_CONFIRM_PREVIEW").as_deref() == Ok("on"),
+            resumed,
+        ) {
+            lease.work_preview = Some(Default::default());
+        }
         self.run_tokens
             .write()
             .await
@@ -643,16 +650,19 @@ impl ControlPlaneHandle {
                     format!(
                         "{SNAPSHOT_RULES} {SNAPSHOT_FILES}\n{focus}{delivery}{checkpoint}{recovery}\n{}{}",
                         if joint::submit_once(&lease) { brief::SUBMIT_ONCE } else { "" },
-                        brief::SUBMISSION
+                        brief::submission(lease.work_preview.is_some())
                     )
                 } else {
                     format!(
                         "{SNAPSHOT_RULES} {SNAPSHOT_RESULT} {SNAPSHOT_FILES} {SNAPSHOT_TOOLS}\n{role}\n{delegation}{delivery}{checkpoint}{recovery}\n{}",
-                        interaction::INSTRUCTIONS
+                        interaction::instructions(lease.work_preview.is_some())
                     )
                 }
             } else {
-                format!("{RUN_INSTRUCTIONS}\n{role}\n{}", interaction::INSTRUCTIONS)
+                format!(
+                    "{RUN_INSTRUCTIONS}\n{role}\n{}",
+                    interaction::instructions(false)
+                )
             },
             initial_prompt: context.to_string(),
             working_dir: workspace.clone(),

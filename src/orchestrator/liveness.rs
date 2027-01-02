@@ -10,11 +10,16 @@ use tokio::time::Instant;
 
 pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+// One slot shared by all authenticated connections of this Run. Dropping the
+// lease forgets the uncommitted preview, never an accepted durable receipt.
+type WorkPreview = Arc<tokio::sync::Mutex<Option<(String, Value)>>>;
+
 #[derive(Clone)]
 pub(crate) struct WorkLease {
     pub(super) job: Value,
     // Chosen by the daemon from the admitted job, never from MCP arguments.
     pub(super) member_submit_once: bool,
+    pub(super) work_preview: Option<WorkPreview>,
     // A content-free wakeup scoped to this Run. An MCP connection may
     // finish its bounded wait while its read-only assistant is still busy.
     pub(super) helpers: tokio::sync::watch::Sender<()>,
@@ -26,6 +31,7 @@ impl WorkLease {
         Self {
             job,
             member_submit_once: false,
+            work_preview: None,
             helpers: tokio::sync::watch::channel(()).0,
             end: Arc::new(Mutex::new(Instant::now() + STALL_AFTER)),
         }

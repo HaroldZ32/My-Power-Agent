@@ -134,7 +134,7 @@ fn check_request_match<T: PartialEq + ?Sized>(saved: &T, request: &T) -> Result<
     Ok(())
 }
 
-fn validate_request_id(request: &str) -> Result<()> {
+pub(crate) fn validate_request_id(request: &str) -> Result<()> {
     if request.trim().is_empty() || request.len() > 128 || request.chars().any(char::is_control) {
         return invalid("invalid_request_id");
     }

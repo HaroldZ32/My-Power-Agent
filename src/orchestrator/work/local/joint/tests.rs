@@ -30,6 +30,8 @@ fn joint_compare_requires_an_admitted_read_only_child_on_this_run() {
         extra[key] = Value::Null;
         assert!(!allows(&active, &extra));
     }
+    active.work_preview = Some(Default::default());
+    assert_eq!(protocol(&active), json!({"joint_member":true}));
     active.member_submit_once = true;
     assert_eq!(protocol(&active), json!({}));
     assert!(!allows(&active, &action));
@@ -87,6 +89,11 @@ fn joint_compare_requires_an_admitted_read_only_child_on_this_run() {
     assert_eq!(protocol(&ordinary), json!({}));
     ordinary.member_submit_once = true;
     assert_eq!(protocol(&ordinary), json!({"member_submit_once":true}));
+    ordinary.work_preview = Some(Default::default());
+    assert_eq!(
+        protocol(&ordinary),
+        json!({"member_submit_once":true,"confirm_preview":true})
+    );
     assert!(!allows(&ordinary, &action));
 }
 

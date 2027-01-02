@@ -3,6 +3,16 @@
 use super::{json, tool, Value};
 use agent_channel::store::WORK_EVIDENCE_CHARS;
 
+fn offer_confirm_preview(work: &mut Value) {
+    work["inputSchema"]["properties"]["result"]["description"] = json!(
+        "Required for preview. When the latest preflight returns confirm_preview true, omit result for confirm. Use only action confirm, that review_id and a fresh request_id."
+    );
+    let description = work["description"].as_str().unwrap_or_default();
+    work["description"] = json!(format!(
+        "For preview send only action preview and result. An optional request_id has no effect on preview. If the latest preflight returns confirm_preview true, use only action confirm, that review_id and a fresh request_id to confirm the exact preview. Otherwise repeat the identical result too. {description}"
+    ));
+}
+
 // Only a live daemon response to this Run can advertise an optional action.
 // Older servers, discovery loss and conflicting grants keep the base schema.
 pub(super) fn offer_run_protocol(tools: &mut Vec<Value>, response: &Value) {
@@ -12,6 +22,12 @@ pub(super) fn offer_run_protocol(tools: &mut Vec<Value>, response: &Value) {
     let Some(work) = tools.iter_mut().find(|t| t["name"] == "project_work") else {
         return;
     };
+    if let Some(granted) = response.get("confirm_preview") {
+        if granted != true || response.get("joint_member").is_some() {
+            return;
+        }
+        offer_confirm_preview(work);
+    }
     let result = &work["inputSchema"]["properties"]["result"]["properties"];
     if result.get("actions").is_some() {
         return;
@@ -167,7 +183,7 @@ pub(super) fn definition(leader: bool, snapshot: bool, verification: bool) -> Va
         fields["passed"] = json!({"type":"boolean","description":"Verification outcome for the assigned candidate."});
     }
     let mut actions = vec!["read", "progress", "preview", "confirm", "receipt"];
-    let mut description = "Read the live board (after=next_after for another page, restart on stale_order_cursor). For public progress give request_id and text. Preview with result as an object. Confirm with that identical result, review_id from preview and a fresh request_id. Stop after acceptance. Query receipt with ticket later. Never submit again in the final message.".to_owned();
+    let mut description = "Read the live board (after=next_after for another page, restart on stale_order_cursor). For public progress give request_id and text. Preview with result as an object. Confirm the identical result with review_id from preview and a fresh request_id. Stop after acceptance. Query receipt with ticket later. Never submit again in the final message.".to_owned();
     if snapshot && !leader && !verification {
         actions.push("checkpoint");
         description.push_str(" With granted write paths, checkpoint plus a fresh request_id saves changed workspace files as a private draft. Finish writers first. Artifacts are excluded. Continue with preview and confirm for submission.");
@@ -211,6 +227,8 @@ mod tests {
                 json!({"ok":false,"joint_member":true}),
                 json!({"ok":true,"joint_member":1}),
                 json!({"ok":true,"joint_member":true,"member_submit_once":true}),
+                json!({"ok":true,"joint_member":true,"confirm_preview":true}),
+                json!({"ok":true,"confirm_preview":1}),
             ] {
                 let mut tools = vec![base.clone()];
                 offer_run_protocol(&mut tools, &response);
