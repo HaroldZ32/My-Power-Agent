@@ -3457,6 +3457,14 @@ impl Board {
             }
             let index = self.index(id)?;
             self.orders[index].pending = true;
+        } else if !planned
+            && op == "wait"
+            && self.leader(actor)
+            && composition::finished_review(self, p, &self.orders[index], reply)
+        {
+            // The Leader just consumed the last possible child wake. Give it
+            // one turn to resolve any failed work and decide on submission.
+            self.orders[index].pending = true;
         }
         let mut r = reply.clone();
         r["id"] = json!(id);
