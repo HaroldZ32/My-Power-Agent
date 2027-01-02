@@ -248,9 +248,24 @@ fn phase(
 /// project visibility checks. No actor, child identifier, waiting object,
 /// project-wide counter, file name or text is disclosed by this projection.
 #[derive(Default)]
-pub(super) struct Page(BTreeMap<String, (ProjectRecord, Board)>);
+pub(super) struct Page {
+    boards: BTreeMap<String, (ProjectRecord, Board)>,
+    issued: BTreeMap<String, (String, String)>,
+}
 
 impl Page {
+    // Only the verified local projection below populates this index. Never
+    // resolve an arrangement input from a supplied project or order name.
+    pub(super) fn root(&self, assignment: &str) -> Option<(&str, &ProjectRecord, &Board, &Order)> {
+        let (uid, id) = self.issued.get(assignment)?;
+        let (project, board) = self.boards.get(uid)?;
+        let order = board
+            .orders
+            .iter()
+            .find(|o| o.id == *id && o.parent.is_none())?;
+        Some((uid, project, board, order))
+    }
+
     pub(super) fn local(&mut self, db: &Connection, r: &Record, order: &str) -> Result<Value> {
         match self.project(db, r, order) {
             // A conflict in a second dispatch in this project must not
@@ -273,7 +288,7 @@ impl Page {
         else {
             return Ok(unknown());
         };
-        let (p, b) = match self.0.entry(uid.clone()) {
+        let (p, b) = match self.boards.entry(uid.clone()) {
             std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::btree_map::Entry::Vacant(e) => {
                 let Some(p) = Store::query_project(db, name)?
@@ -301,6 +316,7 @@ impl Page {
         if uncertain && status != Phase::Reconcile {
             local["needs_reconciliation"] = json!(true);
         }
+        self.issued.insert(r.id.clone(), (uid, root.id.clone()));
         Ok(local)
     }
 }

@@ -1752,8 +1752,10 @@ impl HttpDaemonProcess {
         let mut cmd = Command::new(BIN);
         cmd.env_remove("MPA_PUBLICATION_PREVIEW");
         cmd.env_remove("MPA_VERSION_EVIDENCE");
+        cmd.env_remove("MPA_SCHEDULE_REPLAY");
         if preview {
             cmd.env("MPA_PUBLICATION_PREVIEW", "on");
+            cmd.env("MPA_SCHEDULE_REPLAY", "on");
         }
         cmd.arg("--state-dir")
             .arg(state_dir)
@@ -2266,6 +2268,17 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
             .contains("version_evidence_disabled"));
     }
     assert!(queue.orders.is_empty());
+    let reviewed_text = json!({"action":"accept","text_acceptance":{"order_id":"x"}});
+    assert!(http
+        .work("proj-rest", reviewed_text.clone())
+        .await
+        .unwrap_err()
+        .contains("text_acceptance_local_only"));
+    assert!(!unix
+        .work("proj-rest", reviewed_text)
+        .await
+        .unwrap_err()
+        .contains("text_acceptance_local_only"));
     for action in ["relation.sources", "relation.adoption.preview"] {
         assert!(http
             .work("proj-rest", json!({"action":action}))
@@ -2293,6 +2306,18 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
         Some(paired["token"].as_str().unwrap().to_owned()),
     )
     .unwrap();
+    let replay = json!({"action":"coordination.replay"});
+    assert_eq!(
+        unix.director(replay.clone()).await.unwrap()["format"],
+        "order_turns.v1"
+    );
+    for client in [&http, &device] {
+        assert!(client
+            .director(replay.clone())
+            .await
+            .unwrap_err()
+            .contains("schedule_replay_local_only"));
+    }
     let inbox = json!({"action":"inbox","project":"proj-rest"});
     assert_eq!(
         device.director(inbox.clone()).await.unwrap()["board"]["project"],

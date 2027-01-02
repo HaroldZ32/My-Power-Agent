@@ -668,6 +668,132 @@ fn submitted_goal() -> App {
 }
 
 #[test]
+fn text_acceptance_footer_clicks_use_the_visible_dialog() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    for (width, note) in [(88u16, false), (88, true), (48, false), (48, true)] {
+        let mut app = room();
+        app.pointer.enabled = true;
+        app.data["board"]["project"] = json!("demo");
+        app.data["board"]["status"] = json!("active");
+        app.data["board"]["orders"] = json!([{
+            "id":"WO-text","state":"SUBMITTED","owner":"41","owner_verified":true,
+            "version":5,"result":mint_random_hex(8).unwrap(),"outcome":mint_random_hex(8).unwrap(),
+            "text_acceptance":{"order_id":"WO-text","order_version":5,"review_id":mint_random_hex(16).unwrap()}
+        }]);
+        app.switch(Tab::Tasks);
+        app.selected = app.rows.iter().position(|r| r.id == "WO-text").unwrap();
+        key(&mut app, Enter);
+        key(&mut app, Enter);
+        let mut term = Terminal::new(TestBackend::new(width, 28)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let cells = &term.backend().buffer().content;
+        let yes = cells.iter().rposition(|c| c.symbol() == "Y").unwrap();
+        let pos = if note {
+            yes + cells[yes..].iter().position(|c| c.symbol() == "E").unwrap()
+        } else {
+            yes
+        };
+        let event = |kind| MouseEvent {
+            kind,
+            column: pos as u16 % width,
+            row: pos as u16 / width,
+            modifiers: KeyModifiers::empty(),
+        };
+        assert!(app
+            .mouse(event(MouseEventKind::Down(MouseButton::Left)))
+            .is_none());
+        let clicked = app.mouse(event(MouseEventKind::Up(MouseButton::Left)));
+        if note {
+            assert!(clicked.is_none());
+            assert!(matches!(app.dialog, Some(Dialog::Write(Op::Accept, _))));
+        } else {
+            let Some((Op::AcceptText, shown)) = clicked else {
+                panic!("confirmation missing at {width}")
+            };
+            assert_eq!(app.reviewed_text_request(&shown).unwrap()["id"], "WO-text");
+            assert!(app.reviewed_text_request("null").is_err());
+        }
+    }
+}
+
+#[test]
+fn text_acceptance_requires_a_fresh_explicit_confirmation_and_checks_the_receipt() {
+    for tab in [Tab::Conversation, Tab::Tasks] {
+        let mut app = room();
+        let proof = mint_random_hex(16).unwrap();
+        let evidence = mint_random_hex(8).unwrap();
+        app.data["board"]["project"] = json!("demo");
+        app.data["board"]["status"] = json!("active");
+        app.data["board"]["orders"] = json!([{
+            "id":"WO-text","state":"SUBMITTED","owner":"41","owner_verified":true,
+            "version":5,"result":evidence,"outcome":mint_random_hex(8).unwrap(),
+            "text_acceptance":{"order_id":"WO-text","order_version":5,"review_id":proof}
+        }]);
+        app.switch(tab);
+        app.selected = app.rows.iter().position(|r| r.id == "WO-text").unwrap();
+        for cancel in [true, false] {
+            assert!(key(&mut app, Enter).is_none());
+            assert!(key(&mut app, Enter).is_none());
+            assert!(matches!(
+                app.dialog,
+                Some(Dialog::Confirm(Op::AcceptText, _))
+            ));
+            let mut terminal = Terminal::new(TestBackend::new(88, 28)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let screen = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            assert!(screen.contains(&evidence) && !screen.contains(&proof));
+            app.paste("Y\n\u{1b}");
+            assert!(key(&mut app, Enter).is_none());
+            if cancel {
+                assert!(key(&mut app, Esc).is_none());
+                assert!(app.dialog.is_none());
+            }
+        }
+        assert!(key(&mut app, Char('e')).is_none());
+        assert!(matches!(app.dialog, Some(Dialog::Write(Op::Accept, _))));
+        assert!(key(&mut app, Enter).is_none());
+        let Some((Op::AcceptText, shown)) = key(&mut app, Char('Y')) else {
+            panic!()
+        };
+        let req = app.reviewed_text_request(&shown).unwrap();
+        assert_eq!(req["id"], "WO-text");
+        assert_eq!(req["expected_instance"], "u-1");
+        assert_eq!(req["text_acceptance"]["review_id"], proof);
+        assert!(req.get("note").is_none());
+        let receipt = json!({"id":"WO-text","version":10,"state":"ACCEPTED",
+            "text_acceptance":req["text_acceptance"]});
+        assert!(text_acceptance::check_receipt(&req, &receipt).is_ok());
+        for field in ["id", "version", "state", "text_acceptance"] {
+            let mut stale = receipt.clone();
+            stale[field] = Value::Null;
+            assert!(text_acceptance::check_receipt(&req, &stale).is_err());
+        }
+        app.data["board"]["version"] = json!(10);
+        assert!(app.reviewed_text_request(&shown).is_err());
+        app.data["board"]["orders"][0]["text_acceptance"] = Value::Null;
+        key(&mut app, Enter);
+        key(&mut app, Enter);
+        assert!(key(&mut app, Enter).is_none());
+        assert!(matches!(app.dialog, Some(Dialog::Write(Op::Accept, _))));
+        let note = format!("验{}收", mint_random_hex(8).unwrap());
+        app.paste(&format!("{}\r\n\u{1b}Y", note));
+        assert!(matches!(&app.dialog,Some(Dialog::Write(Op::Accept,editor))
+            if editor.text.contains(&note) && !editor.text.chars().any(char::is_control)));
+        assert!(key(&mut app, Enter).is_none());
+        assert!(matches!(app.dialog, Some(Dialog::Confirm(Op::Accept, _))));
+        assert!(
+            matches!(key(&mut app,Char('Y')),Some((Op::Accept,value)) if value.contains(&note))
+        );
+    }
+}
+
+#[test]
 fn integrated_goal_never_offers_ordinary_acceptance() {
     let app = submitted_goal();
     let row = &app.rows[app.selected];

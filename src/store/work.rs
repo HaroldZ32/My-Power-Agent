@@ -37,6 +37,7 @@ mod history;
 mod promotion;
 mod protocol;
 mod questions;
+pub(super) mod replay;
 mod resident;
 mod retries;
 mod revision;
@@ -59,6 +60,7 @@ pub(super) use knowledge::flush_index;
 mod relation;
 mod runs;
 mod scope;
+mod text_acceptance;
 pub(super) use runs::initialize_runs;
 mod secretary;
 pub(in crate::store) mod shortages;
@@ -605,9 +607,13 @@ impl Board {
     }
 
     fn save(&mut self, db: &Connection, project: &str) -> Result<()> {
-        if effective_waits::enabled() && effective_waits::board_cycle(db, project, self)? {
-            return conflict("circular_wait");
-        }
+        self.reconcile_waits(db, project)?;
+        self.save_reconciled(db, project)
+    }
+
+    // A retired member referral can wake a waiting root. Resolve changes to
+    // the waits before settling an attempt or describing its final state.
+    fn reconcile_waits(&mut self, db: &Connection, project: &str) -> Result<()> {
         if self.orders.iter().any(|o| !o.meeting_waits.is_empty()) {
             let p = Store::query_project(db, project)?
                 .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
@@ -617,6 +623,13 @@ impl Board {
             shortages::reconcile(db, project, self)?;
         }
         self.dispatch.save(db, project)?;
+        personal::reports::members::retire(db, project, self)
+    }
+
+    fn save_reconciled(&mut self, db: &Connection, project: &str) -> Result<()> {
+        if effective_waits::enabled() && effective_waits::board_cycle(db, project, self)? {
+            return conflict("circular_wait");
+        }
         for o in &mut self.orders {
             o.capture_report_version();
         }
@@ -1345,6 +1358,16 @@ impl Board {
     }
 
     fn apply(&mut self, p: &ProjectRecord, actor: &str, r: &Value) -> Result<Value> {
+        self.apply_reviewed(p, actor, r, None)
+    }
+
+    fn apply_reviewed(
+        &mut self,
+        p: &ProjectRecord,
+        actor: &str,
+        r: &Value,
+        text: Option<text_acceptance::Review>,
+    ) -> Result<Value> {
         let op = field(r, "action")?;
         let user = actor == "0";
         if p.status != "active" && !(op == "leave" && user && p.status == "aborted") {
@@ -1679,7 +1702,11 @@ impl Board {
                 if user {
                     wake = o.parent.clone();
                 }
-                o.note = field(r, "note")?.into();
+                o.note = if op == "accept" && text.is_some() {
+                    String::new()
+                } else {
+                    field(r, "note")?.into()
+                };
                 o.state = if op == "accept" { "ACCEPTED" } else { "READY" }.into();
             }
             "retry" if manager && o.state == "FAILED" => o.state = "READY".into(),
@@ -2401,6 +2428,12 @@ impl Store {
             history::decide(tx, &p, &mut b, req)?
         } else if action == "cancel.batch" {
             b.cancel_batch(tx, &p, actor, req)?
+        } else if action == "accept" && req.get("text_acceptance").is_some() {
+            let review = text_acceptance::check(tx, &p, &b, actor, req)?;
+            let mut receipt = b.apply_reviewed(&p, actor, req, Some(review))?;
+            receipt["state"] = json!(b.orders[b.index(field(req, "id")?)?].state);
+            receipt["text_acceptance"] = req["text_acceptance"].clone();
+            receipt
         } else {
             b.apply(&p, actor, req)?
         };
@@ -2498,6 +2531,7 @@ impl Store {
         let mut selected = None;
         let mut meeting = None;
         let mut best = (i64::MAX, i64::MAX);
+        let mut sample = self.schedule_replay.as_ref().map(|_| replay::Sample::new());
         {
             let mut stmt = tx.prepare(
                 "SELECT work_boards.project FROM work_boards JOIN projects ON name=work_boards.project
@@ -2554,6 +2588,9 @@ impl Store {
                     // On that exact tie alternate ordinary work and attendance,
                     // so a Leader can finish an independent order mid-round.
                     let rank = rank_for(last);
+                    if let Some(frame) = &mut sample {
+                        frame.head(&tx, &uid, &p, &board, o, rank);
+                    }
                     let ordinary_turn = meeting.is_some() && rank == best && last > 0
                         && tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM work_runs w JOIN meeting_runs m ON m.run=w.id WHERE w.rowid=?)",
@@ -2646,6 +2683,9 @@ impl Store {
         };
         // The verified input and runtime become known during claim. On
         // exhaustion discard every provisional effect, including any pins.
+        if let Some(frame) = &mut sample {
+            frame.observe_load(&tx);
+        }
         tx.execute_batch("SAVEPOINT prepare_attempt")?;
         let o = &mut b.orders[idx];
         if resuming {
@@ -2708,6 +2748,9 @@ impl Store {
                 }
             }
             result["questions"] = questions::claim(&b, o);
+            if b.leader(&o.owner) && personal::reports::answers::enabled() {
+                personal::reports::members::offer(&tx, &p, &b, o, &mut result)?;
+            }
             result["reviews"] = if p.snapshot_id.is_some() {
                 result["snapshot"]["reviews"].clone()
             } else {
@@ -2751,6 +2794,10 @@ impl Store {
         }
         result.as_object_mut().unwrap().remove("reviews");
         result.as_object_mut().unwrap().remove("questions");
+        result
+            .as_object_mut()
+            .unwrap()
+            .remove("member_question_refs");
         log(
             &tx,
             &p.name,
@@ -2761,6 +2808,9 @@ impl Store {
         )?;
         b.save(&tx, &p.name)?;
         tx.commit()?;
+        if let (Some(history), Some(sample)) = (&mut self.schedule_replay, sample) {
+            history.record(sample, &p.name, &b.orders[idx].id, &run);
+        }
         Ok(ControlOutcome::plain(result))
     }
 
@@ -2858,7 +2908,7 @@ impl Store {
         let mut res = match decision {
             Ok(input) => {
                 b = candidate;
-                let mut result = json!({"id":id,"state":b.orders[i].state});
+                let mut result = json!({"id":id});
                 if let Some(input) = input {
                     result["revision_input"] = input;
                 }
@@ -2893,9 +2943,10 @@ impl Store {
                     .take(1024)
                     .collect();
                 o.version += 1;
-                json!({"id":id,"error":err.code(),"state":b.orders[i].state})
+                json!({"id":id,"error":err.code()})
             }
         };
+        b.reconcile_waits(&tx, &project)?;
         liveness::finish(&tx, run, &reply, &mut b.orders[i])?;
         res["state"] = json!(b.orders[i].state);
         if res["error"].is_string()
@@ -2912,7 +2963,7 @@ impl Store {
         if p.snapshot_id.is_some() {
             runs::finish(&tx, run, &mut res)?;
         }
-        b.save(&tx, &project)?;
+        b.save_reconciled(&tx, &project)?;
         tx.execute(
             "UPDATE work_runs SET ended_ms=? WHERE id=?",
             params![now_ms(), run],
@@ -3448,6 +3499,8 @@ impl Board {
                                 | "release"
                                 | "hold"
                                 | "answer"
+                                | "raise_question"
+                                | "withdraw_question"
                                 | "publish"
                                 | "retry"
                                 | "cancel"
@@ -3456,6 +3509,18 @@ impl Board {
                     {
                         return invalid("wrong_parent");
                     }
+                }
+                if matches!(op.as_str(), "raise_question" | "withdraw_question") {
+                    personal::reports::members::apply(
+                        db,
+                        p,
+                        self,
+                        run,
+                        reply,
+                        &a,
+                        personal::reports::answers::enabled(),
+                    )?;
+                    continue;
                 }
                 let res = if op == "scope.decide" {
                     scope::decide(db, p, self, actor, &a)?
@@ -3539,6 +3604,20 @@ impl Board {
             self.orders[index].pending = true;
         }
         let mut r = reply.clone();
+        if r["options"].is_null()
+            && reply["actions"].as_array().is_some_and(|actions| {
+                actions.iter().any(|a| {
+                    matches!(
+                        a["action"].as_str(),
+                        Some("raise_question" | "withdraw_question")
+                    )
+                })
+            })
+        {
+            // An omitted or explicitly null options field does not create
+            // a second question on the root when referring a child's one.
+            r.as_object_mut().unwrap().remove("options");
+        }
         r["id"] = json!(id);
         self.apply(p, actor, &r)?;
         resolution::review(db, p, self)?;

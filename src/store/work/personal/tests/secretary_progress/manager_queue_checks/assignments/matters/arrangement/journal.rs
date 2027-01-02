@@ -2,6 +2,51 @@
 use super::*;
 mod changes;
 
+#[test]
+fn arrangement_joint_readiness_is_scoped_to_a_live_local_read_and_never_gates_work() {
+    let (mut s, t) = lab(true, true);
+    let a = create(&mut s, &t, 1, false);
+    assert!(advance(&mut s));
+    let job = ticket(&mut s);
+    let later = next(&mut s, &t);
+    tool(&mut s, &job, "manager_submit", &submit(&job)).unwrap();
+    phase(&mut s, "finish", &job).unwrap();
+    advance(&mut s);
+    let b = create(&mut s, &later, 1, false);
+    let mut request = save(&a, &b, 0);
+    request["joint_checks"][0]["verifier_ref"] = a["assignment_ref"].clone();
+    let recorded = invoke(&mut s, &request, true).unwrap();
+    assert!(recorded.get("joint_readiness").is_none());
+    let before = s.db.total_changes();
+    assert_eq!(invoke(&mut s, &get(&a), false).unwrap(), recorded);
+    let current = invoke(&mut s, &get(&a), true).unwrap();
+    let probe = &current["joint_readiness"][0];
+    assert_eq!(probe["state"], "gaps");
+    assert!(probe["eligible_members"].is_null());
+    assert_eq!(probe["inputs"][0]["assignment_ref"], b["assignment_ref"]);
+    assert_eq!(probe["inputs"][0]["status"], "unverified");
+    assert_eq!(
+        probe["inputs"][1]["order_version"],
+        recorded["members"][0]["order_version"]
+    );
+    assert_eq!(probe["inputs"][1]["status"], "candidate_unverified");
+    assert_eq!(s.db.total_changes(), before);
+    let mut separate = save(&a, &b, 1);
+    separate["joint_checks"] = json!([]);
+    invoke(&mut s, &separate, true).unwrap();
+    let mut history = get(&a);
+    history["arrangement_revision"] = json!(1);
+    for req in [get(&a), history] {
+        assert!(invoke(&mut s, &req, true)
+            .unwrap()
+            .get("joint_readiness")
+            .is_none());
+    }
+    assert_eq!(orders(&s), 1);
+    assert!(s.next_work(None).unwrap().value["order_id"].is_string());
+    verify(&s);
+}
+
 fn get(a: &Value) -> Value {
     json!({"action":"personal.arrangement.get","assignment_ref":a["assignment_ref"],
         "operation_id":a["operation_id"],"revision":a["revision"]})

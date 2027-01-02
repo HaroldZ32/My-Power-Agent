@@ -1,8 +1,10 @@
-//! Local references only. Nothing here makes a dependency, sends data to
-//! a Run, signs an approval, or authorizes a promotion or an external release.
+//! Publication and adoption are local references. A separate user decision
+//! can require a specific adoption for a work step. No content is delivered
+//! to a Run and no promotion or external release is authorized here.
 use super::*;
 use adoption::unavailable;
 mod binding;
+pub(in crate::store::work) mod joint;
 pub(in crate::store::work) mod required;
 mod version;
 
