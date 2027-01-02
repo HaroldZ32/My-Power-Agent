@@ -23,8 +23,10 @@ def exercise(case):
                        integrate=dict(orders=[nonce()], verifier=nonce(), checks=nonce()))
         rejection = "unexpected_technical_plan"
         if case == "integration":
-            invalid = dict(action="wait", note=nonce(), integrate={nonce(): nonce()})
-            rejection = "invalid_integration_request"
+            # Child review validates the order list before the rest of the
+            # integration request. Supply a scalar where it requires an array.
+            invalid = dict(action="wait", note=nonce(), integrate=dict(orders=nonce()))
+            rejection = "invalid_integration_selection"
         result = dict(action="submit", evidence=nonce())
         scope = nonce()
 
@@ -40,6 +42,7 @@ def exercise(case):
                 last = req["messages"][-1]
                 assert last["role"] == "user"
                 feedback = receipt(last["content"])
+                assert feedback["event"] == "project_work"
                 assert feedback["status"] == "rejected" and feedback["error"] == rejection
                 if case == "repeated":
                     return invalid
