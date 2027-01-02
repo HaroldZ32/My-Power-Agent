@@ -67,7 +67,7 @@ fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
         assert!(guidance.contains(PREFERRED_REVIEW));
         let short = snapshot(&job).unwrap();
         assert!(short.contains(&guidance));
-        assert!(short.contains("staffing.request"));
+        assert_eq!(short.matches("staffing.request").count(), 1);
         assert!(short.contains("mandatory check"));
         assert!(!short.contains("The author may verify unless"));
     }
@@ -82,6 +82,8 @@ fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
     assert!(snapshot(&job).is_none());
     let preferred = leader_guidance(&job["order"]);
     assert!(preferred.contains(PREFERRED_REVIEW));
+    assert!(preferred.contains(STAFFING));
+    assert!(preferred.contains("false or absent"));
     job["order"]["require_independent"] = json!(false);
     job["order"]["acceptance"] = json!(crate::store::mint_random_hex(10).unwrap());
     assert_eq!(leader_guidance(&job["order"]), preferred);
@@ -89,6 +91,10 @@ fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
     job["order"]["require_independent"] = json!(true);
     let required = leader_guidance(&job["order"]);
     assert!(required.contains(REQUIRED_REVIEW));
+    assert!(required.contains(STAFFING));
+    assert!(required.contains("If forbidden or previously declined"));
+    assert_eq!(required.matches("staffing.request").count(), 1);
+    assert!(!super::super::LEAD.contains("staffing.request"));
     assert!(!required.contains(PREFERRED_REVIEW));
     job["board"]["seats"]
         .as_object_mut()
