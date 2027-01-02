@@ -177,6 +177,9 @@ pub(super) fn evidence(name: &str, status: &str, observation: &str) -> Option<St
     Some(sha256_hex(&text))
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod live_probe;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,6 +6,9 @@ const PREFERRED_REVIEW: &str = "Honor explicit independence requirements in the 
 
 const REQUIRED_REVIEW: &str = "order.require_independent is binding. Reserve an eligible non-leader who contributed to none of the inputs or conflict resolutions. Self-checks and cross-checks cannot replace independent verification.";
 
+const RESERVE: &str = " For a single implementation with no independence or prior review requirement, reserve a separate read-only check by its author. In the first wait include one create in result.actions and a sibling result.single_review object with verifier (the same member ID) and checks (specific tests). This optional request leaves both deliveries for your review. Omit it for any required separation or other workflow.";
+const BOTH: &str = " Neither delivery is accepted. Inspect the implementation and order.integration.check_id separately using project_candidate and each order_id. Check the actual changes and tests against your requirements. This author check is not independent. Only if both suffice and passed is true, send result.action submit with result.evidence, result.integration_id from order.integration.id and exactly two accept actions, each with its child id, note and own current review_ref. For defects wait with note and rework the implementation with its review_ref. For a new check accept a satisfactory implementation and request normal integration in one wait. Leave promotion to the user.";
+
 const STAFFING: &str = concat!(
     "If a mandatory check lacks an eligible verifier, never substitute an unavailable seat or compromise independence. ",
     "Check staffing limits, order.approved_team and order.staffing_result first. ",
@@ -54,7 +57,16 @@ pub(super) fn leader_guidance(order: &Value) -> String {
     } else {
         PREFERRED_REVIEW
     };
-    format!("{} {review} {STAFFING}", planning(order))
+    let single = if order["require_independent"] == true {
+        ""
+    } else if order["integration"]["kind"] == "single_review" {
+        BOTH
+    } else if order["single_review_available"] == true {
+        RESERVE
+    } else {
+        ""
+    };
+    format!("{} {review} {STAFFING}{single}", planning(order))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -64,6 +76,7 @@ enum Phase {
     Review,
     Verify,
     Submit,
+    Joint,
 }
 
 fn ordinary(order: &Value) -> bool {
@@ -102,7 +115,9 @@ fn ordinary(order: &Value) -> bool {
             "staffing_waits",
         ]
         .iter()
-        .all(|k| order[*k].is_null() || order[*k].as_array().is_some_and(Vec::is_empty))
+        .all(|k| order[*k].is_null() || order[*k].as_array().is_some_and(Vec::is_empty)
+            || (*k=="questions" && order["integration"]["kind"]=="single_review"
+                && matches!(order[*k].as_array().map(Vec::as_slice),Some([q]) if q["internal"]==true && q["answer"].is_null())))
 }
 
 fn identifier(value: &Value) -> Option<&str> {
@@ -189,7 +204,7 @@ fn phase(job: &Value) -> Option<Phase> {
     if children.is_empty() {
         // No named implementer and several eligible seats may call for parallel work.
         return (group.is_null()
-            && order["planning"] == true
+            && (order["planning"] == true || order["single_review_available"] == true)
             && (assignee.is_some() || (seats.len() == 2 && seats.keys().any(|id| member(id)))))
         .then_some(Phase::Plan);
     }
@@ -214,10 +229,16 @@ fn phase(job: &Value) -> Option<Phase> {
     let check_id = identifier(&group["check_id"])?;
     let check = children.iter().find(|c| c["id"] == check_id)?;
     let proof = &check["integration_check"];
+    let joint = group["kind"] == "single_review"
+        && seats.len() == 2
+        && source["state"] == "SUBMITTED"
+        && proof["passed"].is_boolean();
     (children.len() == 2
-        && source["state"] == "ACCEPTED"
+        && (joint
+            || (source["state"] == "ACCEPTED"
+                && group["kind"] == "goal"
+                && proof["passed"] == true))
         && check["state"] == "SUBMITTED"
-        && group["kind"] == "goal"
         && group["state"] == "ready"
         && group["snapshot_id"] == input
         && group["revision"] == revision
@@ -226,10 +247,9 @@ fn phase(job: &Value) -> Option<Phase> {
         && proof["snapshot_id"] == group["snapshot_id"]
         && proof["revision"] == revision
         && proof["verifier"] == author
-        && proof["passed"] == true
         && proof["independent"] == false
         && check["owner"] == author)
-        .then_some(Phase::Submit)
+        .then_some(if joint { Phase::Joint } else { Phase::Submit })
 }
 
 // Keep this trial on the measured DSH path. Independent checks, recovered
@@ -273,6 +293,8 @@ pub(super) fn snapshot(job: &Value) -> Option<String> {
     let stage = phase(job)?;
     let plan = leader_guidance(&job["order"]);
     let role = match stage {
+        Phase::Plan if job["order"]["single_review_available"] == true => format!("{LEADER} {plan} {INPUT_LOCATIONS} Inspect the current board. Assign implementation and self-check together to the eligible member in result.actions on wait with note. Each create needs action, owner seat ID, outcome, scope, acceptance and write_paths within the authorized scope."),
+        Phase::Joint => format!("{LEADER} {plan} {INPUT_LOCATIONS} {REVIEW}"),
         Phase::Plan => format!("{LEADER} {plan} {INPUT_LOCATIONS} Inspect the current board. When one eligible non-leader can deliver, assign implementation and self-check together. Preserve required separation of duties. Combine the plan with result.actions in one wait with note. Each create needs action, owner seat ID, outcome, scope, acceptance and write_paths within the plan. The service assigns the final check when you request integration after review. Avoid duplicate work. Omit continue unless another planning batch is needed."),
         Phase::Implement => "Implement this member order and self-check against its acceptance criteria. Only edit paths authorized by both snapshot.write_paths and order.write_paths. Stop before exceeding the grant. Use scope.request with reason and write_paths for necessary new access. Submit evidence of the actual result, checks and remaining risks. A later check uses a separate read-only candidate.".into(),
         Phase::Review => format!("{LEADER} {plan} {INPUT_LOCATIONS} {REVIEW} If the implementation meets its criteria and an eligible verifier is available, accept it and request integration in the same wait with note. Put orders (implementation child IDs), verifier (eligible non-leader seat ID) and checks (specific tests) in result.integrate. Set independent true only for a genuinely independent non-author. Never substitute a contributor for a required independent check. Your own tree has not received the files. The service creates the verification child on the assembled candidate. Await the actual check."),

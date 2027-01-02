@@ -40,6 +40,7 @@ fn restore_checks_projected_counts_after_upgrading_an_older_mailbox() {
         ("migration_counts_v66", "version_evidence"),
         ("migration_counts_v66", "publication_adoptions"),
         ("migration_counts_v66", "version_operations"),
+        ("migration_counts_v68", "joint_member_grants"),
     ] {
         let f = Fixture::new();
         let bundle = f.root.join("bundle");
@@ -588,5 +589,34 @@ fn writer_67_restore_keeps_withdrawn_input_required_across_reopen() {
         assert_eq!(current["id"], "PA-x");
         assert_eq!(current["state"], "requires_review");
         assert!(current["entry"].is_null());
+    }
+}
+
+#[test]
+fn writer_68_restore_keeps_revoked_and_unclaimed_grants_separate() {
+    let f = joint_member_writer::with_grants();
+    let saved = save(&f, &f.root.join("bundle"));
+    assert_eq!(saved["source"]["counts"]["joint_member_grants"], 2);
+    let dest = f.root.join("other");
+    let report = ok(&mut restore(&f, &dest, saved["sha256"].as_str().unwrap()));
+    assert_eq!(report["audit"]["counts"]["joint_member_grants"], 2);
+    let copy = target(&dest);
+    for _ in 0..2 {
+        drop(agent_channel::store::Store::open(&copy.mailbox, 16, Default::default()).unwrap());
+        let db = Connection::open(&copy.mailbox).unwrap();
+        for condition in [
+            "revoked_ms=30 AND run='joint-run' AND observation->>'fixture'=1
+             AND delivery='{}' AND review->>'fixture'=2",
+            "revoked_ms IS NULL AND run IS NULL AND observation IS NULL
+             AND delivery IS NULL AND review IS NULL",
+        ] {
+            assert!(db
+                .prepare(&format!(
+                    "SELECT 1 FROM joint_member_grants WHERE {condition}"
+                ))
+                .unwrap()
+                .exists([])
+                .unwrap());
+        }
     }
 }

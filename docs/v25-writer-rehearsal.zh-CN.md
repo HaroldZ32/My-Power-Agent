@@ -66,3 +66,42 @@ python3 -B tests/e2e/writer_rehearsal.py \
 python3 -B tests/e2e/staffing_writer.py --writer-59 "$BIN59" --candidate "$BIN60"
 python3 -B tests/e2e/staffing_writer.py --writer-60 "$BIN60" --candidate "$BIN61"
 ```
+
+## W29 写入版本 67 定向复验
+
+以下是 [W29 和 V20](plan-m86-m92.zh-CN.md#m92) 的复验步骤。上文各轮结论仍只适用于当时的二进制。先核对可信构建的提交和文件摘要，`BIN63` 至 `BIN67` 指向各自的二进制目录。无需传入安装目录、状态、项目、身份或凭据。
+
+```sh
+python3 -B tests/e2e/writer_rehearsal.py \
+    --writer 63 "$BIN63" --writer 64 "$BIN64" \
+    --writer 65 "$BIN65" --writer 66 "$BIN66" \
+    --candidate "$BIN67" --candidate-writer 67 --audit-assignments \
+    --experimental "$BIN58/agent-channel"
+python3 -B tests/e2e/staffing_writer.py --writer-64 "$BIN64" --candidate "$BIN65"
+python3 -B tests/e2e/staffing_writer.py --writer-65 "$BIN65" --candidate "$BIN66"
+python3 -B tests/e2e/staffing_writer.py --writer-66 "$BIN66" --candidate "$BIN67"
+python3 -B tests/e2e/assignment_upgrade.py "$BIN66/agent-channel" \
+    --previous-writer 66 --candidate "$BIN67/agent-channel" --candidate-writer 67
+```
+
+- **实际旧库。** 第一条可重复指定所需的 `--writer`，按各版分别建库。没有实验版 58 时，可将最后一行参数改成 `--released-only`，输出 `experimental_58_checked=false`，本次不计 58 双向拒写。核对原工单、通知、实例和导入快照的编号与树根摘要。升级前后的备份分开保存。用原版和候选分别还原旧备份，再用候选还原新备份。三个副本都要停在 `isolated`，并实际拒绝迁移、启动服务和启动管理服务。回退后不激活旧副本。
+- **相邻版本。** [逐版脚本](../tests/e2e/staffing_writer.py) 另验空库的连续两次启动和三份隔离还原。各脚本按实际 `min_writer` 检查版本，核对 64 的重试表、65 的共同安排表、66 的版本和采用表、相应索引与失效触发器。67 在 `project_exports` 上新增两条保护触发器。普通旧单升级不能自动生成必要输入、领取凭据或设置与解除回执。
+- **合成历史。** [拒写脚本](../tests/e2e/assignment_upgrade.py) 使用 [M16 临时夹具](../tests/fixtures/m16-mailbox.sql)，旧程序范围为 60 到候选之前。保留暂停根单、待核查运行、未决提案和未结问题。按旧版能力通过 SQL 加入重试限额、[共同安排及其原引用](../tests/e2e/fixtures/writer-65-arrangement.sql)与已撤销的版本和采用记录。66 升 67 时先核对原采用仍为可选，再补入合成的必要输入、回执与运行凭据。旧程序只读检查不可写，迁移和启动因写入版本被拒，逐次核对邮箱及旁文件摘要不变。复验其他旧版时一并替换旧程序路径和 `--previous-writer`。
+- **离线检查。** `python3 -B tests/e2e/test_writer_rehearsal.py -v` 只用标准库和临时 SQLite 校验脚本断言。需另跑上述真实二进制。合成记录不能证明真实业务签发或外部效果。备份时点后的外部操作、并发切换、真实停收和重新启用仍须按[回退顺序](plan-m86-m92.zh-CN.md#release)单独核对。
+
+<a id="writer-68"></a>
+
+## W19 写入版本 68 的迁移检查
+
+`BIN67` 和 `BIN68` 分别指向已核对来源的二进制目录。脚本使用独立临时状态。第一条只检查演练脚本的断言。其余三条分别覆盖真实建库与还原、空库连续重启、带合成历史的升级及旧程序拒写。
+
+```sh
+python3 -B tests/e2e/test_writer_rehearsal.py -v
+python3 -B tests/e2e/writer_rehearsal.py --writer 67 "$BIN67" \
+    --candidate "$BIN68" --candidate-writer 68 --audit-assignments --released-only
+python3 -B tests/e2e/staffing_writer.py --writer-67 "$BIN67" --candidate "$BIN68"
+python3 -B tests/e2e/assignment_upgrade.py "$BIN67/agent-channel" \
+    --previous-writer 67 --candidate "$BIN68/agent-channel" --candidate-writer 68
+```
+
+核对普通迁移后 `joint_member_grants` 行数为零，`joint_member_active` 仅约束未撤销许可。第四条在核对旧记录后增加一条已撤销且未领取的合成许可，再验证 67 拒写和邮箱摘要不变。另用[迁移用例](../tests/storage/joint_member_writer.rs)和[还原用例](../tests/storage/restore.rs)检查中断回滚、回执顺序和已撤销记录。以上步骤只覆盖存储，仍需单独验证成员实际比对和负责人复核。

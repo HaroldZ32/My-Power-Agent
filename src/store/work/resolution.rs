@@ -289,6 +289,7 @@ pub(super) fn retire(b: &mut Board) -> Result<()> {
         // A new issue lock must be durable even while the resolver runs.
         // Finish will retain its evidence and release the seat atomically.
         if o.run.is_some()
+            || (o.reconciliation.is_some() && composition::single_review::provisional_check(o))
             || matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
             || !superseded(b, o)?
         {

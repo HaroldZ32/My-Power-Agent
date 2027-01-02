@@ -931,6 +931,7 @@ impl Board {
     fn shared_view(&self, db: &Connection, p: &ProjectRecord) -> Result<Value> {
         let mut view = self.user_view(db, p, false)?;
         for order in view["orders"].as_array_mut().unwrap() {
+            composition::single_review::redact(order);
             order.as_object_mut().unwrap().remove("owner_verified");
         }
         meetings::hide(view.as_object_mut().unwrap());
@@ -2070,6 +2071,7 @@ fn queue_ready(
 ) -> Result<bool> {
     if o.state != "READY"
         || !b.dispatch.order(b, o)
+        || composition::single_review::defer(b, o, p)
         || !liveness::due(db, uid, &o.id)?
         || b.dispatch_blocker(o, p).is_some()
     {
@@ -2660,7 +2662,10 @@ impl Store {
         if let (Some(frame), Some(s)) = (&mut sample, &shift) {
             frame.move_once(&tx, &s.uid, &p, &b, &b.orders[idx], best);
         }
-        if !b.dispatch.order(&b, &b.orders[idx]) || b.input_blocked(&b.orders[idx]) {
+        if !b.dispatch.order(&b, &b.orders[idx])
+            || b.input_blocked(&b.orders[idx])
+            || composition::single_review::defer(&b, &b.orders[idx], &p)
+        {
             // Keep retirement durable even if a future selection path
             // reaches this final guard without going through queue_ready.
             if let Some(s) = shift {
@@ -2671,7 +2676,21 @@ impl Store {
             }
             return Ok(ControlOutcome::plain(Value::Null));
         }
-        if b.orders[idx].integration.is_some() {
+        if !composition::single_review::admit(&tx, &p, &mut b, idx)? {
+            b.version += 1;
+            b.save(&tx, &p.name)?;
+            tx.commit()?;
+            return Ok(changed(&p.name, json!({"stale":true})));
+        }
+        if let Some(job) = composition::single_review::prepare(&tx, &p, &mut b, idx)? {
+            b.version += 1;
+            b.save(&tx, &p.name)?;
+            tx.commit()?;
+            return Ok(changed(&p.name, job));
+        }
+        if b.orders[idx].integration.is_some()
+            && !composition::single_review::pending(&b.orders[idx])
+        {
             let uid = knowledge::uid(&tx, &p.name)?;
             if let Err(err) = composition::check_input(&tx, &uid, &b, &b.orders[idx]) {
                 if matches!(err, Error::Storage(_)) {
@@ -2793,6 +2812,9 @@ impl Store {
                 result["versions"] =
                     promotion::read(&tx, &uid, &json!({"action":"version.list"}))?["items"].clone();
                 result["deliveries"] = delivery::brief(&tx, &uid)?;
+                if composition::single_review::offer(&tx, &uid, &b, o)? {
+                    result["order"]["single_review_available"] = json!(true);
+                }
                 secretary::followups::brief(&tx, &uid, &o.id, &mut result["order"])?;
                 delivery::plan::annotate(&tx, &uid, std::slice::from_mut(&mut result["order"]))?;
             }
@@ -3524,6 +3546,8 @@ impl Board {
         if meetings::preserve_held_reply(&mut self.orders[index], actor, run, reply)? {
             return Ok(None);
         }
+        let discarded =
+            composition::single_review::discard_before_actions(db, p, self, index, reply)?;
         let prior_len = self.orders.len();
         self.plan(db, p, actor, id, reply)?;
         if reply["action"] == "scope.request" {
@@ -3539,6 +3563,7 @@ impl Board {
         if self.leader(actor) {
             questions::validate(db, p, self, id, run, reply)?;
             composition::validate_reviews(db, p, self, id, run, reply)?;
+            composition::single_review::review(db, p, self, index, reply)?;
         }
         if reply.get("actions").is_some_and(|a| !a.is_array()) {
             return invalid("invalid_leader_actions");
@@ -3713,6 +3738,7 @@ impl Board {
             // one turn to resolve any failed work and decide on submission.
             self.orders[index].pending = true;
         }
+        composition::single_review::settle(db, p, self, index, reply, discarded)?;
         let mut r = reply.clone();
         if r["options"].is_null()
             && reply["actions"].as_array().is_some_and(|actions| {

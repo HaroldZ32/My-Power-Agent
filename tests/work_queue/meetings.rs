@@ -5,6 +5,8 @@ use super::*;
 mod autonomy;
 #[path = "meetings/resident.rs"]
 mod resident;
+#[path = "meetings/unicode.rs"]
+mod unicode;
 
 fn board(s: &mut Store) -> Value {
     user(s, "a", json!({"action":"list"}))

@@ -75,6 +75,11 @@ enum Phase {
     Queued,
     Claimed,
     Running,
+    Meeting,
+    MeetingStopped {
+        stage: &'static str,
+        reason: &'static str,
+    },
     Waiting,
     Decision,
     Blocked,
@@ -93,9 +98,10 @@ impl Phase {
             Self::Queued => "queued",
             Self::Claimed => "claimed",
             Self::Running => "running",
+            Self::Meeting => "meeting",
             Self::Waiting => "waiting",
             Self::Decision => "decision",
-            Self::Blocked => "blocked",
+            Self::Blocked | Self::MeetingStopped { .. } => "blocked",
             Self::Reconcile => "reconcile",
             Self::Submitted => "submitted",
             Self::Rework => "rework",
@@ -219,7 +225,23 @@ fn phase(
         "FAILED" => Failed,
         _ if decision => Decision,
         _ if reconcile => Reconcile,
-        "SUBMITTED" => Submitted,
+        "SUBMITTED" if root.meeting_waits.is_empty() => Submitted,
+        "READY" | "WAITING" | "SUBMITTED" if !root.meeting_waits.is_empty() => {
+            // Keep every independent dispatch fence. Never remove a hold
+            // from the actual board or infer the reason from a Run label.
+            let mut order = root.clone();
+            order.meeting_waits.clear();
+            if board.dispatch_blocker(&order, p).is_some() || migration_pending(db, &p.name)? {
+                Blocked
+            } else {
+                match meetings::assignment_hold(db, uid, p, board, root)? {
+                    meetings::Hold::Meeting => Meeting,
+                    meetings::Hold::Decision => Decision,
+                    meetings::Hold::Blocked => Blocked,
+                    meetings::Hold::Stopped { stage, reason } => MeetingStopped { stage, reason },
+                }
+            }
+        }
         _ if active == Some(Running) => Running,
         _ if active == Some(Claimed) => Claimed,
         _ if p.status != "active" || board.dispatch.paused() => Blocked,
@@ -313,6 +335,9 @@ impl Page {
         }
         let mut local =
             json!({"phase":status.name(),"issued_ms":issued_ms,"order_version":root.version});
+        if let Phase::MeetingStopped { stage, reason } = status {
+            local["meeting"] = json!({"stage":stage, "reason":reason});
+        }
         if uncertain && status != Phase::Reconcile {
             local["needs_reconciliation"] = json!(true);
         }

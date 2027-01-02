@@ -63,7 +63,7 @@ pub(in crate::store::work::personal::requests) fn review_order(o: &Order) -> Val
     let mut review = json!({"id":o.id,"version":o.version,"state":o.state,"outcome":o.outcome,"acceptance":o.acceptance,
         "scope":o.scope,"owner":o.owner,"require_independent":o.require_independent,"write_paths":o.write_paths,"delivery_run":o.delivery_run,
         "snapshot_id":o.snapshot_id,"commit":o.commit,"artifact_id":o.artifact_id,"result":o.result,
-        "group":o.integration.as_ref().map(|g|json!({"id":g["id"],"revision":g["revision"],
+        "group":o.integration.as_ref().filter(|_| !composition::single_review::pending(o)).map(|g|json!({"id":g["id"],"revision":g["revision"],
             "snapshot_id":g["snapshot_id"],"verification":g["verification"]}))});
     if let Some(reference) = reports::result_ref(o) {
         review["result_ref"] = reference;
