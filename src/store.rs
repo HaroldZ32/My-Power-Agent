@@ -13,6 +13,7 @@ pub(crate) use work::active_manager_term;
 pub use work::assignment::{assignment_tools, configure_coordinated_tools, is_assignment_tool};
 pub(crate) use work::personal::catalog::manager as manager_tools;
 pub(crate) use work::snapshot_record;
+pub use work::WORK_EVIDENCE_CHARS;
 pub use work::{
     is_personal_chat_tool, is_personal_plan_tool, personal_chat_tools, ActorScope,
     ExcludedSurfaceSpec, HomeRoute, UserActionSpec, WorkCommand, EXCLUDED_NON_USER0_SURFACES,
