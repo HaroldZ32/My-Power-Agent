@@ -1,3 +1,4 @@
+mod acceptance;
 mod authorization;
 mod disclosure;
 mod waits;

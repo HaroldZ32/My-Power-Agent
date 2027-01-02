@@ -923,6 +923,7 @@ impl App {
             Dialog::Receipt(_)
                 | Dialog::Confirm(
                     Op::Promote
+                        | Op::AcceptText
                         | Op::Personal(
                             personal::Operation::AcceptReady | personal::Operation::DeliverLocal
                         )
@@ -1066,6 +1067,18 @@ impl App {
                             "Enter 继续  ↑ 上一项  Esc 取消",
                         ),
                     ),
+                    Dialog::Write(Op::Accept, editor) if self.text_confirmation().is_some() => (
+                        tr("Review note (optional)", "验收意见（选填）").to_owned(),
+                        editor,
+                        2,
+                        tr("Enter Review   Esc Cancel", "Enter 核对   Esc 取消"),
+                    ),
+                    Dialog::Write(Op::Accept, editor) if editor.text.trim().is_empty() => (
+                        Op::Accept.prompt().unwrap_or_default().to_owned(),
+                        editor,
+                        2,
+                        tr("Enter a note   Esc Cancel", "请填写意见   Esc 取消"),
+                    ),
                     Dialog::Write(op, editor) => (
                         op.prompt().unwrap_or_default().to_owned(),
                         editor,
@@ -1112,6 +1125,7 @@ impl App {
                     Op::Send | Op::Reply => tr("Send to the resident leader? This may wake the AI client.","发送给常驻负责人？可能唤醒 AI 客户端。"),
                     Op::Promote => tr("Accept this goal and advance the MPA project version? No external delivery or merge is authorized.", "确认验收目标并推进 MPA 正式版本？本次不授权对外交付或合并。"),
                     Op::Accept => tr("Accept this delivery without merging code?","确认验收本次交付？不会合并代码。"),
+                    Op::AcceptText => tr("Accept this text result? No merge or release. Authorized follow-up tasks may run and incur charges.","确认验收这份文字成果？不会合并或发布。已授权的后续任务可能启动并计费。"),
                     _ if self.data["board"]["automatic"]==true => cost(),
                     _ => tr("Check the workspace before retrying.","重试前请检查工作区。"),
                 };
@@ -1173,6 +1187,12 @@ impl App {
                         "{warning}\n\n{}",
                         models::team_preview(&self.data["board"], h.as_str())
                     )
+                } else if *op == Op::AcceptText {
+                    format!(
+                        "{warning}\n\n{}\n{}",
+                        visible(&self.project),
+                        visible(&self.rows[self.selected].detail)
+                    )
                 } else if *op == Op::Promote {
                     let auto = if self.data["board"]["automatic"] == true {
                         tr(
@@ -1194,7 +1214,13 @@ impl App {
                     )
                 };
                 let long = message(f, preview);
-                if long {
+                if *op == Op::AcceptText {
+                    if long {
+                        tr("Y Accept  E Note  ↑↓  Esc", "Y 验收 E 写意见 ↑↓ Esc")
+                    } else {
+                        tr("Y Accept  E Note  Esc", "Y 验收  E 写意见  Esc 取消")
+                    }
+                } else if long {
                     tr(
                         "↑↓ Scroll   Y Confirm   Esc Cancel",
                         "↑↓ 滚动   Y 确认   Esc 取消",

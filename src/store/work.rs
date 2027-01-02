@@ -58,6 +58,7 @@ pub(super) use knowledge::flush_index;
 mod relation;
 mod runs;
 mod scope;
+mod text_acceptance;
 pub(super) use runs::initialize_runs;
 mod secretary;
 pub(in crate::store) mod shortages;
@@ -1332,6 +1333,16 @@ impl Board {
     }
 
     fn apply(&mut self, p: &ProjectRecord, actor: &str, r: &Value) -> Result<Value> {
+        self.apply_reviewed(p, actor, r, None)
+    }
+
+    fn apply_reviewed(
+        &mut self,
+        p: &ProjectRecord,
+        actor: &str,
+        r: &Value,
+        text: Option<text_acceptance::Review>,
+    ) -> Result<Value> {
         let op = field(r, "action")?;
         let user = actor == "0";
         if p.status != "active" && !(op == "leave" && user && p.status == "aborted") {
@@ -1663,7 +1674,11 @@ impl Board {
                 if user {
                     wake = o.parent.clone();
                 }
-                o.note = field(r, "note")?.into();
+                o.note = if op == "accept" && text.is_some() {
+                    String::new()
+                } else {
+                    field(r, "note")?.into()
+                };
                 o.state = if op == "accept" { "ACCEPTED" } else { "READY" }.into();
             }
             "retry" if manager && o.state == "FAILED" => o.state = "READY".into(),
@@ -2363,6 +2378,12 @@ impl Store {
             history::decide(tx, &p, &mut b, req)?
         } else if action == "cancel.batch" {
             b.cancel_batch(tx, &p, actor, req)?
+        } else if action == "accept" && req.get("text_acceptance").is_some() {
+            let review = text_acceptance::check(tx, &p, &b, actor, req)?;
+            let mut receipt = b.apply_reviewed(&p, actor, req, Some(review))?;
+            receipt["state"] = json!(b.orders[b.index(field(req, "id")?)?].state);
+            receipt["text_acceptance"] = req["text_acceptance"].clone();
+            receipt
         } else {
             b.apply(&p, actor, req)?
         };
