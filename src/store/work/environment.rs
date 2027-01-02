@@ -5,6 +5,13 @@ use super::*;
 use crate::orchestrator::environment::RunUpdate;
 
 pub(in crate::store) fn initialize_environments(db: &mut Connection) -> rusqlite::Result<()> {
+    // Optional local diagnostics. Writer 63 can safely ignore this table.
+    // Neither the immutable host report nor a command sample grants a lease.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS run_command_activity(
+        run TEXT PRIMARY KEY REFERENCES work_runs(id) ON DELETE CASCADE,
+        observed_ms INTEGER NOT NULL);",
+    )?;
     if database::has_table(db, "run_environments")? {
         return Ok(());
     }
@@ -208,7 +215,7 @@ pub(super) fn history(db: &Connection, p: &ProjectRecord, req: &Value) -> Result
               'heartbeat_ms',a.heartbeat_ms,'progress_ms',a.progress_ms,'waiting_for',a.waiting_for,
               'last_report_ms',(SELECT i.created_ms FROM work_interactions i
                 WHERE i.run=a.run AND i.kind='progress' ORDER BY i.rowid DESC LIMIT 1),
-              'last_active_command_ms',coalesce(e.host->>'last_active_command_ms',
+              'last_active_command_ms',coalesce((SELECT c.observed_ms FROM run_command_activity c WHERE c.run=a.run),
                 CASE WHEN a.waiting_for='active_command' THEN a.heartbeat_ms END),
               'checkpoint_kind',CASE
                 WHEN a.checkpoint GLOB 'tool:*' THEN 'tool'

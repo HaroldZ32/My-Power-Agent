@@ -169,6 +169,17 @@ def long_run(lab, duration, legacy, faults=False):
             approvals, = db.execute("SELECT count(*) FROM chat_requests").fetchone()
             assert approvals == 0
             dispatches = None
+            if legacy and duration == 3 and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_attempts'").fetchone():
+                # The old manual switch promotes a queued order on the current
+                # writer. It must have the same claim fence as explicit intake.
+                row, = db.execute("""SELECT a.state,a.heartbeat_ms,d.intent FROM order_attempts a
+                    JOIN order_dispatch d ON d.uid=a.uid AND d.order_id=a.order_id
+                    WHERE a.run=? AND a.order_id=?""", [run,item["id"]]).fetchall()
+                assert row[0] == "completed" and row[1] and row[2] == "execute", row
+                dispatches, = db.execute("SELECT count(*) FROM order_dispatch").fetchone()
+                assert dispatches == 1
+                observed.update(legacy_attempt=row[0])
             if not legacy:
                 dispatches, = db.execute("SELECT count(*) FROM order_dispatch").fetchone()
                 assert dispatches == 1
@@ -461,9 +472,9 @@ if __name__ == "__main__":
         from work_readers import readers
         readers(start_run, attempt, args.short)
     elif args.native:
-        assert args.case == "V20" and not args.short and not args.legacy
+        assert args.case == "V20" and not args.legacy
         from work_native_test import native_test
-        native_test()
+        native_test(short=args.short)
     elif args.case == "V20":
         with tempfile.TemporaryDirectory(prefix="v20-") as folder:
             long_run(Lab(Path(folder)), 3 if args.short else 3660, args.legacy, args.faults)

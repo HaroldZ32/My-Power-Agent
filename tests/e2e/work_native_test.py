@@ -16,7 +16,7 @@ from run_tool_profiles import RunTools
 # No output between launch and completion. A fresh independent calculation per
 # second leaves CPU ticks to observe, without competing with the build workers.
 CHECK = """import time
-deadline = time.monotonic() + 375
+deadline = time.monotonic() + {seconds}
 while time.monotonic() < deadline:
     assert sum(i*i for i in range(120000)) == 119999*120000*239999//6
     time.sleep(1)
@@ -61,7 +61,7 @@ def native_pidfd(host):
     return None
 
 
-def exercise(cancel):
+def exercise(cancel, short=False):
     with tempfile.TemporaryDirectory(prefix="native-") as folder, ExitStack() as stack:
         lab = Lab(Path(folder))
         lead = lab.account(stack, "lead", "8147", "pi")
@@ -87,7 +87,8 @@ def exercise(cancel):
 
         lead.script = leader
         stack.enter_context(lab.serve())
-        lab.new_project("a", {"check.py": CHECK})
+        duration = 135 if short else 375
+        lab.new_project("a", {"check.py": CHECK.format(seconds=duration)})
         for agent, profile in ((lead.owner, "lead"), (worker.owner, "worker")):
             lab.profile(profile)
             lab.spawn(agent)
@@ -110,12 +111,17 @@ def exercise(cancel):
             lab.write(action="cancel", id=item)
             assert select.select([fd], [], [], 25)[0], "Native test survived cancellation"
         else:
-            assert not select.select([fd], [], [], 310)[0], "Native test was stopped early"
+            assert not select.select([fd], [], [], 126 if short else 310)[0], "Native test was stopped early"
             row = attempt()
             assert row["state"] == "running" and row["waiting_for"] == "active_command"
-            assert row["heartbeat_ms"] - row["started_ms"] >= 299000 and row["progress_ms"] is None
+            assert row["heartbeat_ms"] - row["started_ms"] >= (119000 if short else 299000)
+            assert row["progress_ms"] is None
             history = lab.work(action="run.history", order_id=item)["items"]
-            assert len(history) == 1 and history[0]["attempt"]["diagnostic"] == "active_command_without_checkpoint"
+            assert len(history) == 1 and history[0]["host"]
+            assert history[0]["attempt"]["diagnostic"] == (None if short else "active_command_without_checkpoint")
+            observed = history[0]["attempt"]["last_active_command_ms"]
+            assert observed == row["heartbeat_ms"]
+            print("Native command activity retained", observed, flush=True)
             assert select.select([fd], [], [], 120)[0], "Native test never finished"
         board = lab.until(lab.board, lambda b: len(b["orders"]) == 2 and not b["active_runs"]
                           and b["orders"][0]["state"] == ("WAITING" if cancel else "SUBMITTED"))
@@ -124,7 +130,11 @@ def exercise(cancel):
         if cancel:
             assert row["state"] == "cancelled" and board["orders"][1]["state"] == "CANCELLED"
         else:
-            assert row["state"] == "completed" and elapsed >= 375
+            assert row["state"] == "completed" and elapsed >= duration
+            finished, = lab.work(action="run.history", order_id=item)["items"]
+            assert finished["attempt"]["last_active_command_ms"] >= observed
+            assert finished["attempt"]["last_active_command_ms"] <= row["ended_ms"]
+            assert "last_active_command_ms" not in finished["host"]
         assert not lead.error and not worker.error
         runs = data(lab, "SELECT started_ms,ended_ms FROM work_runs")
         assert len(runs) == 3 and len(data(lab, "SELECT 1 FROM work_runs WHERE order_id=?", item)) == 1
@@ -138,8 +148,8 @@ def exercise(cancel):
                     intervals=[[r["started_ms"] * 1_000_000, r["ended_ms"] * 1_000_000] for r in runs])
 
 
-def native_test():
-    results = [exercise(cancel) for cancel in (True, False)]
+def native_test(short=False):
+    results = [exercise(cancel, short) for cancel in (True, False)]
     counts = {k: sum(r[k] for r in results) for k in results[0] if k != "intervals"}
     counts["intervals"] = [span for r in results for span in r["intervals"]]
     print("AUTONOMY " + json.dumps(counts), flush=True)

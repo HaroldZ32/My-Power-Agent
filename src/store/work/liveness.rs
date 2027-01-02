@@ -181,12 +181,12 @@ pub(super) fn observe(db: &Connection, run: &str, signal: AttemptUpdate) -> Resu
             }
             dispatch::observe(&tx, run, Observation::Heartbeat)?;
             if command {
-                // Retain the observation after the command exits using the
-                // same timestamp as this probe. Never fabricate a host.
+                // A command can exit before the next observation. Keep its
+                // sample even if no host metadata is available.
                 tx.execute(
-                    "UPDATE run_environments SET host=json_set(host,'$.last_active_command_ms',
-                        (SELECT heartbeat_ms FROM order_attempts WHERE run=?1))
-                     WHERE run=?1 AND host IS NOT NULL",
+                    "INSERT INTO run_command_activity(run,observed_ms)
+                     SELECT run,heartbeat_ms FROM order_attempts WHERE run=?1
+                     ON CONFLICT(run) DO UPDATE SET observed_ms=excluded.observed_ms",
                     [run],
                 )?;
             }
