@@ -11,6 +11,7 @@ mod composition;
 pub(super) mod continuation;
 mod delivery;
 pub(super) mod direct;
+mod effective_waits;
 mod environment;
 mod execution_scope;
 pub(in crate::store) mod grants;
@@ -621,6 +622,9 @@ impl Board {
     }
 
     fn save_reconciled(&mut self, db: &Connection, project: &str) -> Result<()> {
+        if effective_waits::enabled() && effective_waits::board_cycle(db, project, self)? {
+            return conflict("circular_wait");
+        }
         for o in &mut self.orders {
             o.capture_report_version();
         }
