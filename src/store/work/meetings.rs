@@ -160,9 +160,15 @@ fn check_fields(r: &Value, fields: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn label(r: &Value, key: &str, max: usize) -> Result<String> {
-    let s = field(r, key)?;
-    if s.len() > max
+// The per-field limit is a JSON Schema maxLength (Unicode scalar values).
+// Do not pass prose through field(), whose byte cap is for protocol fields.
+// The host reply and request envelopes retain their independent byte limits.
+pub(super) fn label(r: &Value, key: &str, max: usize) -> Result<String> {
+    let s = r[key]
+        .as_str()
+        .filter(|v| !v.trim().is_empty() && !v.contains('\0'))
+        .ok_or_else(|| Error::Request(format!("invalid_{key}")))?;
+    if s.chars().count() > max
         || s.chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
     {

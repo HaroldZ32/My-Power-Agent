@@ -51,8 +51,8 @@ fn preview(db: &Connection, turn: &Value, tool: &str, a: &Value) -> Result<Value
                 return conflict("appointment_changed");
             }
             let mut input = json!({"action":"meeting.open","expected_instance":uid,"version":scope.board.version,
-                "kind":"reserved","include_manager":true,"topic":field(a,"topic")?,"goal":field(a,"goal")?,
-                "question":field(a,"question")?,"impact":field(a,"impact")?,"options":a["options"]});
+                "kind":"reserved","include_manager":true,"topic":meetings::label(a,"topic",512)?,"goal":field(a,"goal")?,
+                "question":meetings::label(a,"question",2048)?,"impact":meetings::label(a,"impact",1536)?,"options":a["options"]});
             let review =
                 meetings::chat::manager_proposal(db, &scope.project, &scope.board, &mut input)?;
             Ok(

@@ -56,6 +56,8 @@ Leader 也可直接在 `meeting.open` 中写 `topic`、`question` 和 `impact`�
 
 ## 查看材料和参与
 
+会议正文按 Unicode 码点计数。结论、依据和执行条件分别最多 2,048 个字符，意见中的立场与依据分别最多 1,536 个字符，秘书摘要最多 3,072 个字符。单条托管会议回复的完整 JSON 仍受 32 KiB 上限约束，检索词仍限 256 字节。超限时不截断正文。若复核已停止，先在会议室核对失败原因和原讨论，再按当前可用操作重试。重启不会自动重发已送达的回复。
+
 ```sh
 mpa_project work --name demo '{"action":"meeting.list","expected_instance":"实例","goal":"WO-目标","after":0}'
 mpa_project work --name demo '{"action":"meeting.get","expected_instance":"实例","meeting_id":"RM-会议"}'
