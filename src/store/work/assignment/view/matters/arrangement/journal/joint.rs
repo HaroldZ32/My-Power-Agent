@@ -38,6 +38,8 @@ pub(in crate::store::work) struct Context {
     pub member: Person,
     pub leader: Person,
     pub providers: Vec<Provider>,
+    /// Explicit responsibility only, never an authorization to read or execute.
+    pub manager_selection: Option<String>,
     pub environment: String,
     pub expires_ms: i64,
     pub digest: String,
@@ -391,6 +393,8 @@ fn checked(
     let (child, member, leader, step) = recipient(db, target, &authors)?;
     let (record, live) = verifier_record.ok_or_else(missing)?;
     let decision = manager(db, &record, &live, &leader, &member)?;
+    let manager_selection =
+        personal::manager_queue::verification::selected(db, id, latest, check_index, check)?;
     let mut providers = Vec::with_capacity(sources.len());
     let mut environments = BTreeSet::new();
     // The role check covers the present. Bound the whole comparison by
@@ -463,6 +467,7 @@ fn checked(
         member,
         leader,
         providers,
+        manager_selection,
         environment,
         expires_ms,
         digest,
