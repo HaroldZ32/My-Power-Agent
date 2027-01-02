@@ -110,13 +110,6 @@ fn exists(db: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
-pub(super) fn pending(db: &Connection, name: &str) -> Result<bool> {
-    Ok(exists(db)?
-        && db
-            .prepare("SELECT 1 FROM temp.next_claim_preferences WHERE project=?")?
-            .exists([name])?)
-}
-
 fn expired(plan: &Value) -> bool {
     plan.get("expires_ms")
         .is_some_and(|v| v.as_i64().is_none_or(|t| t <= now_ms()))
@@ -144,21 +137,40 @@ pub(in crate::store::work) struct Shift {
     pub(super) delegation: Option<String>,
 }
 
-// Only the winner of ordinary project/meeting arbitration can consume a
-// slot. Report retirement separately so the original head's Git probe can
-// commit the retirement, while an alternate's probe keeps the slot intact.
-pub(in crate::store::work) fn take(
+pub(super) fn suggestion(
+    db: &Connection,
+    problem: &str,
+    proposal: &str,
+    choice: &str,
+) -> Result<Option<Value>> {
+    Ok(load(db, problem)?.filter(|body| {
+        let plan = &body["result"];
+        plan["status"] == "suggestion"
+            && plan["choice"] == choice
+            && plan["proposal_id"] == proposal
+    }))
+}
+
+fn clear(tx: &Transaction<'_>, project: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM temp.next_claim_preferences WHERE project=?",
+        [project],
+    )?;
+    Ok(())
+}
+
+// Both heads must pass the same checks. Inspecting the runner-up can
+// retire a stale slot, but only its own ordinary turn can use a live one.
+pub(in crate::store::work) fn inspect(
     tx: &Transaction<'_>,
-    p: &ProjectRecord,
-    b: &Board,
-    index: usize,
+    (p, b, index): &Selection,
 ) -> Result<(Option<Shift>, bool)> {
     if !exists(tx)? {
         return Ok((None, false));
     }
     let Some((problem, proposal)) = tx
         .query_row(
-            "DELETE FROM temp.next_claim_preferences WHERE project=? RETURNING problem,proposal",
+            "SELECT problem,proposal FROM temp.next_claim_preferences WHERE project=?",
             [&p.name],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
         )
@@ -166,17 +178,11 @@ pub(in crate::store::work) fn take(
     else {
         return Ok((None, false));
     };
-    let Some(mut body) = load(tx, &problem)? else {
+    let Some(mut body) = suggestion(tx, &problem, &proposal, "move_once")? else {
+        clear(tx, &p.name)?;
         return Ok((None, true));
     };
-    let plan = &body["result"];
-    if plan["status"] != "suggestion"
-        || plan["choice"] != "move_once"
-        || plan["proposal_id"] != proposal
-    {
-        return Ok((None, true));
-    }
-    match recheck(tx, p, b, index, &problem, &body) {
+    match recheck(tx, p, b, *index, &problem, &body) {
         Ok(Some(index)) => Ok((
             Some(Shift {
                 index,
@@ -189,6 +195,7 @@ pub(in crate::store::work) fn take(
         )),
         Err(e @ Error::Storage(_)) => Err(e),
         Ok(None) | Err(_) => {
+            clear(tx, &p.name)?;
             body["result"] =
                 json!({"status":"stale","changed":["next_claim"],"next":"user_or_leader"});
             save(tx, &problem, &body)?;
@@ -249,6 +256,11 @@ impl Shift {
         tx: &Transaction<'_>,
         reason: &str,
     ) -> Result<()> {
+        if self.delegation.is_some() {
+            priority::clear(tx, &self.problem)?;
+        } else {
+            clear(tx, field(&self.body["result"]["candidate"], "project")?)?;
+        }
         self.body["result"] = json!({"status":"stale","changed":[reason],"next":"user_or_leader"});
         save(tx, &self.problem, &self.body)
     }
@@ -269,6 +281,7 @@ impl Shift {
             }
             plan["mode"] = json!("automatic_cross_once");
         } else {
+            clear(tx, field(&plan["candidate"], "project")?)?;
             plan["mode"] = json!("automatic_once");
         }
         plan["status"] = json!("applied");

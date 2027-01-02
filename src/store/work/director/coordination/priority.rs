@@ -222,6 +222,14 @@ fn recheck(
             == body["source"])
 }
 
+pub(super) fn clear(tx: &Transaction<'_>, problem: &str) -> Result<()> {
+    tx.execute(
+        "DELETE FROM temp.claim_preferences WHERE problem=?",
+        [problem],
+    )?;
+    Ok(())
+}
+
 // Only called after global arbitration has found exactly two ordinary
 // heads and no meeting. Both are already in the replay's original heads.
 pub(in crate::store::work) fn take(
@@ -230,7 +238,7 @@ pub(in crate::store::work) fn take(
     second: &Selection,
 ) -> Result<(Option<once::Shift>, bool)> {
     let owner = &first.1.orders[first.2].owner;
-    if *owner != second.1.orders[second.2].owner || once::pending(tx, &second.0.name)? {
+    if *owner != second.1.orders[second.2].owner {
         return Ok((None, false));
     }
     let Some((id, scope, problem, proposal)) = tx
@@ -253,23 +261,18 @@ pub(in crate::store::work) fn take(
     else {
         return Ok((None, false));
     };
-    // Rolled back on an alternate's Git probe or failed claim. A stale
-    // preference is retired even if the normal head needs its own probe.
-    tx.execute(
-        "DELETE FROM temp.claim_preferences WHERE problem=?",
-        [&problem],
-    )?;
-    let Some(mut body) = load(tx, &problem)? else {
+    let (pending, retired) = once::inspect(tx, second)?;
+    if pending.is_some() {
+        return Ok((None, false));
+    }
+    // A Git probe may commit retirement of either project's stale move.
+    // Leave the live preference bound until consuming the grant cascades.
+    let Some(mut body) = once::suggestion(tx, &problem, &proposal, "cross_once")? else {
+        clear(tx, &problem)?;
         return Ok((None, true));
     };
-    let plan = &body["result"];
-    if plan["status"] != "suggestion"
-        || plan["choice"] != "cross_once"
-        || plan["proposal_id"] != proposal
-    {
-        return Ok((None, true));
-    }
     if optional(recheck(tx, first, second, &problem, &scope, &body))? != Some(true) {
+        clear(tx, &problem)?;
         body["result"] = stale("cross_once");
         save(tx, &problem, &body)?;
         return Ok((None, true));
@@ -282,6 +285,6 @@ pub(in crate::store::work) fn take(
             body,
             delegation: Some(id),
         }),
-        false,
+        retired,
     ))
 }

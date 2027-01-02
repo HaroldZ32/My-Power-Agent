@@ -335,6 +335,8 @@ fn change_label(code: &str) -> &str {
         "people" => tr("people or workload", "人员或负载"),
         "mandates" => tr("authority or staffing pool", "职责范围或补员候选池"),
         "candidate" => tr("alternative", "候选工单"),
+        "cross_once" => tr("one-time project order", "跨项目单次调序"),
+        "revoked" => tr("delegation revoked", "调序委托已撤销"),
         "expired" => tr("expired", "提案过期"),
         "demand" => tr("competing work", "争用状态"),
         _ => tr("work state", "工作状态"),

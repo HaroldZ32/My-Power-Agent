@@ -149,14 +149,18 @@ pub(in crate::store::work::director::coordination) fn handle(
         }
         "coordination.priority.list" => {
             fields(r, &[])?;
-            let mut st = tx.prepare("SELECT id FROM temp.claim_permissions ORDER BY owner")?;
-            let ids = st
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            let rows = ids
-                .iter()
-                .map(|id| show(tx, m, id))
-                .collect::<Result<Vec<_>>>()?;
+            let mut st =
+                tx.prepare("SELECT id,active FROM temp.claim_permissions ORDER BY owner")?;
+            let mut rows = Vec::new();
+            let mut entries = st.query([])?;
+            while let Some(row) = entries.next()? {
+                let review = show(tx, m, &row.get::<_, String>(0)?)?;
+                // Keep confirmed grants revocable even after expiry. An
+                // abandoned preview is useful only while still confirmable.
+                if row.get::<_, bool>(1)? || review["status"] == "preview" {
+                    rows.push(review);
+                }
+            }
             let until = m["policy"]["expires_ms"].as_i64().unwrap_or(i64::MAX);
             json!({"items":rows,"offer_until_ms":until.min(now_ms().saturating_add(15 * 60_000))})
         }

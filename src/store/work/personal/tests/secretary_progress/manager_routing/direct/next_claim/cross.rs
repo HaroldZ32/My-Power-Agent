@@ -194,6 +194,44 @@ fn cross_once_is_local_opt_in_and_does_not_upgrade_other_mandates() {
 }
 
 #[test]
+fn cross_once_only_lists_confirmable_previews_and_keeps_old_grants_revocable() {
+    test_clock::at(1_800_000_000_000, || {
+        for expired in [false, true] {
+            let (mut s, mut req) = pair(2);
+            let preview = local(&mut s, &req);
+            assert_eq!(permissions(&mut s), json!([preview]));
+            let invalidate = |s: &mut Store| {
+                if expired {
+                    test_clock::advance(std::time::Duration::from_secs(30));
+                } else {
+                    s.db.execute(
+                        "UPDATE secretary_service SET version=version+1 WHERE slot=1",
+                        [],
+                    )
+                    .unwrap();
+                }
+            };
+            invalidate(&mut s);
+            assert_eq!(permissions(&mut s), json!([]));
+            assert!(s.director(&confirm(&preview), None, None).is_err());
+            req["expires_ms"] = json!(now_ms() + 15_000);
+            let active = grant(&mut s, &req);
+            assert_eq!(local(&mut s, &preview["revoke"])["status"], "inactive");
+            assert_eq!(permissions(&mut s), json!([active]));
+            invalidate(&mut s);
+            let listed = permissions(&mut s);
+            assert_eq!(listed[0]["review_id"], active["review_id"]);
+            assert_eq!(
+                listed[0]["status"],
+                if expired { "expired" } else { "stale" }
+            );
+            assert_eq!(local(&mut s, &active["revoke"])["status"], "revoked");
+            assert_eq!(permissions(&mut s), json!([]));
+        }
+    });
+}
+
+#[test]
 fn cross_once_revocation_invalidates_in_flight_and_already_staged_replies() {
     for in_flight in [true, false] {
         let (mut s, req) = pair(2);
@@ -278,41 +316,85 @@ fn cross_once_ignores_an_uninstalled_alternative_at_review_and_claim() {
 
 #[test]
 fn cross_once_respects_a_pending_move_once_on_the_other_project() {
-    for pending in [false, true] {
+    let (mut s, req) = pair(2);
+    s.move_once = true;
+    competing_goals(&mut s, &["delta", "omega"], true);
+    change(&mut s, "omega", json!({"action":"priority","priority":3}));
+    let active = grant(&mut s, &req);
+    let r = review_request(&mut s);
+    let t = reserve(&mut s, &r, &["pi", "codex"]);
+    assert_eq!(
+        t["input"]["conflict"]["options"]["cross_once"]["protocol"],
+        1
+    );
+    let hint = submit(&mut s, &r, &t, "move_once").unwrap();
+    assert_eq!(hint["candidate"]["project"], "delta");
+    // The current conflict has one review, even with both choices offered.
+    assert_eq!(reserve(&mut s, &r, &["pi", "codex"]), read(&mut s, &r));
+    let probe = schedule(&mut s, None).unwrap()["probe_git"].clone();
+    assert_eq!(probe["project"], "omega");
+    assert_eq!(read(&mut s, &r)["status"], "suggestion");
+    assert_eq!(schedule(&mut s, Some(&probe)).unwrap()["project"], "omega");
+    assert_eq!(permissions(&mut s), json!([active]));
+    assert_eq!(read(&mut s, &r)["status"], "suggestion");
+}
+
+#[test]
+fn cross_once_retires_stale_moves_on_either_head_without_spending_the_probe() {
+    for (ordinary, chosen, hold) in [
+        ("omega", "delta", true),
+        ("omega", "delta", false),
+        ("delta", "omega", true),
+    ] {
         let (mut s, req) = pair(2);
         s.move_once = true;
         competing_goals(&mut s, &["delta", "omega"], true);
-        let active = grant(&mut s, &req);
-        if pending {
-            let first = review_request(&mut s);
-            let ticket = reserve(&mut s, &first, &["pi", "codex"]);
-            let hint = submit(&mut s, &first, &ticket, "move_once").unwrap();
-            assert_eq!(hint["candidate"]["project"], "delta");
-            assert_eq!(
-                schedule(&mut s, None).unwrap()["probe_git"]["owner"],
-                "8382"
+        let first = review_request(&mut s);
+        let ticket = reserve(&mut s, &first, &["pi", "codex"]);
+        let hint = submit(&mut s, &first, &ticket, "move_once").unwrap();
+        assert_eq!(hint["candidate"]["project"], "delta");
+        assert_eq!(
+            schedule(&mut s, None).unwrap()["probe_git"]["owner"],
+            "8382"
+        );
+        if hold {
+            change(
+                &mut s,
+                "delta",
+                json!({"action":"hold","id":hint["candidate"]["order"]}),
             );
         }
-        // A new conflict now favors omega. A cross-project recommendation
-        // cannot jump delta ahead while its own preference awaits arbitration.
-        change(&mut s, "omega", json!({"action":"priority","priority":3}));
+        // Priority is part of the reviewed demand. Even without a hold,
+        // the previous recommendation no longer covers the new conflict.
+        change(&mut s, ordinary, json!({"action":"priority","priority":3}));
+        let active = grant(&mut s, &req);
         let r = review_request(&mut s);
+        assert_ne!(r["problem"], first["problem"]);
         let t = reserve(&mut s, &r, &["pi", "codex"]);
-        assert_eq!(
-            prefer_project(&mut s, &r, &t, "delta")["next"],
-            "next_claim"
-        );
+        let advice = prefer_project(&mut s, &r, &t, chosen);
+        assert_eq!(advice["next"], "next_claim");
         let probe = schedule(&mut s, None).unwrap()["probe_git"].clone();
-        let expected = if pending { "omega" } else { "delta" };
-        assert_eq!(probe["project"], expected);
-        assert_eq!(schedule(&mut s, Some(&probe)).unwrap()["project"], expected);
-        if pending {
-            assert_eq!(permissions(&mut s), json!([active]));
-            assert_ne!(read(&mut s, &r)["status"], "applied");
-        } else {
-            assert_eq!(permissions(&mut s), json!([]));
-            assert_eq!(read(&mut s, &r)["mode"], "automatic_cross_once");
-        }
+        assert_eq!(probe["project"], chosen);
+        assert_eq!(probe["owner"], "8381");
+        assert_eq!(read(&mut s, &first)["status"], "stale");
+        assert_eq!(
+            count(&s.db, "SELECT count(*) FROM temp.next_claim_preferences"),
+            0
+        );
+        assert_eq!(permissions(&mut s), json!([active]));
+        assert_eq!(read(&mut s, &r)["next"], "next_claim");
+        let work = schedule(&mut s, Some(&probe)).unwrap();
+        assert_eq!(work["project"], chosen);
+        assert_eq!(work["order_id"], advice["candidate"]["preferred"]["order"]);
+        assert_eq!(permissions(&mut s), json!([]));
+        let receipt = read(&mut s, &r);
+        assert_eq!(receipt["mode"], "automatic_cross_once");
+        let page = local(&mut s, &json!({"action":"coordination.replay"}));
+        let turn = &page["turns"][0];
+        assert_eq!(turn["attempt"], receipt["attempt"]);
+        assert_eq!(turn["heads"][0]["project"], ordinary);
+        assert_eq!(turn["actual"], turn["heads"][1]["key"]);
+        assert!(turn.get("move_once").is_none());
     }
 }
 

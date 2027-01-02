@@ -2664,7 +2664,7 @@ impl Store {
         // Preserve the project and meeting arbitration above. A manager
         // preference can replace just this project's head for one claim.
         let (mut shift, mut retired) = if self.move_once {
-            director::coordination::once::take(&tx, &selection.0, &selection.1, selection.2)?
+            director::coordination::once::inspect(&tx, &selection)?
         } else {
             (None, false)
         };
@@ -2672,10 +2672,13 @@ impl Store {
             let (p, b, _) = &selection;
             frame.move_once(&tx, &s.uid, p, b, &b.orders[s.index], best);
         }
-        if pair && shift.is_none() && !retired {
+        if pair && shift.is_none() {
             if let Some(other) = alternate {
-                (shift, retired) = director::coordination::priority::take(&tx, &selection, &other)?;
-                if shift.is_some() {
+                let (cross, stale) =
+                    director::coordination::priority::take(&tx, &selection, &other)?;
+                retired |= stale;
+                if cross.is_some() {
+                    shift = cross;
                     selection = other;
                 }
             }
@@ -2765,8 +2768,8 @@ impl Store {
                 .and_then(|s| s.git_input)
                 .filter(|v| v["target"] == target)
             else {
-                // A transient disqualification must survive probing the
-                // original head. Keep an eligible alternative for its probe.
+                // A transient disqualification must survive the probe.
+                // Valid preferences stay armed until the actual claim.
                 if retired {
                     tx.commit()?;
                 }
