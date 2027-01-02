@@ -217,7 +217,8 @@ class Usage(unittest.TestCase):
         for start, end, at, order, status, mode in [
                 (20, 28, 25, "o2", "completed", None), (30, None, 30, "o2", "accepted", "submit_once"),
                 (40, 49, 42, "o2", "failed", "submit_once"), (50, 59, 60, "o2", "completed", None),
-                (60, 61, 60, "o2", "completed", "private"), (70, 69, 70, "o1", "completed", "submit_once")]:
+                (60, 61, 60, "o2", "completed", "private"), (70, 69, 70, "o1", "completed", "submit_once"),
+                (80, 87, 82, "o2", "completed", "submit_once")]:
             run = f"private-{start}"
             db.execute("INSERT INTO work_runs VALUES(?,'o2',?,?,'w')", (run, start, end))
             receipt = dict(run=run, order_id=order, created_ms=at,
@@ -226,6 +227,7 @@ class Usage(unittest.TestCase):
                 receipt["submission_mode"] = mode
             db.execute("INSERT INTO work_interactions VALUES(?,'confirm',?,?)",
                        (run, json.dumps(receipt), at))
+        db.execute("INSERT INTO work_interactions SELECT * FROM work_interactions WHERE run='private-80'")
         db.commit()
         runs = sample(self.lab)["runs"]
         self.assertNotIn("private", json.dumps(runs))
@@ -237,64 +239,137 @@ class Usage(unittest.TestCase):
             ("submit_once", "failed", 9, 2, 7),
             ("confirm", "completed", 9, None, None),
             (None, "invalid", 1, None, None),
-            (None, "invalid", None, None, None)])
+            (None, "invalid", None, None, None),
+            (None, "invalid", 7, None, None)])
 
-    def test_review_path_uses_the_exact_inputs_and_successful_finish(self):
+    def stage_fixture(self):
         db = sqlite3.connect(self.observation_fixture())
         self.addCleanup(db.close)
         db.executescript("""
             ALTER TABLE work_runs ADD COLUMN project;
+            ALTER TABLE work_runs ADD COLUMN result;
             ALTER TABLE work_log ADD COLUMN project;
             ALTER TABLE work_log ADD COLUMN request_id;
             ALTER TABLE work_log ADD COLUMN response;
+            CREATE TABLE project_instances(project,uid);
+            INSERT INTO project_instances VALUES ('p','u'),('q','u2');
             CREATE TABLE snapshot_compositions(uid,id,plan,detail,output);
             INSERT INTO snapshot_compositions VALUES ('u','c',
-              '{"target":"o1","leader":"l","verifier":"w","members":[{"order_id":"o2","run":"m"}]}',
+              '{"target":"o1","leader":"l","verifier":"w","members":[{"order_id":"o2","owner":"w","run":"m"}]}',
               '{"check_id":"o3"}','snapshot');
+            -- Even colliding composition ids cannot move a verification between instances.
+            INSERT INTO snapshot_compositions SELECT 'u2',id,plan,detail,output FROM snapshot_compositions;
+            INSERT INTO snapshot_compositions
+              SELECT uid,'other',json_set(plan,'$.members[0].run','m2'),detail,output
+              FROM snapshot_compositions WHERE uid='u';
         """)
+        expected = {"original": (None, None)}
 
-        def record(start, run, order, claim, request=None, state="SUBMITTED"):
+        def record(run, order, claim, request=None, *, stage=None, path=None, project="p", uid="u",
+                   state="SUBMITTED", result=None, ended=True, error=None, copies=1, logged=7):
+            start = 10 + len(expected) * 10
+            expected[run] = (stage, path)
             owner = "l" if order == "o1" else "w"
-            db.execute("INSERT INTO work_runs VALUES(?,?,?,?,?,'p')",
-                       (run, order, start, start + 7, owner))
-            claim = dict(instance="u", input="snapshot", **claim)
+            db.execute("INSERT INTO work_runs VALUES(?,?,?,?,?,?,?)",
+                       (run, order, start, start + 7 if ended else None, owner, project, json.dumps(result)))
+            claim = {"instance": uid, "input": "snapshot", **claim}
             db.execute("INSERT INTO run_environments VALUES(?,?,'{}')", (run, json.dumps(claim)))
             if request:
-                db.execute("INSERT INTO work_log VALUES(?,?,?,?, 'p',?,?)",
-                           (start, owner, json.dumps(request), start + 7, "internal:finish-" + run,
-                            json.dumps(dict(id=order, state=state))))
+                response = dict(id=order, state=state)
+                if error:
+                    response["error"] = error
+                for index in range(copies):
+                    db.execute("INSERT INTO work_log VALUES(?,?,?,?,?,?,?)",
+                               (start + index, owner, json.dumps(request), start + logged, project,
+                                "internal:finish-" + run, json.dumps(response)))
 
-        record(20, "plan", "o1", dict(reviews={}),
-               dict(action="wait", actions=[dict(action="create")],
-                    single_review=dict(checks="private", verifier="w")), "WAITING")
-        record(30, "m", "o2", dict(write_paths=["private"]))
-        record(40, "integrate", "o1", dict(reviews={}), dict(action="wait", integrate={}), "WAITING")
-        record(50, "v", "o3", {})
-        actions = [dict(action="accept", id=order, review_ref="private-" + order)
-                   for order in ("o2", "o3")]
-        submit = dict(action="submit", actions=actions, integration_id="c")
-        inputs = dict(reviews=dict(o2=dict(run="m", state="ACCEPTED"),
-                                   o3=dict(run="v", state="SUBMITTED")))
-        record(60, "standard", "o1", inputs, dict(submit, actions=actions[1:]))
-        inputs["reviews"]["o2"]["state"] = "SUBMITTED"
-        record(70, "joint", "o1", inputs, submit)
-        record(80, "failed", "o1", inputs, submit, "FAILED")
-        record(90, "duplicate", "o1", inputs, dict(submit, actions=[actions[0]] * 2))
-        copied = [actions[0], dict(actions[1], review_ref=actions[0]["review_ref"])]
-        record(100, "copied", "o1", inputs, dict(submit, actions=copied))
-        inputs["reviews"]["o3"]["run"] = "other"
-        record(110, "unbound", "o1", inputs, submit)
-        inputs["reviews"]["o3"]["run"] = "v"
-        inputs["reviews"]["o2"]["run"] = "old"
-        record(120, "stale", "o1", inputs, submit)
-        db.commit()
-        runs = sample(self.lab)["runs"]
-        self.assertNotIn("private", json.dumps(runs))
-        self.assertEqual([(r["stage"], r["review_path"]) for r in runs], [
-            (None, None), ("leader_plan", "requested"), ("member_implement", None),
-            ("leader_integrate", None), ("member_verify", None),
-            ("leader_submit", "standard"), ("leader_submit", "single_review"),
-        ] + [("leader_submit", None)] * 5)
+        def verify():
+            db.commit()
+            runs = sample(self.lab)["runs"]
+            self.assertNotIn("private", json.dumps(runs))
+            self.assertNotIn("a" * 32, json.dumps(runs))
+            self.assertEqual(len(runs), len(expected))
+            for (run, pair), row in zip(expected.items(), runs):
+                with self.subTest(run=run):
+                    self.assertEqual((row["stage"], row["review_path"]), pair)
+
+        return record, verify
+
+    def test_requested_requires_a_successful_unambiguous_planning_finish(self):
+        record, verify = self.stage_fixture()
+        claim = dict(reviews={})
+        plan = dict(action="wait", actions=[dict(action="create", owner="w", write_paths=["private"])],
+                    single_review=dict(checks="private", verifier="w"))
+
+        def wait(run, request=plan, stage="leader_plan", state="WAITING", **options):
+            record(run, "o1", claim, request, stage=stage, state=state, **options)
+
+        wait("plan", path="requested")
+        wait("failed", state="FAILED")
+        wait("error", error="private")
+        wait("unfinished", ended=False)
+        wait("no-create", dict(plan, actions=[]), stage=None)
+        wait("integrate", dict(plan, integrate={}), stage="leader_integrate")
+        wait("empty", dict(plan, single_review={}))
+        wait("wrong-verifier", dict(plan, single_review=dict(checks="private", verifier="l")))
+        wait("duplicate", copies=2, stage=None)
+        wait("before-start", logged=-1, stage=None)
+        wait("recreated", uid="retired", stage=None)
+        verify()
+
+    def test_review_path_uses_the_exact_inputs_and_successful_finish(self):
+        record, verify = self.stage_fixture()
+        record("m", "o2", dict(write_paths=["private"], input="base"), stage="member_implement")
+        record("v", "o3", dict(order_version=2), stage="member_verify",
+               result=dict(action="submit", snapshot_id="verified", passed=True))
+        record("m2", "o2", dict(write_paths=["private"]), project="q", uid="u2", stage="member_implement")
+        record("v2", "o3", {}, project="q", uid="u2", stage="member_verify")
+        record("old", "o3", {}, uid="retired")
+        record("meeting", "o3", dict(meeting={}))
+        record("root", "o3", dict(reviews={}))
+        member = dict(action="accept", id="o2", review_ref="a" * 32)
+        check = dict(action="accept", id="o3", review_ref="b" * 32)
+        implicit = dict(action="accept", id="o3")
+        seen = dict(owner="w", version=3, snapshot_id="verified", commit=None)
+
+        def submit(run, actions, *, joint=False, delivery=None, composition="c", implementation="m",
+                   verification="v", stage="leader_submit", refs=None, **options):
+            m = dict(run=implementation, state="SUBMITTED" if joint else "ACCEPTED")
+            v = dict(run=verification, state="SUBMITTED", **(delivery or {}))
+            claim = dict(reviews=dict(o2=m, o3=v))
+            request = dict(action="submit", actions=actions, integration_id=composition)
+            if refs is not None:
+                request["review_refs"] = refs
+            record(run, "o1", claim, request, stage=stage, **options)
+
+        submit("standard", [check], path="standard")
+        submit("mapped", [implicit], refs={"o3": check["review_ref"]}, path="standard")
+        submit("wrong-mapping", [check], refs={"o3": member["review_ref"]})
+        submit("mapped-null", [implicit], refs={"o3": None}, delivery=seen)
+        submit("claim-bound", [implicit], delivery=seen, path="standard")
+        submit("changed", [implicit], delivery=dict(seen, version=4))
+        submit("missing", [implicit])
+        submit("explicit-null", [dict(implicit, review_ref=None)], delivery=seen)
+        submit("blank", [dict(implicit, review_ref=" ")])
+        submit("wrong", [member])
+        submit("extra", [check, member])
+        submit("absent", [])
+        submit("scalar", ["private"])
+        submit("other-member", [check], composition="other", implementation="m2")
+        for other in ("v2", "old", "meeting", "root", "unbound"):
+            submit("other-" + other, [check], verification=other)
+        both = [member, check]
+        submit("joint", both, joint=True, path="single_review")
+        submit("joint-mapped", [member, implicit], refs={"o3": check["review_ref"]}, joint=True)
+        submit("failed", both, joint=True, state="FAILED")
+        submit("duplicate", [member, member], joint=True)
+        submit("stale", both, joint=True, implementation="old")
+        submit("logged-twice", both, joint=True, copies=2, stage=None)
+        for index, ref in enumerate(["", " ", member["review_ref"], member["review_ref"] + " "]):
+            submit(f"bad-ref-{index}", [member, dict(check, review_ref=ref)], joint=True)
+        record("bad-review", "o1", dict(reviews=dict(o2="private", o3=dict(run="v", state="SUBMITTED"))),
+               dict(action="submit", actions=both, integration_id="c"), stage="leader_submit")
+        verify()
 
 
 if __name__ == "__main__":

@@ -33,12 +33,15 @@ def _confirmations(db):
     for run, mode, status, at in db.execute("""
             WITH entries AS (
                 SELECT i.run,r.order_id,i.created_ms,
-                       CASE WHEN json_valid(i.receipt) THEN i.receipt END AS receipt
+                       CASE WHEN typeof(i.receipt)='text' AND json_valid(i.receipt)
+                            THEN i.receipt END AS receipt
                 FROM work_interactions i JOIN work_runs r ON r.id=i.run WHERE i.kind='confirm')
             SELECT run,
                    CASE WHEN json_type(receipt,'$.submission_mode') IS NULL THEN 'confirm'
                         WHEN receipt->>'submission_mode'='submit_once' THEN 'submit_once' END,
-                   CASE WHEN receipt->>'run'=run AND receipt->>'order_id'=order_id
+                   CASE WHEN json_type(receipt,'$.run')='text' AND receipt->>'run'=run
+                          AND json_type(receipt,'$.order_id')='text' AND receipt->>'order_id'=order_id
+                          AND typeof(created_ms)='integer'
                           AND json_type(receipt,'$.created_ms')='integer'
                           AND receipt->>'created_ms'=created_ms
                           AND receipt->>'status' IN ('accepted','completed','failed')
@@ -52,61 +55,119 @@ def _confirmations(db):
 
 
 def _stages(db):
-    """Attribute snapshot work only from recorded claims, compositions and finish logs.
+    """Keep ambiguous evidence out of attribution, never out of the Run count.
 
-    Settlement clears the provisional single_review markers. A successful joint
-    review still has two submitted inputs at claim and two exact accept actions.
+    Settlement clears the provisional single_review markers. Count a request
+    separately from the two authenticated accepts in a successful submission.
     """
-    if not (_columns(db, "work_runs", "project")
+    if not (_columns(db, "work_runs", "project", "result")
+            and _columns(db, "project_instances", "project", "uid")
             and _columns(db, "work_log", "project", "request_id", "response")
             and _columns(db, "snapshot_compositions", "uid", "id", "plan", "detail", "output")):
         return {}
-    return {run: (stage, path) for run, stage, path in db.execute("""
-        WITH checks AS (
-          SELECT c.id AS composition,r.id AS run
-          FROM snapshot_compositions c JOIN work_runs r ON r.order_id=c.detail->>'check_id'
-            AND r.owner=c.plan->>'verifier'
-          JOIN run_environments e ON e.run=r.id AND c.uid=e.claim->>'instance'
-            AND c.output=e.claim->>'input')
-        SELECT r.id,
-          CASE WHEN json_type(e.claim,'$.reviews')='object' THEN
+    result = {}
+    for run, stage, path in db.execute("""
+        WITH scoped AS (
+          SELECT r.id AS run,r.project,i.uid,r.order_id,r.owner,r.started_ms,r.ended_ms,e.claim,
+                 CASE WHEN json_valid(r.result) THEN r.result END AS result
+          FROM work_runs r JOIN run_environments e ON e.run=r.id
+          JOIN project_instances i ON i.project=r.project AND i.uid=e.claim->>'instance'
+          WHERE json_type(e.claim,'$.input')='text' AND e.claim->>'meeting' IS NULL),
+        members AS (
+          SELECT * FROM scoped WHERE json_type(claim,'$.reviews') IS NULL),
+        checks AS (
+          SELECT c.id AS composition,m.*
+          FROM snapshot_compositions c JOIN members m ON m.uid=c.uid
+            AND m.order_id=c.detail->>'check_id' AND m.owner=c.plan->>'verifier'
+            AND m.claim->>'input'=c.output),
+        finishes AS (
+          SELECT project,actor,request_id,request,response,created_ms FROM work_log
+          WHERE request_id GLOB 'internal:finish-*'
+          GROUP BY project,actor,request_id HAVING count(*)=1),
+        leaders AS (
+          SELECT r.*,l.request,
+            CASE WHEN r.ended_ms>=r.started_ms AND l.response->>'error' IS NULL
+                 THEN l.response->>'state' END AS settled,
             CASE WHEN l.request->>'action'='submit' THEN 'leader_submit'
                  WHEN l.request->>'action'='wait' AND json_type(l.request,'$.integrate')='object'
                    THEN 'leader_integrate'
                  WHEN l.request->>'action'='wait' AND EXISTS (
                     SELECT 1 FROM json_each(l.request,'$.actions') a
-                    WHERE a.type='object' AND a.value->>'action'='create') THEN 'leader_plan'
-            END
-            WHEN EXISTS (SELECT 1 FROM checks WHERE run=r.id) THEN 'member_verify'
-            WHEN json_array_length(e.claim,'$.write_paths')>0 THEN 'member_implement'
-          END,
-          CASE WHEN l.request->>'action'='wait' AND json_type(e.claim,'$.reviews')='object'
+                    WHERE CASE WHEN a.type='object' THEN a.value->>'action'='create' END)
+                   THEN 'leader_plan'
+            END AS stage
+          FROM scoped r JOIN finishes l ON l.project=r.project AND l.actor=r.owner
+            AND l.request_id='internal:finish-'||r.run AND l.response->>'id'=r.order_id
+            AND l.created_ms>=r.started_ms AND (r.ended_ms IS NULL OR l.created_ms>=r.ended_ms)
+          WHERE json_type(r.claim,'$.reviews')='object'),
+        reviews AS (
+          SELECT l.run,r.key,CASE WHEN r.type='object' THEN r.value END AS value
+          FROM leaders l JOIN json_each(l.claim,'$.reviews') r WHERE l.stage='leader_submit'),
+        actions AS (
+          SELECT l.run,l.request->'review_refs' AS refs,CASE WHEN a.type='object' THEN a.value END AS action
+          FROM leaders l JOIN json_each(l.request,'$.actions') a
+          WHERE l.stage='leader_submit' AND l.settled='SUBMITTED'
+            AND coalesce(json_type(l.request,'$.review_refs'),'object')='object'),
+        supplied AS (
+          SELECT a.run,a.action->>'id' AS child,json_type(a.action,'$.review_ref')='text' AS direct,
+                 coalesce(a.action->>'review_ref',n.value) AS ref
+          FROM actions a LEFT JOIN json_each(a.refs) n ON n.key=a.action->>'id'
+          WHERE a.action->>'action'='accept' AND coalesce(json_type(a.action,'$.review_ref'),'text')='text'
+            AND coalesce(n.type,'text')='text' AND coalesce(a.action->>'review_ref'=n.value,1)),
+        accepts AS (
+          -- inspection::validate authenticates supplied references at finish.
+          SELECT * FROM supplied WHERE ref IS NULL OR (length(ref)=32 AND ref NOT GLOB '*[^0-9a-f]*')),
+        submissions AS (
+          SELECT l.run,
+            CASE WHEN m.value->>'state'='SUBMITTED' AND json_array_length(l.request,'$.actions')=2
+                      AND ma.direct AND va.direct AND ma.ref<>va.ref THEN 'single_review'
+                 WHEN m.value->>'state'='ACCEPTED' AND json_array_length(l.request,'$.actions')=1
+                      AND (va.ref IS NOT NULL OR (
+                        -- validate_reviews also permits the exact delivery seen at claim.
+                        v.value->>'owner'=vr.owner AND json_type(v.value,'$.commit')='null'
+                        AND json_type(v.value,'$.version')='integer'
+                        AND json_type(vr.claim,'$.order_version')='integer'
+                        AND v.value->>'version'=(vr.claim->>'order_version')+1
+                        AND v.value->>'snapshot_id'=vr.result->>'snapshot_id'
+                        AND vr.result->>'action'='submit' AND json_type(vr.result,'$.passed')='true'
+                        AND vr.ended_ms BETWEEN vr.started_ms AND l.started_ms))
+                   THEN 'standard'
+            END AS path
+          FROM leaders l JOIN snapshot_compositions c ON c.uid=l.uid
+            AND c.id=l.request->>'integration_id' AND c.plan->>'target'=l.order_id
+            AND c.plan->>'leader'=l.owner AND c.output=l.claim->>'input'
+          JOIN reviews m ON m.run=l.run AND m.key=c.plan->>'$.members[0].order_id'
+          JOIN reviews v ON v.run=l.run AND v.key=c.detail->>'check_id'
+          JOIN members mr ON mr.project=l.project AND mr.uid=l.uid AND mr.order_id=m.key
+            AND mr.run=c.plan->>'$.members[0].run' AND mr.run=m.value->>'run'
+            AND mr.owner=c.plan->>'$.members[0].owner' AND json_array_length(mr.claim,'$.write_paths')>0
+          JOIN checks vr ON vr.project=l.project AND vr.uid=l.uid AND vr.composition=c.id
+            AND vr.run=v.value->>'run' AND vr.order_id=v.key
+          JOIN accepts va ON va.run=l.run AND va.child=v.key
+          LEFT JOIN accepts ma ON ma.run=l.run AND ma.child=m.key
+          WHERE json_array_length(c.plan,'$.members')=1 AND m.key<>v.key AND v.value->>'state'='SUBMITTED')
+        SELECT l.run,l.stage,
+          CASE WHEN l.stage='leader_plan' AND l.settled='WAITING'
+                 AND json_array_length(l.request,'$.actions')=1
                  AND json_type(l.request,'$.single_review')='object'
-                 THEN 'requested'
-               WHEN l.request->>'action'='submit' AND l.response->>'state'='SUBMITTED'
-                 AND l.response->>'error' IS NULL AND r.ended_ms IS NOT NULL
-                 AND json_array_length(c.plan,'$.members')=1
-                 AND m.value->>'run'=c.plan->>'$.members[0].run'
-                 AND v.value->>'state'='SUBMITTED'
-                 AND EXISTS (SELECT 1 FROM checks WHERE composition=c.id AND run=v.value->>'run') THEN
-            CASE WHEN m.value->>'state'='ACCEPTED' THEN 'standard'
-                 WHEN m.value->>'state'='SUBMITTED' AND json_array_length(l.request,'$.actions')=2
-                   AND (SELECT count(DISTINCT a.value->>'id')=2 AND count(DISTINCT a.value->>'review_ref')=2
-                        FROM json_each(l.request,'$.actions') a
-                        WHERE a.type='object' AND a.value->>'action'='accept'
-                          AND a.value->>'id' IN (m.key,v.key)
-                          AND json_type(a.value,'$.review_ref')='text') THEN 'single_review'
-            END
-          END
-        FROM work_runs r JOIN run_environments e ON e.run=r.id
-        LEFT JOIN work_log l ON l.project=r.project AND l.actor=r.owner
-          AND l.request_id='internal:finish-'||r.id AND l.response->>'id'=r.order_id
-        LEFT JOIN snapshot_compositions c ON c.uid=e.claim->>'instance'
-          AND c.id=l.request->>'integration_id' AND c.plan->>'target'=r.order_id
-          AND c.plan->>'leader'=r.owner AND c.output=e.claim->>'input'
-        LEFT JOIN json_each(e.claim,'$.reviews') m ON m.key=c.plan->>'$.members[0].order_id'
-        LEFT JOIN json_each(e.claim,'$.reviews') v ON v.key=c.detail->>'check_id'
-        WHERE e.claim->>'input' IS NOT NULL AND e.claim->>'meeting' IS NULL""")}
+                 AND (SELECT count(*) FROM json_each(l.request,'$.single_review'))=2
+                 AND l.request->>'$.single_review.verifier'=l.request->>'$.actions[0].owner'
+                 AND json_type(l.request,'$.single_review.verifier')='text'
+                 AND l.request->>'$.single_review.verifier'<>l.owner
+                 AND json_type(l.request,'$.single_review.checks')='text'
+                 AND trim(l.request->>'$.single_review.checks')<>''
+                 AND json_type(l.request,'$.integrate') IS NULL AND json_type(l.request,'$.options') IS NULL
+                 AND json_type(l.request,'$.continue') IS NULL AND json_type(l.request,'$.independent') IS NULL
+                 AND json_type(l.request,'$.actions[0].independent') IS NULL
+               THEN 'requested' ELSE s.path END
+        FROM leaders l LEFT JOIN submissions s ON s.run=l.run
+        UNION ALL
+        SELECT m.run,CASE WHEN EXISTS (SELECT 1 FROM checks c WHERE c.run=m.run
+                          AND c.project=m.project AND c.uid=m.uid) THEN 'member_verify'
+                          WHEN json_array_length(m.claim,'$.write_paths')>0 THEN 'member_implement' END,NULL
+        FROM members m"""):
+        result[run] = (None, None) if run in result else (stage, path)
+    return result
 
 
 def _run_rows(db):
