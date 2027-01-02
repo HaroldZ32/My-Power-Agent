@@ -240,6 +240,46 @@ pub(in crate::store::work) fn execute(
             snapshot,
         } => drift::inspect(db, &p, uid, &request, automatic, snapshot.as_deref()),
         Event::Inspect { request, plan } => inspect(db, &p, uid, &request, plan.as_ref(), None),
+        Event::CheckLocal {
+            reference,
+            observed,
+        } => {
+            let o = load(db, uid, field(&reference, "id")?)?;
+            if crate::storage::maintenance::blocked(db)?
+                || o["project"] != project
+                || o["state"] != "UNCERTAIN"
+                || !matches!(o["method"].as_str(), Some("directory" | "archive"))
+                || ["method", "operation_id", "serial", "attempt"]
+                    .iter()
+                    .any(|k| o[*k] != reference[*k])
+                || o["cancel_requested"] == true
+                || o["revoked"].is_string()
+                || !o["issued"]["seal"]["identity"].is_string()
+                || o["issued"]["seal"]["plan"] != o["authorization"]["plan"]
+                || db
+                    .prepare("SELECT 1 FROM project_pauses WHERE uid=?")?
+                    .exists([uid])?
+            {
+                return Ok(ControlOutcome::plain(Value::Null));
+            }
+            let b = Board::load(db, &p)?;
+            current(db, &p, &b, &o)?;
+            grant(db, &o)?;
+            match observed {
+                None => Ok(ControlOutcome::plain(o)),
+                // Second authorization check and receipt are one transaction.
+                Some(seal) => execute(
+                    db,
+                    project,
+                    uid,
+                    Event::Finish {
+                        order: o,
+                        report: Report::Confirmed(seal),
+                        reconciled: true,
+                    },
+                ),
+            }
+        }
         Event::Claim(r) => {
             let o = load(db, uid, field(&r, "id")?)?;
             if o["operation_id"] != r["operation_id"]
@@ -403,6 +443,45 @@ pub(in crate::store::work) fn execute(
             Ok(changed(project, o))
         }
     }
+}
+
+// Read one bounded page of opaque references. Never hand a destination
+// path or approval to a startup worker on the strength of this list.
+pub(in crate::store::work) fn local_receipts(
+    db: &Connection,
+    after: i64,
+    through: Option<i64>,
+) -> Result<ControlOutcome> {
+    if crate::storage::maintenance::blocked(db)? {
+        return Ok(ControlOutcome::plain(Value::Null));
+    }
+    let through = match through {
+        Some(last) => last,
+        None => db.query_row(
+            "SELECT coalesce(max(rowid),0) FROM delivery_orders",
+            [],
+            |r| r.get(0),
+        )?,
+    };
+    let mut stmt = db.prepare(
+        "SELECT d.rowid, i.project, d.uid, d.id, d.method, d.body->>'operation_id',
+                d.body->>'serial', d.body->>'attempt'
+         FROM delivery_orders d JOIN project_instances i USING(uid)
+         WHERE d.rowid>? AND d.rowid<=? AND d.state='UNCERTAIN'
+           AND d.method IN ('directory','archive')
+           AND CASE WHEN json_valid(d.body) THEN
+             json_type(d.body,'$.operation_id')='text' AND json_type(d.body,'$.serial')='integer'
+             AND json_type(d.body,'$.attempt')='integer' ELSE 0 END
+         ORDER BY d.rowid LIMIT 16",
+    )?;
+    let items = stmt.query_map(params![after,through], |r| Ok(json!({
+        "cursor":r.get::<_,i64>(0)?, "project":r.get::<_,String>(1)?, "uid":r.get::<_,String>(2)?,
+        "id":r.get::<_,String>(3)?, "method":r.get::<_,String>(4)?,
+        "operation_id":r.get::<_,String>(5)?, "serial":r.get::<_,i64>(6)?, "attempt":r.get::<_,i64>(7)?
+    })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ControlOutcome::plain(
+        json!({"through":through,"items":items}),
+    ))
 }
 
 pub(in crate::store::work) fn recover(db: &mut Connection) -> Result<()> {

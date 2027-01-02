@@ -197,18 +197,30 @@ fn lost_receipt_reconciles_only_matching_publications() {
     reject(&p, &request(&approved, "execute"));
     assert!(dest.is_file());
     let inode = std::os::unix::fs::MetadataExt::ino(&dest.metadata().unwrap());
+    p.write(json!({"action":"automatic","on":true}));
     daemon.stop();
     db.execute("DROP TRIGGER lose_receipt", []).unwrap();
-    let _daemon = p.start();
-    let current = p.work(request(&order, "get"));
-    assert!(matches!(
-        current["state"].as_str(),
-        Some("UNCERTAIN" | "SUCCEEDED")
-    ));
-    let done = p.work(request(&current, "reconcile"));
+    let mut daemon = p.start();
+    // No reconcile or execute request. The startup observer must recover
+    // the receipt itself without minting another execution attempt.
+    p.until(|_| p.work(request(&order, "get"))["state"] == "SUCCEEDED");
+    let done = p.work(request(&order, "get"));
     assert_eq!(done["state"], "SUCCEEDED", "{done}");
     assert_eq!(done["receipt"]["reconciled"], true);
+    assert_eq!(done["attempt"], 1);
     assert_eq!(done["operation_id"], order["operation_id"]);
+    daemon.stop();
+    let _daemon = p.start();
+    assert_eq!(p.work(request(&order, "reconcile")), done);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM delivery_events WHERE event='reconciled' AND id=?",
+            [order["id"].as_str().unwrap()],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
     assert_eq!(
         std::os::unix::fs::MetadataExt::ino(&dest.metadata().unwrap()),
         inode
@@ -217,6 +229,56 @@ fn lost_receipt_reconciles_only_matching_publications() {
         p.work(request(&approved, "execute"))["receipt"],
         done["receipt"]
     );
+}
+
+#[test]
+fn startup_observation_pages_past_revoked_and_changed_directories_without_republishing() {
+    let (p, mut daemon, v) = ready();
+    let db = p.db();
+    db.execute_batch(
+        "CREATE TRIGGER lose_batch BEFORE UPDATE ON delivery_orders
+         WHEN new.state='SUCCEEDED' BEGIN SELECT RAISE(ABORT,'receipt lost'); END;",
+    )
+    .unwrap();
+    let mut uncertain = Vec::new();
+    // The last row is the completion barrier for all earlier observations.
+    for index in 0..=16 {
+        let path = p.ws.root.join(format!("export-{index}"));
+        let o = create(&p, &v, "directory", &path);
+        let authorized = p.write(authorization(&p, &o));
+        reject(&p, &request(&authorized, "execute"));
+        assert!(path.is_dir());
+        let issued = p.work(request(&o, "get"));
+        assert_eq!(issued["state"], "ISSUED");
+        if index == 0 {
+            let revoked = p.write(request(&issued, "revoke"));
+            assert!(revoked["revoked"].is_string());
+        } else if index < 16 {
+            fs::write(path.join("added"), index.to_string()).unwrap();
+        }
+        uncertain.push(issued);
+    }
+    p.write(json!({"action":"automatic","on":true}));
+    daemon.stop();
+    db.execute("DROP TRIGGER lose_batch", []).unwrap();
+    let _daemon = p.start();
+    let last = uncertain.pop().unwrap();
+    p.until(|_| p.work(request(&last, "get"))["state"] == "SUCCEEDED");
+    let done = p.work(request(&last, "get"));
+    assert_eq!(done["attempt"], 1);
+    assert_eq!(done["receipt"]["reconciled"], true);
+    for (i, o) in uncertain.iter().enumerate() {
+        let current = p.work(request(o, "get"));
+        assert_eq!(current["state"], "UNCERTAIN");
+        assert_eq!(current["attempt"], 1);
+        assert!(current["receipt"].is_null());
+        if i > 0 {
+            assert_eq!(
+                fs::read_to_string(p.ws.root.join(format!("export-{i}/added"))).unwrap(),
+                i.to_string()
+            );
+        }
+    }
 }
 
 #[test]
@@ -318,6 +380,7 @@ fn retry_and_reconcile_never_take_ownership_of_an_unrelated_copy() {
     )
     .unwrap();
     reject(&p, &request(&approved, "execute"));
+    p.write(json!({"action":"automatic","on":true}));
     daemon.stop();
     db.execute("DROP TRIGGER lose_directory", []).unwrap();
     let saved = p.ws.root.join("previous");
