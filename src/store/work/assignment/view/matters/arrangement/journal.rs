@@ -1,6 +1,7 @@
 //! Local proposals are append-only. The index and receipt are never proof
 //! of access. Every read, including a replay, resolves all original members.
 use super::*;
+mod changes;
 
 const INVALID: &str = "invalid_arrangement";
 
@@ -158,17 +159,25 @@ impl Proposal {
             self.preview(req)
                 .map_err(|e| if saved.is_some() { unavailable(e) } else { e })?;
         let mut live = Vec::new();
-        let mut view = preview.resolve_with(db, audience, anchor, cache, |r| {
-            live.push(snapshot(db, r)?);
+        let mut view = preview.resolve_with(db, audience, anchor, cache, |matter| {
+            // Only the local projection of a verified root has a target.
+            // Do not attach a destination, order ID or action to a proposal.
+            live.push((
+                snapshot(db, &matter.record)?,
+                matter.item["target"]["order_version"].as_u64(),
+            ));
             Ok(())
         })?;
         let mut bindings = Vec::with_capacity(live.len());
-        for (i, (current, owner_state)) in live.into_iter().enumerate() {
+        for (i, ((current, owner_state), order_version)) in live.into_iter().enumerate() {
             let original = saved.map_or(&current, |values| &values[i]);
             if original.uid != current.uid {
                 return conflict("arrangement_unavailable");
             }
             let item = &mut view["members"][i];
+            if let Some(version) = order_version {
+                item["order_version"] = json!(version);
+            }
             item["deliverable"] = json!(self.deliverables[i]);
             item["owner"] = Value::Null;
             let status = match owner_state {
@@ -417,23 +426,28 @@ pub(in crate::store::work) fn request(
         }
         Err(err) => return Err(err),
     };
-    if let Some(digest) = new_digest {
-        if latest > 0 {
-            let (prior, frozen) = Proposal::read(tx, audience, id, latest)?;
-            if let Err(err) = project(&prior, Some(&frozen), &mut cache) {
-                if err.code() != "arrangement_unavailable"
-                    || !proposal.refreshes(&bindings, &prior, &frozen)
-                {
-                    return Err(err);
-                }
-            }
-        }
-        proposal.insert(tx, audience, req, revision, &digest, &bindings)?;
-    }
-    Ok(
-        json!({"state":"proposed","assignment_ref":id,"operation_id":req["operation_id"],
+    let mut result = json!({"state":"proposed","assignment_ref":id,"operation_id":req["operation_id"],
         "revision":req["revision"],"arrangement_revision":revision,"latest_revision":latest.max(revision),
         "purpose":proposal.purpose,"deadline_ms":proposal.deadline,"created_ms":proposal.created,
-        "members":view["members"],"joint_checks":view["joint_checks"]}),
-    )
+        "members":view["members"],"joint_checks":view["joint_checks"]});
+    if revision > 1 {
+        // Always compare with the immediate predecessor of the requested
+        // revision. Reads and request replays must reauthorize both sides.
+        let previous = revision - 1;
+        let (prior, frozen) = Proposal::read(tx, audience, id, previous)?;
+        result["changes"] = match project(&prior, Some(&frozen), &mut cache) {
+            Ok((old, _)) => changes::compare(previous, &prior, &old, &result),
+            Err(Error::Conflict(code)) if code == "arrangement_unavailable" => {
+                if new_digest.is_some() && !proposal.refreshes(&bindings, &prior, &frozen) {
+                    return conflict("arrangement_unavailable");
+                }
+                json!({"state":"restricted","previous_revision":previous})
+            }
+            Err(err) => return Err(err),
+        };
+    }
+    if let Some(digest) = new_digest {
+        proposal.insert(tx, audience, req, revision, &digest, &bindings)?;
+    }
+    Ok(result)
 }

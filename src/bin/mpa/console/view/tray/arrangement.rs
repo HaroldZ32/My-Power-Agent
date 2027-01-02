@@ -1,6 +1,7 @@
 //! A proposal is visible only on its anchor. Never turn its contents into
 //! an approval, a dispatch or a navigation target.
 use super::*;
+mod changes;
 
 fn owner(member: &Value) -> String {
     match text(&member["owner_status"]) {
@@ -38,11 +39,56 @@ fn progress(member: &Value) -> &'static str {
     }
 }
 
-fn position(members: &[Value], id: &Value) -> String {
-    members
+fn requirement(member: &Value) -> &'static str {
+    if member["required"] == true {
+        tr("Required", "必要")
+    } else {
+        tr("Optional", "可选")
+    }
+}
+
+fn versions(member: &Value) -> String {
+    let mut out = String::new();
+    if let Some(version) = member["revision"].as_u64() {
+        out.push_str(&format!("  ·  {} v{version}", tr("Brief", "交办")));
+    }
+    if let Some(version) = member["order_version"].as_u64() {
+        out.push_str(&format!(
+            "  ·  {} v{version}",
+            tr("Original order", "原根单")
+        ));
+    }
+    out
+}
+
+fn check_label(members: &[Value], changes: &Value, check: &Value) -> String {
+    let position = |id: &Value| {
+        if let Some(index) = members
+            .iter()
+            .position(|m| id.is_string() && m["assignment_ref"] == *id)
+        {
+            return (index + 1).to_string();
+        }
+        if changes["state"] == "compared" {
+            if let Some(old) = items(&changes["removed"])
+                .iter()
+                .find(|m| id.is_string() && m["assignment_ref"] == *id && m["position"].is_u64())
+            {
+                return format!("{} #{}", tr("Prior", "原"), old["position"]);
+            }
+        }
+        "—".into()
+    };
+    let group = items(&check["inputs"])
         .iter()
-        .position(|m| id.is_string() && m["assignment_ref"] == *id)
-        .map_or_else(|| "—".into(), |i| (i + 1).to_string())
+        .map(position)
+        .collect::<Vec<_>>()
+        .join(" + ");
+    format!(
+        "{group}  →  {} {}",
+        tr("Verifier item", "核验分项"),
+        position(&check["verifier_ref"])
+    )
 }
 
 pub(super) fn append(lines: &mut Vec<Line<'static>>, proposal: &Value) {
@@ -91,20 +137,26 @@ pub(super) fn append(lines: &mut Vec<Line<'static>>, proposal: &Value) {
             .fg(GOLD),
         );
     }
+    let changes = &proposal["changes"];
+    if changes["state"] == "compared"
+        && changes["before"]["deadline_ms"].is_i64()
+        && proposal["deadline_ms"].is_null()
+    {
+        lines.push(Line::from(tr("No deadline in this revision", "本版未设截止时间")).fg(GOLD));
+    }
+    changes::append(lines, members, changes);
     for (i, member) in members.iter().enumerate() {
-        let requirement = if member["required"] == true {
-            tr("Required", "必要")
-        } else {
-            tr("Optional", "可选")
-        };
         let progress = progress(member);
         lines.push(
             Line::from(format!(
-                "{}. {}  ·  {requirement}  ·  {} {}  ·  {progress}",
+                "{}. {}{}  ·  {}  ·  {} {}  ·  {progress}{}",
                 i + 1,
                 safe(&member["project"]),
+                changes::tag(changes, member),
+                requirement(member),
                 tr("Lead", "负责人"),
-                owner(member)
+                owner(member),
+                versions(member),
             ))
             .fg(INK),
         );
@@ -116,21 +168,17 @@ pub(super) fn append(lines: &mut Vec<Line<'static>>, proposal: &Value) {
             ))
             .fg(MUTED),
         );
+        changes::member(lines, changes, member);
     }
     for check in items(&proposal["joint_checks"]) {
-        let group = items(&check["inputs"])
-            .iter()
-            .map(|id| position(members, id))
-            .collect::<Vec<_>>()
-            .join(" + ");
+        let label =
+            if changes["state"] == "compared" && items(&changes["added_checks"]).contains(check) {
+                tr("Added joint check", "新增共同核验")
+            } else {
+                tr("Check together", "共同核验")
+            };
         lines.push(
-            Line::from(format!(
-                "{}  {group}  →  {} {}",
-                tr("Check together", "共同核验"),
-                tr("Verifier item", "核验分项"),
-                position(members, &check["verifier_ref"])
-            ))
-            .fg(ACCENT),
+            Line::from(format!("{label}  {}", check_label(members, changes, check))).fg(ACCENT),
         );
     }
 }

@@ -1,5 +1,6 @@
 //! Local structured requests against a disposable, isolated database.
 use super::*;
+mod changes;
 
 fn get(a: &Value) -> Value {
     json!({"action":"personal.arrangement.get","assignment_ref":a["assignment_ref"],
@@ -415,6 +416,10 @@ fn arrangement_journal_refreshes_an_explicitly_revised_anchor_without_rebinding_
     let result = invoke(&mut s, &next, true).unwrap();
     assert_eq!(result["arrangement_revision"], 2);
     assert_eq!(result["members"][0]["revision"], updated["revision"]);
+    assert_eq!(
+        result["changes"],
+        json!({"state":"restricted","previous_revision":1})
+    );
     assert_eq!(invoke(&mut s, &get(&updated), false).unwrap(), result);
     let mut history = get(&updated);
     history["arrangement_revision"] = json!(1);
@@ -454,6 +459,10 @@ fn arrangement_journal_never_silently_rebinds_a_member_or_a_sealed_slot() {
         .reverse();
     let saved = invoke(&mut s, &second, true).unwrap();
     assert_eq!(saved["members"][1]["revision"], 2);
+    assert_eq!(
+        saved["changes"],
+        json!({"state":"restricted","previous_revision":1})
+    );
     let mut history = get(&a);
     history["arrangement_revision"] = json!(1);
     assert_eq!(
