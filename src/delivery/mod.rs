@@ -34,6 +34,10 @@ pub(crate) enum Event {
         plan: Option<Value>,
     },
     Claim(Value),
+    CheckLocal {
+        reference: Value,
+        observed: Option<Value>,
+    },
     Fence {
         order: Value,
         seal: Option<Value>,
@@ -347,6 +351,41 @@ impl ControlPlaneHandle {
             }
             _ => Err(Error::Invalid("invalid_delivery_request".into())),
         }
+    }
+
+    // This path cannot prepare, issue, overwrite, or contact a remote.
+    // Only the original seal can turn an uncertain publication into a
+    // receipt. Finish rechecks the attempt and matches the entire seal.
+    pub(crate) async fn check_local_delivery(&self, reference: &Value) -> Result<()> {
+        let project = field(reference, "project")?;
+        let uid = field(reference, "uid")?;
+        let _reader = self.snapshot_lock.read().await;
+        let protected = self.delivery_roots(reference).await?;
+        let scratch = self.orchestrator().paths.data_root.join("snapshots");
+        let order = self
+            .delivery_event(
+                project,
+                uid,
+                Event::CheckLocal {
+                    reference: reference.clone(),
+                    observed: None,
+                },
+            )
+            .await?;
+        if !matches!(order["method"].as_str(), Some("directory" | "archive")) {
+            return Ok(());
+        }
+        let seal = blocking(move || local::observe(&order, &scratch, &protected)).await?;
+        self.delivery_event(
+            project,
+            uid,
+            Event::CheckLocal {
+                reference: reference.clone(),
+                observed: Some(seal),
+            },
+        )
+        .await?;
+        Ok(())
     }
 
     pub(crate) async fn dispatch_delivery(&self, o: &Value) -> Result<Value> {
