@@ -105,11 +105,15 @@ fn check_parents(db: &Connection, snap: &Snapshot) -> Result<()> {
     Ok(())
 }
 
-fn publish(db: &Connection, uid: &str, id: &str) -> Result<Value> {
+pub(super) fn publish(db: &Connection, uid: &str, id: &str, draft: bool) -> Result<Value> {
     let intent:String=db.query_row("SELECT intent FROM snapshot_operations WHERE uid=? AND id=? AND state IN ('writing','quarantined')",
         params![uid,id],|r|r.get(0))?;
     let snap: Snapshot = decode(intent)?;
-    if snap.uid != uid || snap.id != id || snap.format != FORMAT {
+    if snap.uid != uid
+        || snap.id != id
+        || snap.format != FORMAT
+        || (snap.purpose == "checkpoint") != draft
+    {
         return conflict("snapshot_mismatch");
     }
     check_parents(db, &snap)?;
@@ -322,6 +326,9 @@ impl Store {
                 if snapshot.uid != uid || snapshot.format != FORMAT {
                     return invalid("snapshot_mismatch");
                 }
+                if snapshot.purpose == "checkpoint" {
+                    checkpoint::validate(&tx, &snapshot)?;
+                }
                 check_parents(&tx, &snapshot)?;
                 snapshot.id = mint_random_hex(16)?;
                 snapshot.created_ms = now_ms();
@@ -338,7 +345,7 @@ impl Store {
                 )?;
                 json!(snapshot)
             }
-            Op::Publish(id) => publish(&tx, &uid, &id)?,
+            Op::Publish(id) => publish(&tx, &uid, &id, false)?,
             Op::Quarantine(id) => {
                 tx.execute("UPDATE snapshot_operations SET state='quarantined',updated_ms=? WHERE uid=? AND id=? AND state='writing'",
                     params![now_ms(),uid,id])?;

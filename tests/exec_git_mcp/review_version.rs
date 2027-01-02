@@ -438,20 +438,34 @@ fn interactive_tools_commit_the_confirmed_result_only_after_shutdown_and_recheck
         let script=r#"    def work(action,**kw):return call("project_work",action=action,**kw)
     assert work("read")["assigned_order"]==job["id"]
     if info["is_leader"]:
+        assert "error" in work("checkpoint",request_id="no_root_draft")
         children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
         if children:return wait()
         result=wait(create("code",write_paths=["src"]))
     else:
         assert work("progress",text="observed input",request_id="p")["status"]=="recorded"
         assert "error" in work("preview",result={"action":"submit"})
+        assert "error" in work("checkpoint",request_id="unchanged")
         Path("src/data").write_text("new")
         result=dict(action="submit",evidence="verified")
         if "snapshot" not in info:
+            assert "error" in work("checkpoint",request_id="not_snapshot")
             result["commit"]=call("mpa_git_sync",action="push",paths=["src/data"])["commit"]
         else:
             Path("elsewhere").write_text("unexpected")
+            assert "error" in work("checkpoint",request_id="bad_scope")
             assert "error" in work("preview",result=result)
             Path("elsewhere").unlink()
+            assert "error" in work("checkpoint",request_id="forged",draft="outside")
+            saved=work("checkpoint",request_id="draft")
+            assert saved["status"]=="saved" and saved["file_checkpoint"]["changed"]==1,saved
+            assert work("receipt",ticket=saved["ticket"])==saved
+            assert work("checkpoint",request_id="alias")["file_checkpoint"]==saved["file_checkpoint"]
+            Path("src/data").write_text("second")
+            assert work("checkpoint",request_id="draft")==saved
+            fresh=work("checkpoint",request_id="changed")
+            assert fresh["file_checkpoint"]["draft"]!=saved["file_checkpoint"]["draft"]
+            Path("src/data").write_text("new")
     checked=work("preview",result=result)
     assert checked["status"]=="preflight",checked
     if "snapshot" in info and not info["is_leader"]:
@@ -463,6 +477,7 @@ fn interactive_tools_commit_the_confirmed_result_only_after_shutdown_and_recheck
     assert accepted["status"]=="accepted" and work("confirm",**request)==accepted,accepted
     assert work("receipt",ticket=accepted["ticket"])==accepted
     assert work("progress",text="too late",request_id="late")["error"]=="run_submission_locked"
+    assert "error" in work("checkpoint",request_id="late_checkpoint")
     if not info["is_leader"]:
         if LATE:Path("src/data").write_text("after")
     return dict(action="submit",evidence="legacy result must not override tool")"#.replace("LATE",if late{"True"}else{"False"});
@@ -496,6 +511,18 @@ fn interactive_tools_commit_the_confirmed_result_only_after_shutdown_and_recheck
             );
         } else {
             assert_eq!(b["orders"][1]["result"], "verified", "{b}");
+        }
+        let history = p.work(json!({"action":"run.history","order_id":b["orders"][1]["id"]}));
+        let file = &history["items"][0]["attempt"]["file_checkpoint"];
+        if snapshot {
+            assert_eq!(file["changed"], 1, "{history}");
+            assert!(file["saved_ms"].is_i64());
+            assert!(file["manifest"].is_string());
+            assert_eq!(file["pinned"], late, "{file}");
+            assert_eq!(file["artifact_excluded"], false);
+            assert_eq!(file["input"], history["items"][0]["claim"]["input"]);
+        } else {
+            assert!(file.is_null());
         }
     }
 }

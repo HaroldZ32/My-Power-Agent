@@ -208,9 +208,17 @@ pub(super) fn history(db: &Connection, p: &ProjectRecord, req: &Value) -> Result
               'heartbeat_ms',a.heartbeat_ms,'progress_ms',a.progress_ms,'waiting_for',a.waiting_for,
               'last_report_ms',(SELECT i.created_ms FROM work_interactions i
                 WHERE i.run=a.run AND i.kind='progress' ORDER BY i.rowid DESC LIMIT 1),
+              'file_checkpoint',json((SELECT json_set(i.receipt->'file_checkpoint',
+                  '$.saved_ms',i.created_ms,'$.pinned',json(CASE WHEN EXISTS(
+                    SELECT 1 FROM snapshot_pins p WHERE p.uid=a.uid
+                    AND p.id=i.receipt->>'$.file_checkpoint.draft' AND p.kind='checkpoint'
+                    AND p.binding=i.run) THEN 'true' ELSE 'false' END))
+                FROM work_interactions i WHERE i.run=a.run AND i.kind='checkpoint'
+                ORDER BY i.rowid DESC LIMIT 1)),
               'last_active_command_ms',coalesce(e.host->>'last_active_command_ms',
                 CASE WHEN a.waiting_for='active_command' THEN a.heartbeat_ms END),
               'checkpoint_kind',CASE
+                WHEN a.checkpoint GLOB 'file:*' THEN 'file'
                 WHEN a.checkpoint GLOB 'tool:*' THEN 'tool'
                 WHEN a.checkpoint GLOB 'assistant:*' THEN 'assistant'
                 WHEN a.checkpoint IS NOT NULL THEN 'legacy' END,

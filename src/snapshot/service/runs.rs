@@ -92,7 +92,7 @@ impl<'a> SnapshotStore<'a> {
         self.op(Op::Run(run.into(), action)).await
     }
 
-    async fn scan_run(&self, row: &Value, reply: &Value) -> Result<(Value, Files)> {
+    async fn scan_run(&self, row: &Value, reply: &Value) -> Result<(Value, Files, Vec<String>)> {
         let claim = &row["claim"];
         let original = self.read(text(&claim["input"])?).await?;
         let base = if claim["base"] == claim["input"] {
@@ -108,7 +108,7 @@ impl<'a> SnapshotStore<'a> {
         let path = self.workspace(text(&row["run"])?)?;
         let dir = self.dir.clone();
         let id = text(&row["identity"])?.to_owned();
-        let (mut seal, data) = blocking(move || {
+        let (mut seal, data, changes) = blocking(move || {
             let files = Files::scan(&path, &dir, &id)?;
             let changed = original.diff(&files.contents);
             for path in &changed {
@@ -129,17 +129,18 @@ impl<'a> SnapshotStore<'a> {
             Ok((
                 json!({"root":root,"identity":id,"paths":paths,"artifact":artifact}),
                 files,
+                changed,
             ))
         })
         .await?;
         seal["evidence_digest"] = json!(sha256_hex(
             &json!([reply["evidence"], reply["note"]]).to_string()
         ));
-        Ok((seal, data))
+        Ok((seal, data, changes))
     }
 
     async fn seal(&self, row: &Value, reply: &Value) -> Result<(Value, Files)> {
-        let (seal, data) = self.scan_run(row, reply).await?;
+        let (seal, data, _) = self.scan_run(row, reply).await?;
         let decision = self
             .cp
             .work(crate::store::WorkCommand::InteractionDecision {
@@ -253,10 +254,81 @@ impl ControlPlaneHandle {
         if row["phase"] != "prepared" || row["claim"] != job["snapshot"] {
             return Err(invalid());
         }
-        let (seal, _) = store.scan_run(&row, reply).await?;
+        let (seal, _, _) = store.scan_run(&row, reply).await?;
         Ok(
             json!({"seal":sha256_hex(&seal.to_string()),"changed":seal["paths"].as_array().map(Vec::len)}),
         )
+    }
+
+    // Read an immutable copy of the authorized files while the host is
+    // running. Do not seal the Run, stage a work result or move any order.
+    pub(crate) async fn stage_checkpoint(&self, job: &Value) -> Result<Value> {
+        let _reader = self.snapshot_lock.read().await;
+        let store = SnapshotStore::for_job(self, job).await?;
+        let run = text(&job["run"])?;
+        let claim = &job["snapshot"];
+        let row = store.phase(run, RunOp::Inspect).await?;
+        if row["phase"] != "prepared"
+            || row["claim"] != *claim
+            || job["leader"] != false
+            || job["order"]["integration_check"].is_object()
+        {
+            return Err(invalid());
+        }
+        let (scan, files, changes) = store.scan_run(&row, &Value::Null).await?;
+        if changes.is_empty() {
+            return Err(Error::Conflict("checkpoint_unchanged".into()));
+        }
+        let root = text(&scan["root"])?;
+        let evidence = json!({"claim":sha256_hex(&claim.to_string()),
+            "paths":changes.len(),"manifest":sha256_hex(&json!(changes).to_string())});
+        let key = format!("run:{run}:checkpoint:{root}");
+        let input = sha256_hex(&json!([root, evidence]).to_string());
+        let old = store
+            .op(Op::Recall {
+                key: key.clone(),
+                input: input.clone(),
+            })
+            .await?;
+        let snapshot: Snapshot = if old.is_null() {
+            let draft = Snapshot {
+                id: String::new(),
+                uid: store.uid.clone(),
+                format: FORMAT.into(),
+                root: root.into(),
+                purpose: "checkpoint".into(),
+                parents: vec![text(&claim["input"])?.into()],
+                created_ms: 0,
+                source: Source {
+                    run: Some(run.into()),
+                    order_id: Some(text(&claim["order_id"])?.into()),
+                    order_version: claim["order_version"].as_u64(),
+                    evidence,
+                    external: None,
+                },
+            };
+            parse(
+                store
+                    .op(Op::Reserve {
+                        key,
+                        input,
+                        snapshot: Box::new(draft),
+                    })
+                    .await?,
+            )?
+        } else {
+            parse(old["snapshot"].clone())?
+        };
+        let repo = store.repo(true).await?;
+        if old.is_null() || old["state"] != "available" && repo.read(&snapshot).await.is_err() {
+            repo.store(&snapshot, files.contents)
+                .await
+                .map_err(io_err)?;
+        }
+        repo.sync().await.map_err(io_err)?;
+        repo.read(&snapshot).await.map_err(io_err)?;
+        Ok(json!({"draft":snapshot.id,"uid":snapshot.uid,"root":root,
+            "artifact_excluded":files.artifact.is_some()}))
     }
 
     pub(crate) async fn prepare_snapshot_run(&self, job: &Value) -> Result<PathBuf> {

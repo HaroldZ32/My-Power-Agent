@@ -176,7 +176,7 @@ pub(super) fn execute(
         Import::Publish { id } => {
             let (uid,location,data):(String,String,String)=tx.query_row("SELECT uid,location,data FROM snapshot_imports WHERE id=? AND name=? AND state='pending'",
                 params![id,project],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            let snap = publish(&tx, &uid, &id)?;
+            let snap = publish(&tx, &uid, &id, false)?;
             if snap["purpose"] != "baseline" || snap["source"]["external"]["path"] != location {
                 return conflict("snapshot_import_changed");
             }

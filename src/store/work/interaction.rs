@@ -34,7 +34,7 @@ pub(super) fn decision(db: &Connection, run: &str) -> Result<Value> {
         return Ok(a);
     }
     let started: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_interactions WHERE run=? AND kind='progress')",
+        "SELECT EXISTS(SELECT 1 FROM work_interactions WHERE run=? AND kind IN ('progress','checkpoint'))",
         [run],
         |r| r.get(0),
     )?;
@@ -249,11 +249,12 @@ pub(super) fn handle(
                 field(r, "ticket")?,
             )?))
         }
+        "checkpoint" => models::check_fields(r, &["action", "request_id"])?,
         "preview" | "confirm" | "progress" | "writable" => {}
         _ => return invalid("invalid_work_tool_action"),
     }
     let digest = sha256_hex(&r.to_string());
-    let key = if matches!(action, "progress" | "confirm") {
+    let key = if matches!(action, "progress" | "confirm" | "checkpoint") {
         let key = field(r, "request_id")?;
         validate_request_id(key)?;
         if let Some((prior, value)) = tx
@@ -297,9 +298,17 @@ pub(super) fn handle(
     if action == "writable" {
         return Ok(ControlOutcome::plain(json!(true)));
     }
+    if action == "checkpoint" {
+        checkpoint::eligible(&tx, run, actor)?;
+        if observed["retry_only"] == true {
+            return Ok(ControlOutcome::plain(Value::Null));
+        }
+    }
     let at = now_ms();
     let mut receipt = json!({"run":run,"order_id":id,"created_ms":at,"request_id":key,"ticket":mint_random_hex(16)?});
-    let body = if action == "progress" {
+    let body = if action == "checkpoint" {
+        checkpoint::record(&tx, run, actor, observed, &mut receipt)?
+    } else if action == "progress" {
         let text = field(r, "text")?;
         if text.len() > 2048 {
             return invalid("progress_too_long");

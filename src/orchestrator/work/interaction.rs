@@ -57,7 +57,7 @@ impl ControlPlaneHandle {
             request: r.clone(),
             observed,
         };
-        if action == "confirm" {
+        if matches!(action, "confirm" | "checkpoint") {
             let saved = self
                 .work(invoke(json!({"retry_only":true})))
                 .await
@@ -67,6 +67,12 @@ impl ControlPlaneHandle {
             }
         }
         let mut observed = Value::Null;
+        if action == "checkpoint" {
+            observed = self
+                .stage_checkpoint(job)
+                .await
+                .map_err(|e| e.code().to_string())?;
+        }
         if matches!(action, "preview" | "confirm") {
             let result = &r["result"];
             if !result.is_object() {
