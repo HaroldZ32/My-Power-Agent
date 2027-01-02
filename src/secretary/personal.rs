@@ -54,6 +54,8 @@ impl ControlPlaneHandle {
             }
             Some(
                 "personal.assignments"
+                | "personal.matters"
+                | "personal.matter"
                 | "personal.request"
                 | "personal.receipt"
                 | "personal.contacts"

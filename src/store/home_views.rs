@@ -104,6 +104,8 @@ impl HomeViews {
             Some(
                 "personal.list"
                     | "personal.assignments"
+                    | "personal.matters"
+                    | "personal.matter"
                     | "personal.receipt"
                     | "personal.send"
                     | "personal.legacy_receipt"

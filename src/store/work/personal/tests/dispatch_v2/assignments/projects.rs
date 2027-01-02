@@ -80,6 +80,15 @@ fn assignment_creation_uses_a_native_receipt_after_turn_end_and_restart() {
     let d = detail(&mut s, &row);
     assert!(d["project_ref"].is_null());
     assert_eq!(d["blocked"], "pending_approval", "{d}");
+    let matters = s
+        .secretary(&json!({"action":"personal.matters"}))
+        .unwrap()
+        .value;
+    assert_eq!(
+        matters["items"][0]["pending"][0]["id"], q["id"],
+        "{matters}"
+    );
+    assert_eq!(matters["items"][0]["lane"], "decision");
     let approve = approve_project(&mut s, &q);
     let run =
         json!({"action":"personal.perform","id":q["id"],"platform":ask["platform"],"resume":true});

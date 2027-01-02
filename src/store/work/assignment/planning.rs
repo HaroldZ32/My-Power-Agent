@@ -12,6 +12,7 @@ mod notice;
 pub(in crate::store::work) mod questions;
 mod queue;
 pub(in crate::store::work) use notice::alerts;
+pub(super) use notice::alerts_for;
 pub(super) use notice::{project, restored};
 pub(in crate::store::work) use queue::runtime;
 pub(super) use queue::{next, signal};
