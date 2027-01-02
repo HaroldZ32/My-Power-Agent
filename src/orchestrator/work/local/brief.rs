@@ -42,11 +42,11 @@ pub(super) fn text_delivery(order: &Value) -> &'static str {
     }
     concat!(
         " The complete result.evidence string is delivered verbatim. ",
-        "When the requested deliverable is finished text, put only that text in result.evidence, ",
-        "ready to copy in the requested form. Verify the whole string before submission. ",
-        "Record internal checks separately in result.plan.verification while planning or in result.handoff. ",
-        "Preserve any requested sources, reasoning and qualifications in the deliverable. ",
-        "An inspection or verification report must still include its supporting evidence and risks. ",
+        "For finished text, preserve the requested audience, language, format, length and content limits from order.outcome in result.plan.acceptance when planning and in the final text. ",
+        "Verify the entire answer. Put only the requested text in result.evidence, ready to copy. ",
+        "Keep internal checks in result.plan.verification while planning or in result.handoff. ",
+        "A requirement to check the work does not by itself request a report. Preserve requested sources, reasoning and qualifications. ",
+        "When the deliverable is an inspection or verification report, include its supporting evidence and risks. ",
         "If the result is incomplete or unsafe to use, report the blocker instead of claiming completion."
     )
 }
