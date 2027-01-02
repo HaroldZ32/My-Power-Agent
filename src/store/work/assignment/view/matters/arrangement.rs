@@ -124,7 +124,7 @@ impl<'a> Preview<'a> {
         audience: &str,
         anchor: &Matter,
         cache: &mut execution::Page,
-        mut inspect: impl FnMut(&Record) -> Result<()>,
+        mut inspect: impl FnMut(&Matter) -> Result<()>,
     ) -> Result<Value> {
         check_binding(db, &anchor.record)?;
         let mut members = Vec::with_capacity(self.members.len());
@@ -141,7 +141,7 @@ impl<'a> Preview<'a> {
             if row["revision"] != member.revision || row["operation_id"] != member.operation {
                 return conflict("arrangement_unavailable");
             }
-            inspect(&matter.record)?;
+            inspect(matter)?;
             // Keep the same local phase and uncertainty, without copying
             // briefs, people, order destinations, notices or pending actions.
             members.push(json!({
