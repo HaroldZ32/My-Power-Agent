@@ -143,6 +143,7 @@ fn assignment_direct_leader_review_is_distinct_from_independent_verification() {
                 run: field(&follow, "run").unwrap().into(),
                 actor: field(&follow, "owner").unwrap().into(),
                 order: Some(field(&child, "order_id").unwrap().into()),
+                direct: true,
                 opened,
             })
             .unwrap()

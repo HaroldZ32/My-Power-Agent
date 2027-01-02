@@ -230,6 +230,7 @@ pub enum WorkCommand {
         run: String,
         actor: String,
         order: Option<String>,
+        direct: bool,
         opened: Option<Value>,
     },
     Knowledge {
@@ -3387,12 +3388,14 @@ impl Store {
                 run,
                 actor,
                 order,
+                direct,
                 opened,
             } => inspection::inspect(
                 &mut self.db,
                 &run,
                 &actor,
                 order.as_deref(),
+                direct,
                 opened.as_ref(),
             ),
             WorkCommand::Knowledge {
@@ -3636,6 +3639,7 @@ impl Board {
         if self.leader(actor) {
             questions::validate(db, p, self, id, run, reply)?;
             composition::validate_reviews(db, p, self, id, run, reply)?;
+            joint_member::review::validate(db, p, self, id, completion, reply)?;
             composition::single_review::review(db, p, self, index, reply)?;
         }
         if reply.get("actions").is_some_and(|a| !a.is_array()) {

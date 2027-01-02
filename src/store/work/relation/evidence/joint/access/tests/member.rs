@@ -6,11 +6,17 @@ use crate::orchestrator::environment::{AttemptUpdate, RunUpdate, MCP_VERSIONS};
 use crate::snapshot::{Ledger, Op, RunOp, Snapshot, Source};
 use assignment::joint::tests::managed_fixture_with_model;
 
+mod review;
+
 const MODEL: &str = "fixture/check";
 
 fn setup() -> Result<(Store, Context, Value, impl Drop)> {
+    setup_with_leader(None)
+}
+
+fn setup_with_leader(leader_model: Option<&str>) -> Result<(Store, Context, Value, impl Drop)> {
     let mut s = Store::open(std::path::Path::new(":memory:"), 32, Default::default())?;
-    let (anchor, c, manager) = managed_fixture_with_model(&mut s, Some(MODEL))?;
+    let (anchor, c, manager) = managed_fixture_with_model(&mut s, Some(MODEL), leader_model)?;
     let mut request = require_verifier(&preview(&anchor, &c, c.expires_ms), &c);
     request["action"] = json!("relation.joint.member.preview");
     Ok((s, c, request, manager))
@@ -72,11 +78,16 @@ fn claim(s: &mut Store, c: &Context, authorized: bool) -> Result<String> {
     }
     let run = field(&job, "run")?.to_owned();
     assert!(access(s, &run, &c.member.id, None).is_err());
+    prepare_run(s, c, &run, MODEL)?;
+    Ok(run)
+}
+
+fn prepare_run(s: &mut Store, c: &Context, run: &str, model: &str) -> Result<()> {
     ledger(
         s,
         c,
         Op::Run(
-            run.clone(),
+            run.into(),
             RunOp::Prepared {
                 identity: mint_random_hex(16)?,
                 candidate: Value::Null,
@@ -88,12 +99,12 @@ fn claim(s: &mut Store, c: &Context, authorized: bool) -> Result<String> {
     // only those two write-once observations on the authentic Run claim.
     let host = json!({"transport":"app-server","compatible":true,"version":"1.0.0",
         "managed_process":true,"mode":"multiplexed"});
-    let session = json!({"model":MODEL,"effort":null,"effort_status":"unverified"});
+    let session = json!({"model":model,"effort":null,"effort_status":"unverified"});
     assert_eq!(
         s.db.execute(
             "UPDATE run_environments SET host=?,session=?
         WHERE run=? AND claim->>'requested_model'=? AND host IS NULL AND session IS NULL",
-            params![host.to_string(), session.to_string(), run, MODEL]
+            params![host.to_string(), session.to_string(), run, model]
         )?,
         1
     );
@@ -105,11 +116,11 @@ fn claim(s: &mut Store, c: &Context, authorized: bool) -> Result<String> {
         AttemptUpdate::Tool,
     ] {
         s.work_control(WorkCommand::ObserveRun {
-            run: run.clone(),
+            run: run.into(),
             update: RunUpdate::Attempt(signal),
         })?;
     }
-    Ok(run)
+    Ok(())
 }
 
 fn begin(s: &mut Store, c: &Context, request: &Value) -> Result<(String, Value, Value)> {
@@ -304,9 +315,19 @@ fn joint_member_rejects_malformed_observations_and_changes_on_replay() -> Result
 }
 
 fn interact(s: &mut Store, c: &Context, run: &str, request: Value, seal: &Value) -> Result<Value> {
+    interact_as(s, &c.member.id, run, request, seal)
+}
+
+fn interact_as(
+    s: &mut Store,
+    actor: &str,
+    run: &str,
+    request: Value,
+    seal: &Value,
+) -> Result<Value> {
     Ok(s.work_control(WorkCommand::Interact {
         run: run.into(),
-        actor: c.member.id.clone(),
+        actor: actor.into(),
         request,
         observed: seal.clone(),
     })?
@@ -379,6 +400,91 @@ fn joint_member_confirm_binds_the_exact_observation_and_rechecks_revocation() ->
         assert_eq!(board.orders[board.index(&c.step_id)?].state, "RUNNING");
     }
     Ok(())
+}
+
+// As in the host scanner, a read-only run returns the same tree and
+// seals the actual evidence or wait note. No archive bytes are needed.
+fn workspace_seal(s: &mut Store, c: &Context, run: &str, reply: &Value) -> Result<Value> {
+    let row = ledger(s, c, Op::Run(run.into(), RunOp::Inspect))?;
+    let input = snapshots::record(&s.db, &c.uid, field(&row["claim"], "input")?)?;
+    let evidence = sha256_hex(&json!([reply["evidence"], reply["note"]]).to_string());
+    Ok(
+        json!({"identity":row["identity"],"paths":[],"root":input.root,
+        "artifact":null,"evidence_digest":evidence}),
+    )
+}
+
+fn confirmation(
+    s: &mut Store,
+    actor: &str,
+    run: &str,
+    reply: &Value,
+    observed: &Value,
+) -> Result<Value> {
+    let preview = interact_as(
+        s,
+        actor,
+        run,
+        json!({"action":"preview","result":reply}),
+        observed,
+    )?;
+    assert_eq!(preview["status"], "preflight");
+    Ok(json!({"action":"confirm","request_id":mint_random_hex(16)?,
+        "review_id":preview["review_id"],"result":reply}))
+}
+
+fn capture(s: &mut Store, c: &Context, run: &str, reply: Value, seal: Value) -> Result<String> {
+    let purpose = match field(&reply, "action")? {
+        "wait" => "working",
+        "submit" => "candidate",
+        _ => unreachable!(),
+    };
+    s.work_control(WorkCommand::Stage {
+        run: run.into(),
+        result: reply,
+    })?;
+    let row = ledger(s, c, Op::Run(run.into(), RunOp::Seal(seal)))?;
+    let claim = &row["claim"];
+    let seal = &row["seal"];
+    let snapshot = Snapshot {
+        id: String::new(),
+        uid: c.uid.clone(),
+        root: field(seal, "root")?.into(),
+        parents: vec![field(claim, "input")?.into()],
+        purpose: purpose.into(),
+        format: crate::snapshot::FORMAT.into(),
+        created_ms: 0,
+        source: Source {
+            run: Some(run.into()),
+            order_id: Some(field(claim, "order_id")?.into()),
+            order_version: claim["order_version"].as_u64(),
+            evidence: json!({"digest":seal["evidence_digest"]}),
+            ..Default::default()
+        },
+    };
+    let reserved = ledger(
+        s,
+        c,
+        Op::Reserve {
+            key: format!("run:{run}:{purpose}"),
+            input: sha256_hex(&json!([claim, seal, purpose]).to_string()),
+            snapshot: Box::new(snapshot),
+        },
+    )?;
+    let output = field(&reserved, "id")?.to_owned();
+    ledger(s, c, Op::Publish(output.clone()))?;
+    ledger(
+        s,
+        c,
+        Op::Run(
+            run.into(),
+            RunOp::Attach {
+                output: output.clone(),
+                artifact: None,
+            },
+        ),
+    )?;
+    Ok(output)
 }
 
 #[test]
@@ -492,6 +598,8 @@ fn joint_member_final_delivery_requires_a_live_confirmed_observation() -> Result
         "unconfirmed",
         "revoked",
         "different_seal",
+        "exposed_key",
+        "invalid_key",
         "wait",
         "direct_wait",
         "revoked_wait",
@@ -504,7 +612,6 @@ fn joint_member_final_delivery_requires_a_live_confirmed_observation() -> Result
             case,
             "wait" | "direct_wait" | "revoked_wait" | "disabled_wait"
         );
-        let purpose = if pause { "working" } else { "candidate" };
         let _disabled = (case == "disabled_wait").then(|| test_mode(false));
         if case == "revoked_wait" {
             assert_eq!(local(&mut s, &revoke(&c, &grant))?["state"], "revoked");
@@ -516,11 +623,7 @@ fn joint_member_final_delivery_requires_a_live_confirmed_observation() -> Result
             json!({"action":"submit","evidence":private,
                 "passed":true,"verification_ref":receipt["verification_ref"]})
         };
-        let row = ledger(&mut s, &c, Op::Run(run.clone(), RunOp::Inspect))?;
-        let input = snapshots::record(&s.db, &c.uid, field(&row["claim"], "input")?)?;
-        let evidence = sha256_hex(&json!([reply["evidence"], reply["note"]]).to_string());
-        let seal = json!({"identity":row["identity"],"paths":[],"root":input.root,
-            "artifact":null,"evidence_digest":evidence});
+        let seal = workspace_seal(&mut s, &c, &run, &reply)?;
         if !matches!(case, "unconfirmed" | "direct_wait") {
             let hash = if case == "different_seal" {
                 mint_random_hex(32)?
@@ -528,66 +631,27 @@ fn joint_member_final_delivery_requires_a_live_confirmed_observation() -> Result
                 sha256_hex(&seal.to_string())
             };
             let observed = json!({"seal":hash,"changed":0});
-            let preview = interact(
-                &mut s,
-                &c,
-                &run,
-                json!({"action":"preview","result":reply}),
-                &observed,
-            )?;
-            let confirm = json!({"action":"confirm","request_id":mint_random_hex(16)?,
-                "review_id":preview["review_id"],"result":reply});
+            let confirm = confirmation(&mut s, &c.member.id, &run, &reply, &observed)?;
             let accepted = interact(&mut s, &c, &run, confirm.clone(), &observed)?;
             assert_eq!(accepted["status"], "accepted");
             assert!(accepted.get("request_id").is_none());
             assert!(accepted["ticket"].is_string());
             assert_eq!(interact(&mut s, &c, &run, confirm, &observed)?, accepted);
         }
-        s.work_control(WorkCommand::Stage {
-            run: run.clone(),
-            result: reply.clone(),
-        })?;
-        ledger(&mut s, &c, Op::Run(run.clone(), RunOp::Seal(seal.clone())))?;
-        let snapshot = Snapshot {
-            id: String::new(),
-            uid: c.uid.clone(),
-            root: input.root,
-            parents: vec![input.id],
-            purpose: purpose.into(),
-            format: crate::snapshot::FORMAT.into(),
-            created_ms: 0,
-            source: Source {
-                run: Some(run.clone()),
-                order_id: Some(c.step_id.clone()),
-                order_version: row["claim"]["order_version"].as_u64(),
-                evidence: json!({"digest":evidence}),
-                ..Default::default()
-            },
-        };
-        let reserved = ledger(
-            &mut s,
-            &c,
-            Op::Reserve {
-                key: format!("run:{run}:{purpose}"),
-                input: sha256_hex(&json!([row["claim"], seal, purpose]).to_string()),
-                snapshot: Box::new(snapshot),
-            },
-        )?;
-        let output = field(&reserved, "id")?.to_owned();
-        ledger(&mut s, &c, Op::Publish(output.clone()))?;
-        ledger(
-            &mut s,
-            &c,
-            Op::Run(
-                run.clone(),
-                RunOp::Attach {
-                    output: output.clone(),
-                    artifact: None,
-                },
-            ),
-        )?;
+        let output = capture(&mut s, &c, &run, reply.clone(), seal)?;
         if case == "revoked" {
             assert_eq!(local(&mut s, &revoke(&c, &grant))?["state"], "revoked");
+        }
+        if matches!(case, "exposed_key" | "invalid_key") {
+            // Even the matching idempotency key must stay off a member
+            // receipt. The private ledger still needs a valid key.
+            let sql = if case == "exposed_key" {
+                "UPDATE work_interactions SET receipt=json_set(receipt,'$.request_id',request_id)
+                 WHERE run=? AND kind='confirm'"
+            } else {
+                "UPDATE work_interactions SET request_id='' WHERE run=? AND kind='confirm'"
+            };
+            assert_eq!(s.db.execute(sql, [&run])?, 1);
         }
         let finished = s
             .work_control(WorkCommand::Finish { run: run.clone() })?

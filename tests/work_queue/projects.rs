@@ -1527,6 +1527,7 @@ fn git_verifier_sees_the_bound_source_baseline_without_a_sibling_review() {
         s.execute_control(ControlCommand::Work(W::InspectCandidate {
             run: job["run"].as_str().unwrap().into(),
             actor: "3".into(),
+            direct: true,
             order,
             opened,
         }))
