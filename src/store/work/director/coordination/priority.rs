@@ -27,6 +27,28 @@ fn optional<T>(result: Result<T>) -> Result<Option<T>> {
     }
 }
 
+// The first eligible order decides whether the pair qualifies. Never
+// skip another worker's turn to manufacture a shared head.
+pub(in crate::store::work) fn fresh_head<'a>(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &'a Board,
+    request: &Value,
+    owner: &str,
+) -> Result<Option<&'a Order>> {
+    let uid = field(request, "instance")?;
+    for o in &b.orders {
+        if queue_ready(db, uid, p, b, o)? {
+            let matches = request["phase"] == "ready"
+                && request["order"] == o.id
+                && o.owner == owner
+                && once::fresh(db, uid, p, b, o)?;
+            return Ok(matches.then_some(o));
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn reserve(
     db: &Connection,
     m: &Value,
@@ -47,22 +69,7 @@ pub(super) fn reserve(
             return Ok(None);
         };
         let b = Board::load_with_hosts(db, &p, Some(installed))?;
-        let uid = field(request, "instance")?;
-        let mut first = None;
-        for o in &b.orders {
-            if queue_ready(db, uid, &p, &b, o)? {
-                first = Some(o);
-                break;
-            }
-        }
-        let Some(o) = first else {
-            return Ok(None);
-        };
-        if request["phase"] != "ready"
-            || request["order"] != o.id
-            || o.owner != owner
-            || !once::fresh(db, uid, &p, &b, o)?
-        {
+        if fresh_head(db, &p, &b, request, owner)?.is_none() {
             return Ok(None);
         }
     }
