@@ -37,6 +37,9 @@ fn restore_checks_projected_counts_after_upgrading_an_older_mailbox() {
         ("migration_counts_v64", "work_retry_limits"),
         ("migration_counts_v65", "arrangement_revisions"),
         ("migration_counts_v65", "arrangement_members"),
+        ("migration_counts_v66", "version_evidence"),
+        ("migration_counts_v66", "publication_adoptions"),
+        ("migration_counts_v66", "version_operations"),
     ] {
         let f = Fixture::new();
         let bundle = f.root.join("bundle");
@@ -538,4 +541,31 @@ fn writer_61_restore_keeps_assignments_without_creating_dispatch_slots() {
         .unwrap(),
         2
     );
+}
+
+#[test]
+fn writer_66_restore_keeps_retired_references_and_never_revives_access() {
+    let f = evidence_writer::with_evidence();
+    let saved = save(&f, &f.root.join("bundle"));
+    let dest = f.root.join("other");
+    let report = ok(&mut restore(&f, &dest, saved["sha256"].as_str().unwrap()));
+    for (table, count) in [
+        ("version_evidence", 1),
+        ("publication_adoptions", 1),
+        ("version_operations", 2),
+    ] {
+        assert_eq!(report["audit"]["counts"][table], count);
+    }
+    let copy = target(&dest);
+    let db = Connection::open(&copy.mailbox).unwrap();
+    assert!(db
+        .prepare(
+            "SELECT 1 FROM publication_adoptions a JOIN version_evidence g ON a.grant_id=g.id
+            JOIN version_operations o ON o.object_id=a.id
+          WHERE a.invalid='relation_revoked' AND g.invalid='relation_revoked' AND a.id='a'
+            AND a.consumer='app-instance' AND g.provider='former' AND o.request_id='q2'"
+        )
+        .unwrap()
+        .exists([])
+        .unwrap());
 }
