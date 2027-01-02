@@ -493,7 +493,15 @@ impl App {
                 if command == "more_notices" {
                     req["notice_after"] = tray.detail["notices"]["cursor"].clone()
                 }
-                let detail = self.tray_read(client, req).await?;
+                let mut detail = self.tray_read(client, req).await?;
+                // A cursor can expire as notices are withdrawn. Return to
+                // a freshly authorized page, never resurrect cached notices.
+                if command == "more_notices"
+                    && items(&detail["notices"]["items"]).is_empty()
+                    && tray.matches(&detail)
+                {
+                    detail = self.tray_read(client, tray.detail_query()?).await?;
+                }
                 tray.install_detail(detail, command);
             }
             "go" | "pending" | "preview" | "confirm" | "result" => {
