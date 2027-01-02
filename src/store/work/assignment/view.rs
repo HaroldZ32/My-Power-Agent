@@ -316,6 +316,11 @@ pub(in crate::store::work) fn check_evidence(
         .into_iter()
         .flatten()
         .chain(result.get("assignment"))
+        .chain(
+            result
+                .get("arrangement")
+                .filter(|v| v["assignment_ref"].is_string()),
+        )
         .chain(result.get("assignment_ref").map(|_| result));
     for entry in entries {
         let record = facts::load(db, field(entry, "assignment_ref")?)?;

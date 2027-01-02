@@ -27,6 +27,8 @@ pub(super) enum Target {
     Edit(usize),
     Pick(usize),
     Confirm(Op, String),
+    ReviewNote(String),
+    ReviewChanges(String),
     Next,
     Choice(usize),
     Submit,
@@ -322,6 +324,14 @@ impl App {
                         return self.confirm_personal();
                     }
                     return Some((chosen, exact));
+                }
+                (Dialog::Confirm(Op::AcceptText, value), ReviewNote(exact)) if *value == exact => {
+                    return self.key(KeyEvent::from(KeyCode::Char('e')));
+                }
+                (Dialog::Confirm(Op::AcceptText, value), ReviewChanges(exact))
+                    if *value == exact =>
+                {
+                    return self.key(KeyEvent::from(KeyCode::Char('r')));
                 }
                 (_, Close) => return self.key(KeyEvent::from(KeyCode::Esc)),
                 (

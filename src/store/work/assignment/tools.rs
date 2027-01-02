@@ -32,9 +32,38 @@ pub fn configure_coordinated_tools(role: &str, tools: &mut [Value]) {
                         "verifier_item":item}}},
                     "deadline_ms":{"type":"integer","minimum":1,"description":"Only a known hard deadline, in Unix milliseconds."}
                 }});
+                let arrangement = &mut schema["properties"]["arrangement"];
+                let mut additions = arrangement["properties"]["members"].clone();
+                additions["minItems"] = json!(1);
+                additions["maxItems"] = json!(15);
+                arrangement["properties"]["additions"] = additions;
+                arrangement["properties"]["continue_from"] = json!({
+                    "type":"object","additionalProperties":false,
+                    "description":"To add new outcomes to the same earlier objective, read the original anchor with assignment_read in this turn. Copy its continue_from verbatim, list only the new items in additions and never register earlier work again. Keep the original terms. Omit start unless arrangement_revision is zero.",
+                    "required":["assignment_ref","revision","arrangement_revision"],
+                    "properties":{"assignment_ref":{"type":"string","minLength":1},"revision":item,
+                    "arrangement_revision":{"type":"integer","minimum":0}}});
+                arrangement["properties"]["start"] = json!({
+                    "type":"object","additionalProperties":false,
+                    "description":"Only to link an earlier issued standalone order for the first time. Preserve its requested deliverable.",
+                    "required":["purpose","original_deliverable"],
+                    "properties":{"purpose":text,"original_deliverable":text}});
+                let base = arrangement
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("required")
+                    .unwrap();
+                arrangement["oneOf"] = json!([
+                    {"required":base,"not":{"anyOf":[{"required":["continue_from"]},{"required":["start"]},{"required":["additions"]}]}},
+                    {"required":["continue_from","additions"],"additionalProperties":false,
+                     "properties":{"continue_from":{},"additions":{},"start":{}}}
+                ]);
                 schema["oneOf"][0]["not"] =
                     json!({"anyOf":[{"required":["items"]},{"required":["arrangement"]}]});
                 schema["oneOf"][1]["properties"]["arrangement"] = json!({});
+            }
+            ("personal_secretary", Some("assignment_read")) => {
+                tool["description"] = json!(format!("{} To extend a previous objective, read the exact anchor. Only a returned continue_from can be used to append new independent deliverables. If the user requires the link and it is unavailable, explain the limitation without silently registering separate work or repeating existing work. Only a successful result with arrangement.assignment_ref and arrangement.arrangement_revision confirms that the link was saved.", tool["description"].as_str().unwrap_or_default()));
             }
             ("delegated_manager", Some("manager_submit")) => {
                 let single = tool["inputSchema"].take();

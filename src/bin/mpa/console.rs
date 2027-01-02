@@ -22,6 +22,7 @@ mod scope;
 mod snapshot;
 mod staffing;
 mod task_draft;
+mod text_acceptance;
 mod view;
 mod work;
 use conversation::{Action, Room};
@@ -106,6 +107,8 @@ enum Op {
     ApproveOrder,
     ReleaseOrder,
     Accept,
+    AcceptText,
+    CopyText,
     Promote,
     Rework,
     Retry,
@@ -185,7 +188,10 @@ impl Op {
             Self::Add => tr("Add project", "添加项目"),
             Self::Open(_) => tr("Open project", "打开项目"),
             Self::Practice => tr("Try a sample", "体验示例任务"),
-            Self::SampleAccept | Self::Accept => tr("Accept delivery", "验收通过"),
+            Self::SampleAccept | Self::Accept | Self::AcceptText => {
+                tr("Accept delivery", "验收通过")
+            }
+            Self::CopyText => tr("Copy submitted text", "复制交付原文"),
             Self::Promote => tr("Approve project version", "验收为正式版本"),
             Self::SampleReturn | Self::Rework => tr("Request changes", "退回修改"),
             Self::Help => tr("Your role · Agent 0", "我的角色 · 0 号"),
@@ -224,8 +230,8 @@ impl Op {
             )),
             Self::New => Some(tr("What should the team deliver?", "希望团队交付什么？")),
             Self::Accept => Some(tr(
-                "Review note · acceptance will not merge code",
-                "验收意见 · 不会自动合并代码",
+                "Review note required · no merge",
+                "验收意见必填 · 不会自动合并代码",
             )),
             Self::Promote => Some(tr("Review note for this version", "本次正式版本验收意见")),
             Self::Rework => Some(tr("What needs changing?", "需要修改什么？")),
@@ -489,6 +495,12 @@ impl App {
                 self.notice = tr("Local sources cleared", "已清空本机来源").into();
             }
             Op::Reply | Op::Answer if self.open_question(op) => return None,
+            Op::Accept => {
+                self.dialog = Some(
+                    self.text_confirmation()
+                        .unwrap_or_else(|| Dialog::Write(Op::Accept, Editor::default())),
+                );
+            }
             Op::OpenLink(i) => return self.follow_link(i),
             Op::Local if self.personal_home() => {
                 return self.begin(Op::Personal(personal::Operation::Workspace))
@@ -658,6 +670,7 @@ impl App {
             return self.menu_key(key.code);
         }
         if self.dialog.is_none() {
+            self.nav.text_home = false;
             self.nav.picker = Editor::default();
             self.popup_scroll = 0;
         }
@@ -676,6 +689,23 @@ impl App {
                     Esc | Char('n' | 'N'),
                 ) => {
                     return self.discard_assist();
+                }
+                (Dialog::Confirm(Op::AcceptText, _), Esc | Char('n' | 'N'))
+                | (Dialog::Notice(_), Esc | Enter)
+                    if self.return_text_home(None) =>
+                {
+                    return None;
+                }
+                (Dialog::Write(Op::Rework | Op::Accept, _), Esc)
+                | (Dialog::Confirm(Op::Rework | Op::Accept, _), Esc | Char('n' | 'N'))
+                    if self.nav.text_home =>
+                {
+                    self.popup_scroll = 0;
+                    self.dialog = self.text_confirmation();
+                    if self.dialog.is_none() {
+                        self.return_text_home(None);
+                    }
+                    return None;
                 }
                 (_, Esc)
                 | (Dialog::Notice(_) | Dialog::Receipt(_), Enter)
@@ -718,6 +748,12 @@ impl App {
                 (Dialog::Write(Op::Personal(personal::Operation::Source), editor), Enter) => {
                     self.add_local_source(&editor.text);
                     return None;
+                }
+                (Dialog::Write(Op::Accept, editor), Enter) if editor.text.trim().is_empty() => {
+                    if let Some(confirm) = self.text_confirmation() {
+                        self.popup_scroll = 0;
+                        dialog = confirm;
+                    }
                 }
                 (Dialog::Write(op @ (Op::Assist(_) | Op::DraftReceipt), editor), Enter)
                     if !editor.text.trim().is_empty() =>
@@ -780,6 +816,29 @@ impl App {
                 }
                 (Dialog::Confirm(Op::Personal(personal::Operation::AcceptReady), _), Char(_))
                     if key.kind != KeyEventKind::Press => {}
+                (Dialog::Confirm(Op::AcceptText, _), Char(_))
+                    if key.kind != KeyEventKind::Press
+                        || key
+                            .modifiers
+                            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => {}
+                (Dialog::Confirm(Op::AcceptText, _), Char('e' | 'E')) => {
+                    self.popup_scroll = 0;
+                    dialog = Dialog::Write(Op::Accept, Editor::default());
+                }
+                (Dialog::Confirm(Op::AcceptText, value), Char('r' | 'R'))
+                    if (key.modifiers - KeyModifiers::SHIFT).is_empty()
+                        && self.text_rework_available(value) =>
+                {
+                    self.popup_scroll = 0;
+                    dialog = Dialog::Write(Op::Rework, Editor::default());
+                }
+                (Dialog::Confirm(Op::AcceptText, value), Char('c' | 'C'))
+                    if (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
+                {
+                    let shown = value.clone();
+                    self.dialog = Some(dialog);
+                    return Some((Op::CopyText, shown));
+                }
                 (
                     Dialog::Confirm(Op::Personal(personal::Operation::AcceptReady), value),
                     Char('t' | 'T'),
@@ -1074,6 +1133,14 @@ impl App {
                 );
                 return Ok(());
             }
+            Op::AcceptText => {
+                let request = self.reviewed_text_request(&value)?;
+                let receipt = edit(&client, &name, board, request.clone()).await?;
+                if self.finish_text_review(&request, &receipt)? {
+                    return Ok(());
+                }
+            }
+            Op::CopyText => return self.copy_text(&client, &value).await,
             Op::Accept | Op::Rework | Op::Answer => {
                 let cmd = match op {
                     Op::Accept => "accept",
@@ -1110,6 +1177,9 @@ impl App {
                 client.director(request).await?;
             }
             _ => unreachable!(),
+        }
+        if matches!(op, Op::Accept | Op::Rework) && self.return_text_home(Some(op)) {
+            return Ok(());
         }
         self.load_project(&client, name, false).await?;
         if op == Op::New && self.modern() {

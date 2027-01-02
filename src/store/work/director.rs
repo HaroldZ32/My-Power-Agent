@@ -446,6 +446,7 @@ pub(super) fn replace_appointment(
     assignment::invalidate(tx, assignment::Scope::Manager(epoch))?;
     secretary::retire_delegations(tx)?;
     out.events.extend(meetings::manager_changed(tx)?);
+    personal::reports::members::reconcile_access(tx, &mut out)?;
     out.events.push(StoreEvent {
         project_name: String::new(),
         kind: "manager_changed".into(),
@@ -562,6 +563,15 @@ impl Store {
                 return invalid("device_not_authorized");
             }
         }
+        if action == "coordination.replay" {
+            if generated.is_some() || req != &json!({"action":"coordination.replay"}) {
+                return invalid("invalid_coordination_action");
+            }
+            let Some(history) = &self.schedule_replay else {
+                return invalid("schedule_replay_disabled");
+            };
+            return Ok(ControlOutcome::plain(history.page(&tx)?));
+        }
         let m = appointment(&tx)?;
         if let Some(gen) = generated
             .as_mut()
@@ -580,7 +590,7 @@ impl Store {
             }
         }
         if action.starts_with("coordination.") {
-            let result = coordination::handle(&tx, &m, req, generated.as_ref())?;
+            let result = coordination::handle(&tx, &m, req, generated.as_ref(), self.move_once)?;
             tx.commit()?;
             return Ok(result);
         }
@@ -712,7 +722,9 @@ impl Store {
                 let (board, view) = if device.is_some() {
                     (proposal_board(&tx, &p, &b)?, HistoryView::ProposalDevice)
                 } else {
-                    (b.user_view(&tx, &p, true)?, HistoryView::Admin)
+                    let mut board = b.user_view(&tx, &p, true)?;
+                    text_acceptance::annotate(&tx, &p, &b, &mut board)?;
+                    (board, HistoryView::Admin)
                 };
                 ControlOutcome::plain(
                     json!({"board":board,"reviews":knowledge::review_queue(&tx,&p,&b,"0")?,"reports":reports,"questions":pending,"history":history(&tx,project,req,view)?,

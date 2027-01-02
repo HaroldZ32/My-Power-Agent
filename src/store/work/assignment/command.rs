@@ -69,7 +69,7 @@ fn intent(value: &Value) -> Result<Intent> {
         .map_err(|_| Error::Request("invalid_assignment_intent".into()))
 }
 
-fn check_limits(limits: &Value) -> Result<()> {
+fn check_limits(limits: &Value) -> Result<action::Create> {
     fields(
         limits,
         &[
@@ -108,8 +108,66 @@ fn check_limits(limits: &Value) -> Result<()> {
         .unwrap()
         .entry("work_kind")
         .or_insert(json!("read_only"));
-    action::assignment_item(check)?;
+    action::assignment_item(check)
+}
+
+// Validate the complete execution request, never a partial edit against a
+// guessed work kind. An empty restriction cannot stand for either permission
+// to edit the entire project or a request to turn a change into read-only work.
+fn validate_input(db: &Connection, r: &Record) -> Result<()> {
+    if r.intent != Intent::Execute || !r.constraints["work_kind"].is_string() {
+        return Ok(());
+    }
+    let spec = check_limits(&r.constraints)?;
+    spec.write_scope.validate(spec.work_kind)?;
+    if let Some(extra) = r.constraints["restrictions"].as_str() {
+        if r.goal.len() + 1 + extra.len() > 4096 {
+            return invalid("assignment_outcome_too_long");
+        }
+    }
+    // A structurally valid scope may still have no overlap with the ceiling
+    // of an already appointed team. Never widen that ceiling to make it fit.
+    if spec.work_kind == action::WorkKind::ReadOnly {
+        return Ok(());
+    }
+    let project = &r.authority["project"];
+    if let (false, Some(name), Some(grant)) = (
+        r.needs_appointment,
+        project["project"].as_str(),
+        project["inbound"].as_array(),
+    ) {
+        let inbound: Vec<String> = grant
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned).ok_or_else(reject))
+            .collect::<Result<_>>()?;
+        let current = crate::store::work::planning::project_paths(db, name)?;
+        spec.effective_scope(action::WriteLimits {
+            inbound: &inbound,
+            current: current.as_deref().unwrap_or(&inbound),
+            parent: None,
+            plan: None,
+        })?;
+    } else {
+        spec.write_scope.check_possible_change()?;
+    }
     Ok(())
+}
+
+// Preserve a durable registration from an older writer, but do not describe
+// it as waiting on a manager who could never receive it. Only call for
+// otherwise eligible items with no ticket, root or pending review.
+pub(super) fn input_blocker(db: &Connection, r: &Record) -> Option<&'static str> {
+    let error = validate_input(db, r).err()?;
+    match error.code() {
+        "missing_write_scope"
+        | "conflicting_write_scope"
+        | "read_only_goal_has_writes"
+        | "invalid_write_paths"
+        | "empty_write_scope"
+        | "invalid_write_scope" => Some("invalid_write_scope"),
+        "assignment_outcome_too_long" => Some("assignment_outcome_too_long"),
+        _ => None,
+    }
 }
 
 // A new handoff to an existing team must be well formed before it can
@@ -502,6 +560,7 @@ impl Input<'_> {
         }
         if kind != "withdraw" {
             approval::check_input(self.turn, &r)?;
+            validate_input(db, &r)?;
         }
         for source in self.turn["review_sources"].as_array().into_iter().flatten() {
             if !r.reviews.contains(source) {

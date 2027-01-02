@@ -34,6 +34,42 @@ fn staged_dispatch(valid: bool) -> (Store, Value, Value, String) {
 }
 
 #[test]
+fn text_acceptance_of_dispatched_read_only_work_releases_only_accepted_dependents() {
+    let (mut s, _, first, run) = staged_dispatch(true);
+    let end = s.work_control(WorkCommand::Finish { run }).unwrap();
+    assert_eq!(end.value["state"], "SUBMITTED");
+    assert_eq!(count(&s.db, "order_dispatch"), 2);
+    let view = s
+        .director(&json!({"action":"inbox","project":"delta"}), None, None)
+        .unwrap()
+        .value;
+    let board = &view["board"];
+    let root = board["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == first["items"][0]["goal"])
+        .unwrap();
+    assert_eq!(root["read_only"], true);
+    assert_eq!(root["dispatch_scope"]["exclude"], json!([]));
+    assert_eq!(root["dispatch_scope"]["local_only"], false);
+    assert!(root["artifact_id"].is_null() && root["write_paths"].is_null());
+    assert!(root["text_acceptance"]["review_id"].is_string());
+    let accept = json!({"action":"accept","id":root["id"],"version":board["version"],
+        "expected_instance":board["instance"],"request_id":mint_random_hex(8).unwrap(),
+        "text_acceptance":root["text_acceptance"]});
+    let receipt = s.work_request("delta", "0", &accept).unwrap().value;
+    assert_eq!(receipt["id"], root["id"]);
+    assert_eq!(receipt["state"], "ACCEPTED");
+    assert_eq!(count(&s.db, "order_dispatch"), 3);
+    assert_eq!(
+        s.work_request("delta", "0", &accept).unwrap().value,
+        receipt
+    );
+    assert_eq!(count(&s.db, "order_dispatch"), 3);
+}
+
+#[test]
 fn effective_waits_dispatch_tracks_submission_and_acceptance_only_until_issuance() {
     use crate::store::work::effective_waits::{isolated, Check, Point, Wait};
     isolated(true, || {

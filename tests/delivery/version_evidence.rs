@@ -62,23 +62,12 @@ fn setup_caller(p: &TestProject) -> (Value, Value) {
     )
 }
 
-#[test]
-fn publication_candidate_and_independently_supported_release_are_not_interchangeable() {
-    let mut p = TestProject::new();
-    p.ws.root = p.ws.root.canonicalize().unwrap();
-    p.source = p.source.canonicalize().unwrap();
-    p.assignment(VERIFY);
-    let mut daemon = p.start();
-    p.setup("a");
-    p.join("63");
-    p.write(json!({"action":"automatic","on":true}));
-    submitted(&p, 0);
-    daemon.stop();
+fn evidence_daemon(p: &TestProject) -> DaemonGuard {
     // Keep the receiver at a stable, eligible step. A project stop would
     // make the step ineligible. A running scheduler could claim it.
     let ws = &p.ws;
     let home = ws.root.join("home");
-    let _daemon = DaemonGuard::spawn_with_env(
+    DaemonGuard::spawn_with_env(
         &ws.state_dir(),
         &ws.memory_dir(),
         &ws.data_dir(),
@@ -91,7 +80,22 @@ fn publication_candidate_and_independently_supported_release_are_not_interchange
             ("MPA_PUBLICATION_PREVIEW", "on"),
             ("MPA_VERSION_EVIDENCE", "on"),
         ],
-    );
+    )
+}
+
+#[test]
+fn publication_candidate_and_independently_supported_release_are_not_interchangeable() {
+    let mut p = TestProject::new();
+    p.ws.root = p.ws.root.canonicalize().unwrap();
+    p.source = p.source.canonicalize().unwrap();
+    p.assignment(VERIFY);
+    let mut daemon = p.start();
+    p.setup("a");
+    p.join("63");
+    p.write(json!({"action":"automatic","on":true}));
+    submitted(&p, 0);
+    daemon.stop();
+    let _daemon = evidence_daemon(&p);
     let (link, step) = setup_caller(&p);
     let board = p.board();
     let order = &board["orders"][0];
@@ -163,10 +167,90 @@ fn publication_candidate_and_independently_supported_release_are_not_interchange
     check = json!({"action":"relation.adoption.check","id":reference["id"],
         "expected_instance":step["expected_instance"]});
     assert_eq!(caller(&p, &check)["entry"], json!({"revision":2}));
+    let mut status = json!({"action":"relation.adoption.status","id":reference["id"],
+        "expected_instance":step["expected_instance"],"wait_ms":0});
+    let registered = caller(&p, &status);
+    assert_eq!(registered["state"], "recorded");
+    assert!(registered.get("entry").is_none());
     p.work(
         json!({"action":"relation.version.revoke","request_id":"revoke",
         "expected_instance":board["instance"],"version":p.board()["version"],"id":release["id"]}),
     );
     assert_eq!(caller(&p, &binding), reference);
     unavailable(&p, &check);
+    status["wait_ms"] = json!(300);
+    let revoked = caller(&p, &status);
+    assert_eq!(revoked["state"], "needs_review");
+    assert_eq!(revoked["reason"], "version_revoked");
+    assert_eq!(revoked["order_id"], step["order_id"]);
+    for field in [
+        "entry", "digest", "revision", "provider", "source", "relation",
+    ] {
+        assert!(revoked.get(field).is_none());
+    }
+}
+
+// Invoked by the handoff fixture after delivering two distinct approved
+// directories. Publishing either version must not retarget the other use.
+pub(super) fn parallel_support(p: &TestProject, older: &Value, newer: &Value) {
+    assert_eq!(older["revision"], 3);
+    assert_eq!(newer["revision"], 4);
+    assert_ne!(older["digest"], newer["digest"]);
+    let _daemon = evidence_daemon(p);
+    let write = |mut req: Value| {
+        let board = caller(p, &json!({"action":"list"}));
+        req["expected_instance"] = board["instance"].clone();
+        req["version"] = board["version"].clone();
+        caller(p, &req)
+    };
+    write(json!({"action":"automatic","on":true,"request_id":"resume-consumer"}));
+    let board = caller(p, &json!({"action":"list"}));
+    let root = &board["orders"][0];
+    let bind = |receipt: &Value| {
+        let rev = &receipt["revision"];
+        let link = write(
+            json!({"action":"relation.grant","provider":"snap","module":"login",
+            "request_id":format!("link-{rev}"),"applies_to":format!("v{rev}"),
+            "permissions":["receipt"],"expires_ms":4102444800000_i64}),
+        );
+        let b = p.board();
+        let grant = p.work(
+            json!({"action":"relation.version.publish","version":b["version"],
+            "expected_instance":b["instance"],"request_id":format!("publish-{rev}"),
+            "relation":link["id"],"expires_ms":4102444700000_i64,"fields":["digest","revision"],
+            "source":{"kind":"supported","delivery_id":receipt["id"],"revision":rev}}),
+        );
+        let item = write(
+            json!({"action":"relation.adoption.bind","request_id":format!("use-{rev}"),
+            "order_id":root["id"],"order_version":root["version"],"owner":root["owner"],
+            "source":{"kind":"supported","id":grant["id"],"fields":["digest","revision"]}}),
+        );
+        let check = json!({"action":"relation.adoption.check","expected_instance":board["instance"],
+            "id":item["id"]});
+        assert_eq!(
+            caller(p, &check)["entry"],
+            json!({"revision":rev,"digest":receipt["digest"]})
+        );
+        (grant, check)
+    };
+    let (old, first) = bind(older);
+    let (_, second) = bind(newer);
+    assert_ne!(first["id"], second["id"]);
+    assert_eq!(
+        caller(p, &first)["entry"],
+        json!({"revision":3,"digest":older["digest"]})
+    );
+    let b = p.board();
+    let revoke = json!({"action":"relation.version.revoke","version":b["version"],
+        "expected_instance":b["instance"],"request_id":"withdraw-v3","id":old["id"]});
+    assert_eq!(p.work(revoke.clone()), p.work(revoke));
+    unavailable(p, &first);
+    assert_eq!(
+        caller(p, &second)["entry"],
+        json!({"revision":4,"digest":newer["digest"]})
+    );
+    assert_eq!(
+        caller(p, &json!({"action":"list"}))["orders"],
+        board["orders"]
+    );
 }
