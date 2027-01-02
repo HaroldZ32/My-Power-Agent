@@ -559,6 +559,8 @@ impl ControlPlaneHandle {
             r#"Resolve the conflict in order.resolution. The workspace holds the draft with independent changes and the left side of conflicting edits. Use project_snapshot with {"action":"conflict","path":"..."} to compare each specified path and resolve only those paths. Inspect differences, test the result, explain each choice in evidence and submit for review. Ask via wait if uncertain."#
         } else if snapshot {
             "You are a member. Only edit files or subtrees explicitly listed in snapshot.write_paths. An empty list is read-only. A single dot grants the project tree. Check snapshot.input and snapshot.dependencies. A sibling delivery or a reply cannot add files to your pinned input. Wait and identify any missing input when blocked."
+        } else if job["order"]["read_only"] == true {
+            "You are a read-only member. Inspect authorized inputs with project_candidate. Submit your contribution and checks in result.evidence. Never edit, commit or push. Use wait with a note for missing inputs."
         } else {
             "You are a member. Use native tools only in this workspace. Verify dependency commits before working. After verification, use agent_channel MCP mpa_git_sync with action push and paths listing your changed files to commit and publish them in your assigned local hub branch. If you already committed, omit paths to publish the existing commit. Do not push with shell commands or access the hub path directly. Report missing dependencies via wait."
         };
@@ -595,7 +597,7 @@ impl ControlPlaneHandle {
             } else {
                 ""
             };
-            format!("{role} Enforce order.dispatch_scope.exclude on every write, including new files. Use its assignee for implementation when present.{delivery}{candidate}")
+            format!("{role} Enforce order.dispatch_scope.exclude on every write, including new files. Its assignee, when present, is the required contributor.{delivery}{candidate}")
         } else {
             role
         };

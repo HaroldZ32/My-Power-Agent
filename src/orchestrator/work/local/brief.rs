@@ -41,7 +41,12 @@ pub(super) fn text_delivery(order: &Value) -> &'static str {
         return "";
     }
     concat!(
-        " The complete result.evidence string is delivered verbatim. ",
+        " Check order.outcome, scope and acceptance for required contributions. Honor order.dispatch_scope.assignee when present. ",
+        "You may answer directly only if no member participation is required and you can meet all checks. ",
+        "For required member work, assign concrete contributions to the specified members or, where unspecified, eligible non-leader seats. ",
+        "Use result.action wait with result.note and create entries in result.actions with write_paths:[]. Include the necessary authorized facts in each child's scope. ",
+        "Review their actual submissions with project_candidate action evidence before submitting. If required participation is unavailable, report the gap and wait for a decision. ",
+        "The complete result.evidence string is delivered verbatim. ",
         "For finished text, preserve the requested audience, language, format, length and content limits from order.outcome in result.plan.acceptance when planning and in the final text. ",
         "Verify the entire answer. Put only the requested text in result.evidence, ready to copy. ",
         "Keep internal checks in result.plan.verification while planning or in result.handoff. ",

@@ -46,17 +46,22 @@ pub(super) fn complete(s: &mut Store, job: &Value, result: Value) -> Value {
 }
 
 fn delegate(s: &mut Store, root: &Value) -> Value {
+    // The Leader supplies empty paths. The child inherits the read-only
+    // ceiling without having to repeat the root's work_kind.
+    assert_eq!(root["order"]["read_only"], true);
     let reply = complete(
         s,
         root,
         json!({"action":"wait","note":opaque(),
         "plan":{"scope":opaque(),"acceptance":opaque(),"verification":opaque(),"write_paths":[]},
         "actions":[
-        {"action":"create","scope":opaque(),"outcome":opaque(),"acceptance":opaque(),"owner":"8382","work_kind":"read_only"}]}),
+        {"action":"create","scope":opaque(),"outcome":opaque(),"acceptance":opaque(),"owner":"8382","write_paths":[]}]}),
     );
     assert_eq!(reply["state"], "WAITING", "{reply}");
     let child = s.next_work(None).unwrap().value;
     assert_eq!(child["order"]["parent"], root["order_id"], "{child}");
+    assert_eq!(child["owner"], "8382");
+    assert_eq!(child["order"]["read_only"], true);
     child
 }
 
