@@ -468,7 +468,8 @@ fn publication_binding_rechecks_knowledge_identity_and_parent() {
         .unwrap();
     for replacement in [
         "json_set(body,'$.orders[0].planning',json('true'))",
-        "json_set(body,'$.orders[0].owner','2')",
+        // Loading a live root takes its owner from the current appointment.
+        "json_set(body,'$.leader','2')",
         "json_set(body,'$.orders[1].acceptance','')",
         "json_set(body,'$.orders[1].owner','1')",
     ] {
