@@ -156,13 +156,27 @@ pub(in crate::store::work) fn request(
         };
         return page(db, audience, after, unread);
     }
-    models::check_fields(req, &["action", "notice_id", "stage"])?;
     let id = field(req, "notice_id")?;
     let stage = match field(req, "stage")? {
         "displayed" => "displayed_ms",
         "read" => "read_ms",
         _ => return invalid("invalid_notice_stage"),
     };
+    if req.get("assignment_ref").is_some() {
+        models::check_fields(
+            req,
+            &[
+                "action",
+                "notice_id",
+                "stage",
+                "assignment_ref",
+                "revision",
+                "operation_id",
+            ],
+        )?;
+        return planning::acknowledge(db, audience, req, stage);
+    }
+    models::check_fields(req, &["action", "notice_id", "stage"])?;
     let mut stmt = db.prepare(&format!("{SELECT} AND dedup=?2"))?;
     let mut rows = stmt.query(params![audience, id])?;
     let Some(row) = rows.next()? else {
