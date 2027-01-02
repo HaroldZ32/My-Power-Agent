@@ -59,6 +59,11 @@ fn assignment_matters_page_is_private_and_scoped_before_counts() {
     }
     advance(&mut s);
     let first = page(&mut s);
+    let explicit_nulls = s
+        .secretary(&json!({"action":"personal.matters","lane":null,"after":null}))
+        .unwrap()
+        .value;
+    assert_eq!(explicit_nulls, first);
     assert_eq!(
         first["counts"],
         json!({"decision":10,"active":0,"review":0,"closed":0}),
@@ -95,6 +100,19 @@ fn assignment_matters_page_is_private_and_scoped_before_counts() {
             .secretary(&json!({"action":"personal.matters",(k):mint_random_hex(10).unwrap()}))
             .is_err());
     }
+    // Deleted and superseded sessions must be filtered out before any
+    // stale alert can cause a private brief to be deserialized.
+    s.db.execute(
+        "UPDATE chat_sessions SET session=?",
+        [mint_random_hex(12).unwrap()],
+    )
+    .unwrap();
+    assert_eq!(
+        s.db.execute("UPDATE assignment_revisions SET sources='[{}]'", [])
+            .unwrap(),
+        10
+    );
+    assert_eq!(page(&mut s)["items"], json!([]));
     s.db.execute("DELETE FROM chat_sessions", []).unwrap();
     assert!(detail(&mut s, &refs[0]).is_err());
     assert_eq!(
