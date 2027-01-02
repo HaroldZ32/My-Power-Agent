@@ -872,6 +872,26 @@ fn configure_staffing_resume(available: &mut Vec<Value>) {
     });
 }
 
+fn manager_review_fields(role: &str, scope: &str) -> Value {
+    if role == "manager_issue" {
+        return json!({"choice":{"type":"string","enum":["wait","repair"]},
+            "issue_id":{"type":"string","description":"Required only for repair. Select a supplied issue."}});
+    }
+    let mut choices = vec!["wait", "move"];
+    if matches!(scope, "manager.move_once.v1" | "manager.both_once.v1") {
+        choices.push("move_once");
+    }
+    let mut fields = json!({});
+    if matches!(scope, "manager.cross_once.v1" | "manager.both_once.v1") {
+        choices.push("cross_once");
+        fields["project_ref"] = json!({"type":"string",
+            "description":"Required only for cross_once. Prefer this instance from cross_once.instances."});
+    }
+    choices.push("staff");
+    fields["choice"] = json!({"type":"string","enum":choices});
+    fields
+}
+
 fn coordinated_scope(role: &str, scope: &str, available: &mut [Value]) {
     let verification = role == "delegated_manager" && scope == "manager.verification.v1";
     if verification || scope == "coordinated" {
@@ -944,14 +964,8 @@ fn tools_for_env(
         }
         if matches!(role, "manager_coordination" | "manager_issue") {
             available.retain(|t| t["name"] == "whoami");
-            let fields = if role == "manager_issue" {
-                json!({"choice":{"type":"string","enum":["wait","repair"]},
-                    "issue_id":{"type":"string","description":"Required only for repair. Select a supplied issue."}})
-            } else if std::env::var("MPA_CHAT_SCOPE").as_deref() == Ok("manager.move_once.v1") {
-                json!({"choice":{"type":"string","enum":["wait","move","move_once","staff"]}})
-            } else {
-                json!({"choice":{"type":"string","enum":["wait","move","staff"]}})
-            };
+            let fields =
+                manager_review_fields(role, &std::env::var("MPA_CHAT_SCOPE").unwrap_or_default());
             available.push(tool(
                 "manager_submit",
                 "Recommend one option for the current review. This does not grant authority.",
@@ -2014,6 +2028,25 @@ mod tests {
 
     fn names(list: &[Value]) -> Vec<&str> {
         list.iter().filter_map(|t| t["name"].as_str()).collect()
+    }
+
+    #[test]
+    fn cross_once_fields_are_only_offered_for_the_negotiated_conflict() {
+        for (scope, cross, same) in [
+            ("", false, false),
+            ("manager.move_once.v1", false, true),
+            ("manager.cross_once.v1", true, false),
+            ("manager.both_once.v1", true, true),
+        ] {
+            let fields = manager_review_fields("manager_coordination", scope);
+            let choices = fields["choice"]["enum"].as_array().unwrap();
+            assert_eq!(choices.contains(&json!("cross_once")), cross);
+            assert_eq!(choices.contains(&json!("move_once")), same);
+            assert_eq!(fields.get("project_ref").is_some(), cross);
+            assert!(manager_review_fields("manager_issue", scope)
+                .get("project_ref")
+                .is_none());
+        }
     }
 
     #[test]

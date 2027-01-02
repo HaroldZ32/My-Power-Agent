@@ -2,6 +2,7 @@
 //! receipt and the controlled clock covers only this store thread.
 use super::*;
 use crate::store::test_clock;
+mod cross;
 
 fn projects(enabled: bool, level: i64) -> Store {
     let mut s = configured_manager();
