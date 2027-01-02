@@ -793,3 +793,86 @@ fn independent_snapshot_check_refuses_authors_and_records_the_verified_identity(
     assert!(proof["verifier_identity"].is_string());
     assert_eq!(proof["independent"], true);
 }
+
+#[tokio::test]
+async fn snapshot_assignment_requires_the_verified_child_tree_before_submission() {
+    let opaque = || agent_channel::store::mint_random_hex(12).unwrap();
+    let mut p = TestProject::new();
+    p.ws.root = p.ws.root.canonicalize().unwrap();
+    p.assignment(
+        r#"    path = Path("src/result")
+    if job.get("integration_check"):
+        assert not snap["write_paths"] and path.read_text() == job["acceptance"]
+        return dict(action="submit", passed=True, evidence=path.read_text())
+    token = job["outcome"]
+    submit = dict(action="submit", evidence=token)
+    if not info["is_leader"]:
+        if snap["write_paths"]:
+            path.write_text(token)
+        return submit
+    if not job.get("dispatch_scope"):
+        return submit
+    def children():
+        return [o for o in call("project_plan", action="queue")["orders"] if o["parent"] == job["id"]]
+    items = children()
+    child = dict(action="create", owner="62", scope=token, outcome=token, acceptance=token)
+    if not items:
+        return dict(action="wait", note=token, actions=[dict(child, write_paths=[])])
+    assert items[-1]["state"] == "SUBMITTED"
+    review = dict(action="accept", id=items[-1]["id"], note=token)
+    submit["actions"] = [review]
+    def reject(result, error):
+        reply = call("project_work", action="preview", result=result)
+        assert reply.get("error") == error, reply
+        assert children() == items
+    if len(items) == 1:
+        report = dict(orders=[items[0]["id"]], verifier="62", checks=token)
+        reject(dict(action="wait", note=token, actions=[review], integrate=report),
+               "snapshot_delivery_required")
+        return dict(action="wait", note=token, actions=[review, dict(child, write_paths=[str(path)])])
+    if not job.get("integration"):
+        assert not path.exists()
+        reject(submit, "snapshot_delivery_required")
+        group = dict(orders=[items[-1]["id"]])
+        pending = dict(action="wait", note=token, actions=[review], integrate=group)
+        reject(pending, "snapshot_delivery_required")
+        group.update(verifier=items[-1]["owner"], checks=token)
+        return pending
+    assert path.read_text() == token
+    reject(submit, "integration_not_selected")
+    return dict(submit, integration_id=job["integration"]["id"])"#,
+    );
+    let _daemon = p.start();
+    p.setup(&opaque());
+    let (local, mut dispatch) = enable_dispatch(&p).await;
+    // The manually created root can still submit without a candidate.
+    assert!(submitted(&p, 0)["orders"][0]["integration"].is_null());
+    let payload = opaque();
+    dispatch["request_id"] = json!(opaque());
+    dispatch["operation"] = json!({"kind":"create","work_kind":"change",
+        "write_scope":{"mode":"restricted","allow":["src"]},
+        "outcome":payload,"scope":opaque(),"acceptance":opaque(),"verification":opaque()});
+    let issued = local.conversation(dispatch).await.unwrap();
+    assert!(issued["order_id"].is_string(), "{issued}");
+    let board = submitted(&p, 1);
+    let root = &board["orders"][1];
+    assert_eq!(root["id"], issued["order_id"]);
+    assert_eq!(root["integration"]["state"], "ready");
+    assert_eq!(board["project_version"]["revision"], 1);
+    p.write(json!({"action":"automatic","on":false}));
+    let version = p.work(approve(&p.board(), 1));
+    assert_eq!(version["snapshot_id"], root["integration"]["snapshot_id"]);
+    assert_eq!(version["verification"]["owner"], "62");
+    assert_eq!(version["verification"]["independent"], false);
+    assert_eq!(version["verification"]["evidence"], payload);
+    let dest = p.ws.root.join("export");
+    let order = create(&p, &version, "directory", &dest);
+    let approved = p.write(authorization(&p, &order));
+    let done = p.work(request(&approved, "execute"));
+    assert_eq!(done["state"], "SUCCEEDED", "{done}");
+    assert_eq!(
+        fs::read_to_string(dest.join("src/result")).unwrap(),
+        payload
+    );
+    assert!(!p.source.join("src/result").exists());
+}
