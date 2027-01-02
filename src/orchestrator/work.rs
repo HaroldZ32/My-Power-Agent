@@ -2,6 +2,7 @@
 //! the resident watchdog registry, so an expected stop cannot respawn one.
 mod candidate;
 mod continuation;
+mod git_input;
 mod interaction;
 mod local;
 mod meeting;
@@ -157,6 +158,7 @@ impl ControlPlaneHandle {
     > {
         let mut deferred = Vec::new();
         let mut reserved = None;
+        let mut git_input = None;
         let mut guard = None;
         loop {
             let job = self
@@ -164,8 +166,25 @@ impl ControlPlaneHandle {
                     installed: Self::installed_harnesses(),
                     deferred: deferred.clone(),
                     reserved: reserved.take(),
+                    git_input: git_input.take(),
                 })
                 .await?;
+            if let Some(target) = job.get("probe_git") {
+                drop(guard.take());
+                let paths = self.orchestrator().paths.clone();
+                let target = target.clone();
+                git_input = Some(
+                    tokio::task::spawn_blocking(move || {
+                        let input = git_input::read(&paths, &target).ok();
+                        json!({"target":target, "input":input})
+                    })
+                    .await
+                    .map_err(|_| {
+                        crate::control_plane::ControlError::Internal("git_probe_stopped".into())
+                    })?,
+                );
+                continue;
+            }
             let Some(owner) = job["idle_candidate"].as_str() else {
                 if !job["dialogue"].is_object() {
                     guard = None;

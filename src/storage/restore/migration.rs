@@ -405,7 +405,17 @@ fn fingerprints(
     } else {
         &[]
     };
-    for &table in tables.iter().chain(dispatch).chain(assignments) {
+    let retries = if kind == Kind::Mailbox {
+        database::retries::TABLES
+    } else {
+        &[]
+    };
+    for &table in tables
+        .iter()
+        .chain(dispatch)
+        .chain(assignments)
+        .chain(retries)
+    {
         if has_table(db, table)? {
             let width = db
                 .prepare(&format!("SELECT * FROM {table}"))?

@@ -33,6 +33,8 @@ fn restore_checks_projected_counts_after_upgrading_an_older_mailbox() {
         ("migration_counts_v59", "dispatch_call_items"),
         ("migration_counts_v60", "staffing_drafts"),
         ("migration_counts_v61", "assignment_outbox"),
+        ("migration_counts_v64", "work_retry_attempts"),
+        ("migration_counts_v64", "work_retry_limits"),
     ] {
         let f = Fixture::new();
         let bundle = f.root.join("bundle");

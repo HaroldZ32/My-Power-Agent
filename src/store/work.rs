@@ -36,6 +36,7 @@ mod promotion;
 mod protocol;
 mod questions;
 mod resident;
+mod retries;
 pub(super) use resident::initialize_resident_inbox;
 mod resolution;
 pub(super) use composition::initialize_compositions;
@@ -224,6 +225,7 @@ pub enum WorkCommand {
         installed: Vec<&'static str>,
         deferred: Vec<String>,
         reserved: Option<String>,
+        git_input: Option<Value>,
     },
     ObserveRun {
         run: String,
@@ -332,6 +334,10 @@ struct Order {
     prior_authors: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input_baseline: Option<String>,
+    // Writer 63 could leave a definitely-unsent Run with no input key.
+    // Keep the pre-edit requirement so a later return to it is recognizable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial_requirement: Option<String>,
     hold: bool,
     approval: bool,
     state: String,
@@ -1111,6 +1117,7 @@ impl Board {
                 .get("input_baseline")
                 .map(|_| field(r, "input_baseline").map(str::to_owned))
                 .transpose()?,
+            initial_requirement: None,
             prior_authors: BTreeSet::new(),
             require_independent,
             feedback: vec![],
@@ -1232,6 +1239,9 @@ impl Board {
             target.meeting_decision = reserved;
         }
         if prior != meetings::requirement(target) {
+            if target.initial_requirement.is_none() {
+                target.initial_requirement = Some(field(&prior, "revision")?.into());
+            }
             target.decisions.clear();
         }
         for o in &mut self.orders {
@@ -1302,6 +1312,7 @@ impl Board {
                 // Revoke this attempt now. The worker retains the resource
                 // slot until its host has actually stopped and sealed.
                 dispatch::end(db, run, "cancelled")?;
+                retries::settle(db, run, retries::Outcome::Unknown)?;
             }
         }
         if r["action"] == "accept" {
@@ -1963,6 +1974,12 @@ fn history(db: &Connection, project: &str, req: &Value, view: HistoryView) -> Re
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({"events":rows,"cursor":rows.last().map(|r|&r["seq"])}))
 }
+struct Schedule<'a> {
+    deferred: &'a [String],
+    reserved: Option<&'a str>,
+    git_input: Option<Value>,
+}
+
 impl Store {
     pub(super) fn work_request(
         &mut self,
@@ -2318,6 +2335,8 @@ impl Store {
             composition::retry(tx, &p, &mut b, field(req, "id")?)?
         } else if action == "run.reconcile" && actor == "0" {
             liveness::reconcile(tx, &p, &mut b, req)?
+        } else if action == "run.retry_limit" && actor == "0" && req.get("_device").is_none() {
+            retries::limit(tx, &p, &b, req)?
         } else if action.starts_with("knowledge.") {
             knowledge::edit(tx, &p, &b, actor, req)?
         } else if action.starts_with("relation.") {
@@ -2409,7 +2428,7 @@ impl Store {
         Ok(b.notify(&p, before, result))
     }
 
-    fn next_work(&mut self, schedule: Option<(&[String], Option<&str>)>) -> Result<ControlOutcome> {
+    fn next_work(&mut self, schedule: Option<Schedule<'_>>) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
         if crate::storage::maintenance::blocked(&tx)? {
             return Ok(ControlOutcome::plain(Value::Null));
@@ -2502,7 +2521,7 @@ impl Store {
             return Ok(job);
         }
         let Some((p, mut b, idx)) = selected else {
-            let next = direct::dialogue::next(&tx, schedule)?;
+            let next = direct::dialogue::next(&tx, schedule.map(|s| (s.deferred, s.reserved)))?;
             tx.commit()?;
             return Ok(ControlOutcome::plain(next));
         };
@@ -2548,6 +2567,32 @@ impl Store {
             tx.commit()?;
             return Ok(changed(&p.name, json!({"stale":true})));
         }
+        // Resolve managed Git objects outside this transaction. Selecting a
+        // different job, project instance or revision invalidates the probe.
+        let git_input = if schedule.is_some()
+            && p.snapshot_id.is_none()
+            && b.orders[idx]
+                .git_check
+                .as_ref()
+                .is_none_or(|check| !check["commit"].is_string())
+        {
+            let order = &b.orders[idx];
+            let target = json!({"project":p.name, "uid":knowledge::uid(&tx,&p.name)?,
+                "order":order.id,"version":order.version,"owner":order.owner,
+                "leader":b.leader(&order.owner),"appointment":b.appointments.get(&order.owner)});
+            let Some(observed) = schedule
+                .and_then(|s| s.git_input)
+                .filter(|v| v["target"] == target)
+            else {
+                return Ok(ControlOutcome::plain(json!({"probe_git":target})));
+            };
+            Some(observed["input"].clone())
+        } else {
+            None
+        };
+        // The verified input and runtime become known during claim. On
+        // exhaustion discard every provisional effect, including any pins.
+        tx.execute_batch("SAVEPOINT prepare_attempt")?;
         let o = &mut b.orders[idx];
         if resuming {
             o.scope_request["resumed"] = json!(run);
@@ -2616,10 +2661,31 @@ impl Store {
             };
         }
         result["appointment"] = json!(b.appointments.get(&o.owner));
+        if let Some(git) = git_input {
+            result["git_input"] = git;
+        }
         result["receipts"] = interaction::history(&tx, &p.name, &o.id, &o.owner)?;
         result["continuation"] = continuation::context(&tx, &p, &b, o)?;
         environment::claim(&tx, &p, &result)?;
         admission::begin(&tx, &p, o, &run)?;
+        if let Some(reason) = retries::reserve(&tx, &p, o, &result)? {
+            tx.execute_batch("ROLLBACK TO prepare_attempt; RELEASE prepare_attempt;")?;
+            let mut board = Board::load(&tx, &p)?;
+            let i = board.index(&o.id)?;
+            let paused = &mut board.orders[i];
+            paused.state = "WAITING".into();
+            paused.note = reason.into();
+            paused.version += 1;
+            paused.attach_options(&json!({"options":[]}))?;
+            if let Some(parent) = paused.parent.clone() {
+                board.wake_parent(&parent);
+            }
+            board.version += 1;
+            board.save(&tx, &p.name)?;
+            tx.commit()?;
+            return Ok(changed(&p.name, json!({"stale":true,"reason":reason})));
+        }
+        tx.execute_batch("RELEASE prepare_attempt")?;
         result.as_object_mut().unwrap().remove("reviews");
         result.as_object_mut().unwrap().remove("questions");
         log(
@@ -3052,9 +3118,14 @@ impl Store {
                 deferred,
                 reserved,
                 installed,
+                git_input,
             } => {
                 environment::observe_installed(&self.db, &installed)?;
-                self.next_work(Some((&deferred, reserved.as_deref())))
+                self.next_work(Some(Schedule {
+                    deferred: &deferred,
+                    reserved: reserved.as_deref(),
+                    git_input,
+                }))
             }
             WorkCommand::ObserveRun { run, update } => environment::observe(&self.db, &run, update),
             WorkCommand::Active { run } if run.starts_with("DM-") => Ok(ControlOutcome::plain(

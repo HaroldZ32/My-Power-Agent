@@ -422,6 +422,7 @@ impl Report {
             .chain(["dispatch_call_items"].iter())
             .chain(database::staffing::TABLES)
             .chain(database::assignments::TABLES)
+            .chain(database::retries::TABLES)
         {
             let count = if has_table(db, table)? {
                 let filter = if matches!(table, "order_dispatch" | "project_pauses") {
