@@ -141,8 +141,12 @@ pub(super) fn reserve(
     row: &Value,
     checked: &Value,
     body: &mut Value,
+    consider_cross: bool,
 ) -> Result<()> {
-    if row["options"]["move"]["candidate"].is_object() || body["cross_once"].is_object() {
+    // A pair of projects sharing an owner can have no alternative within
+    // either project. Observe availability before reserving a cross-project
+    // proposal, not after the proposal would already have needed it.
+    if row["options"]["move"]["candidate"].is_object() || consider_cross {
         body["checks"] = stamp(db, m, row, checked)?;
     }
     Ok(())

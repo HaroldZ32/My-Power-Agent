@@ -225,7 +225,10 @@ pub(super) fn handle(
         let ticket = mint_random_hex(16)?;
         let mut body = json!({"epoch":m["epoch"],"ticket":ticket,
             "result":{"status":"reviewing","next":"user_or_leader"}});
-        actions::reserve(tx, m, row, gen, &mut body)?;
+        let consider_cross = cross_priority
+            && hosts.is_some()
+            && row["requests"].as_array().is_some_and(|r| r.len() == 2);
+        actions::reserve(tx, m, row, gen, &mut body, consider_cross)?;
         let mut input = offer(row, &body["checks"])?;
         body["source"] = input.clone();
         if let Some(installed) = hosts
