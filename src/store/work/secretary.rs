@@ -254,7 +254,7 @@ impl Service {
         )?;
         self.policy = policy;
         self.bindings = bindings;
-        self.save_settings(tx)
+        self.save_settings(tx, None)
     }
 
     // A model change must not silently rebind a deleted project, source or
@@ -263,6 +263,7 @@ impl Service {
         if r["version"] != self.version {
             return conflict("secretary_policy_changed");
         }
+        let mut changed_access = None;
         if r["action"] == "timezone" {
             let next_tz = match r.get("timezone") {
                 None | Some(Value::Null) => None,
@@ -293,6 +294,7 @@ impl Service {
             }
         } else {
             let project = field(r, "project")?;
+            changed_access = Some(project);
             let p = Store::query_project(tx, project)?
                 .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
             let uid = knowledge::uid(tx, project)?;
@@ -335,12 +337,12 @@ impl Service {
             }
         }
         self.version += 1;
-        self.save_settings(tx)
+        self.save_settings(tx, changed_access)
     }
 
-    fn save_settings(&mut self, tx: &Transaction<'_>) -> Result<Value> {
+    fn save_settings(&mut self, tx: &Transaction<'_>, access: Option<&str>) -> Result<Value> {
         let previous = Self::load(tx)?;
-        self.record_work_grants(&previous);
+        self.record_work_grants(&previous, access);
         tx.execute(
             "UPDATE secretary_service SET version=?,policy=?,bindings=? WHERE slot=1",
             params![

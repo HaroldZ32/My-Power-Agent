@@ -5,6 +5,7 @@ mod attention;
 mod coordinated;
 mod disclosed;
 mod execution;
+mod scope;
 
 fn begin_turn(s: &mut Store) -> Value {
     let key = mint_random_hex(16).unwrap();
