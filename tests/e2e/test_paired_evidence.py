@@ -337,6 +337,124 @@ class Paired(unittest.TestCase):
         self.assertIn("too_few_pairs", result["by_kind"]["software"]["reasons"])
         self.assertIn("non_observational", result["overall"]["reasons"])
 
+    def test_b_metrics_use_paired_differences_and_separate_kind_denominators(self):
+        plan, runs = sample("B")
+        runs[0]["human"]["events"] = [[1, "coordinate", 0, 10], [1, "coordinate", 0, 10],
+                                      [2, "coordinate", 5, 20]]
+        runs[3]["human"]["events"][0][-1] = 20
+        runs[5]["human"]["events"][0][-1] = 50
+        runs[1]["goals"][0]["accepted_ms"] = 270
+        runs[5]["goals"][0]["accepted_ms"] = 327
+        runs[1]["quality"]["amount_errors"] = 1
+        for run, amount in zip(runs, (8, 1, 1, 2, 9, 10)):
+            run["bill"]["amount"] = amount
+        result = replay(plan, runs)
+        first = result["pairs"][0]["metrics"]
+        self.assertEqual(first["coordination_count"], dict(baseline=2, candidate=1, delta=-1, direction="lower"))
+        self.assertEqual(first["amount_errors"]["direction"], "higher")
+        all_metrics = result["overall"]["metrics"]
+        self.assertEqual(all_metrics["coordination_ms"]["delta"], dict(
+            n=3, median=0, worst=30, lower=1, equal=1, higher=1, uncompared=0))
+        self.assertEqual(all_metrics["accepted_ms"]["delta"]["worst"], 27)
+        invoices = all_metrics["invoice"]
+        self.assertEqual(invoices["baseline"], dict(n=3, median=8, worst=9))
+        self.assertEqual(invoices["candidate"], dict(n=3, median=2, worst=10))
+        self.assertEqual(invoices["delta"]["median"], 1)  # Not the difference of the two medians.
+        software = result["by_kind"]["software"]["metrics"]
+        self.assertEqual(software["invoice"]["delta"]["median"], -3)
+        self.assertEqual(software["accepted_ms"]["delta"]["median"], -1.5)
+        self.assertEqual(result["by_kind"]["noncode"]["metrics"]["invoice"]["delta"]["n"], 1)
+        self.assertIn("joint_errors", result["overall"]["reasons"])
+
+    def test_b_failed_spend_and_bounds_do_not_become_cost_or_time_savings(self):
+        plan, runs = sample("B")
+        runs[0]["bill"]["basis"] = "upper"
+        runs[3]["bill"]["unit"] = 2
+        runs[5]["bill"]["amount"] = 11
+        runs[5]["goals"] = [dict(id=3, state="failed")]
+        del runs[0]["human"], runs[2]["quality"]
+        overall = replay(plan, runs)["overall"]
+        metrics = overall["metrics"]
+        self.assertEqual((overall["pairs"], overall["candidate"]["attempted"]), (3, 3))
+        self.assertEqual(overall["decision"], "stop")
+        self.assertEqual(metrics["invoice"]["candidate"], dict(n=2, median=10.5, worst=11))
+        self.assertEqual(metrics["invoice"]["delta"], dict(
+            n=0, median=None, worst=None, lower=0, equal=0, higher=0, uncompared=3))
+        self.assertIsNone(overall["candidate"]["invoice_total"])
+        self.assertEqual(overall["baseline"]["cost_covered"], 3)
+        self.assertEqual(metrics["coordination_ms"]["delta"]["n"], 1)
+        self.assertEqual(metrics["wrong_versions"]["delta"]["uncompared"], 2)
+        self.assertEqual(metrics["omissions"]["baseline"]["n"], 2)
+
+    def test_c_review_coverage_distinguishes_zero_missing_and_lost_repairs(self):
+        plan, runs = sample("C")
+        runs[0]["review"].update(false_positives=2, fix_ms=11)
+        runs[3]["review"].update(found=[], repaired=[], false_positives=3, fix_ms=6)
+        del runs[5]["review"]
+        result = replay(plan, runs)
+        metrics = result["overall"]["metrics"]
+        self.assertEqual(metrics["found_count"]["candidate"], dict(n=2, median=1, worst=0))
+        self.assertEqual(metrics["repaired_count"]["delta"]["worst"], -1)
+        self.assertEqual(metrics["false_positives"]["delta"], dict(
+            n=2, median=0.5, worst=3, lower=1, equal=0, higher=1, uncompared=1))
+        self.assertEqual(metrics["fix_ms"]["delta"]["median"], -2.5)
+        self.assertIsNone(result["pairs"][2]["metrics"]["fix_ms"]["direction"])
+        self.assertEqual(result["pairs"][1]["lost_repairs"], [1])
+        self.assertIn("review_missing", result["overall"]["reasons"])
+
+    def test_d_cutoff_metrics_keep_wait_unions_and_direction_of_throughput(self):
+        plan, runs = sample("D")
+        plan["scope"] = "observed"
+        runs[0]["waits"] = [["resource", 0, 60], ["rate_limit", 20, 80],
+                            ["rate_limit", 20, 40], ["rework", 70, 90]]
+        runs[1]["waits"] = [["resource", 20, 40], ["rate_limit", 0, 30]]
+        runs[0]["goals"][1] = dict(id=11, state="pending", progress_ms=60)
+        runs[3]["goals"][1] = dict(id=12, state="pending", progress_ms=100)
+        result = replay(plan, runs)
+        first = result["pairs"][0]["metrics"]
+        self.assertEqual(first["rate_limit_ms"], dict(baseline=60, candidate=30, delta=-30, direction="lower"))
+        self.assertEqual(first["resource_wait_ms"]["delta"], -40)
+        self.assertEqual(first["total_wait_ms"]["delta"], -50)
+        self.assertEqual(first["ordinary_max_wait_ms"]["delta"], -20)
+        self.assertIsNone(first["invoice"]["delta"])
+        overall = result["overall"]
+        self.assertEqual(overall["metrics"]["accepted"]["delta"], dict(
+            n=3, median=0, worst=-1, lower=1, equal=1, higher=1, uncompared=0))
+        self.assertEqual(overall["metrics"]["ordinary_max_wait_ms"]["delta"]["worst"], 60)
+        self.assertEqual(overall["metrics"]["accepted_ms"]["delta"]["n"], 1)
+        self.assertEqual(overall["decision"], "continue_trial")
+
+    def test_d_incomplete_or_unconfirmed_windows_do_not_supply_directions(self):
+        plan, runs = sample("D")
+        runs[1]["elapsed_ms"] -= 1
+        del runs[3]["adoption"], runs[5]["waits"]
+        runs[5]["goals"][1] = dict(id=13, state="pending")
+        result = replay(plan, runs)
+        overall = result["overall"]
+        self.assertEqual((overall["pairs"], overall["faster"]), (3, 3))
+        self.assertEqual(overall["metrics"]["usable_ms"]["delta"]["n"], 1)
+        self.assertEqual(overall["metrics"]["ordinary_max_wait_ms"]["delta"]["n"], 0)
+        pressure = overall["metrics"]["rate_limit_ms"]
+        self.assertEqual(pressure["candidate"], dict(n=2, median=0, worst=0))
+        self.assertEqual(pressure["delta"]["uncompared"], 3)
+        self.assertIsNone(result["pairs"][2]["metrics"]["rate_limit_ms"]["candidate"])
+        self.assertEqual(overall["decision"], "on_demand")
+
+    def test_metrics_keep_missing_sides_and_out_of_order_pairs_without_credit(self):
+        for group in ("B", "C", "D"):
+            plan, runs = sample(group)
+            runs[0]["start_ms"] += 2
+            result = replay(plan, runs[:3])
+            stats = result["overall"]["metrics"]["active_ms"]
+            self.assertEqual((stats["baseline"]["n"], stats["candidate"]["n"]), (2, 1))
+            self.assertEqual(stats["delta"]["uncompared"], 3)
+            self.assertIn("order_mismatch", result["pairs"][0]["reasons"])
+            self.assertEqual(result["pairs"][2]["metrics"]["invoice"],
+                             dict(baseline=None, candidate=None, delta=None, direction=None))
+        result = replay(*sample("A"))
+        self.assertNotIn("metrics", result["overall"])
+        self.assertNotIn("metrics", result["pairs"][0])
+
     def test_c_only_independently_confirmed_extra_repairs_count(self):
         plan, runs = sample("C")
         runs[1]["review"]["worthwhile"] = False
