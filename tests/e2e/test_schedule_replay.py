@@ -24,6 +24,30 @@ def fact(key, start=0, end=100, **kwargs):
 
 
 class Replay(unittest.TestCase):
+    def test_move_once_preserves_original_head_and_counts_the_actual_yield(self):
+        baseline = head("first")
+        sample = page(turn(1, baseline), turn(2, head("other"), baseline))
+        first = sample["turns"][0]
+        first.update(actual="next", move_once=dict(head("next"), project="first", instance="first"))
+        a, b = replay(sample)["decisions"]
+        self.assertEqual((a["actual"], a["suggested"]), ("next", "first"))
+        self.assertEqual(a["not_adopted"], "manager_move_once")
+        self.assertEqual(b["candidates"][1]["skips_before"], 1)
+        first["move_once"]["instance"] = "other"
+        with self.assertRaises(ValueError):
+            replay(sample)
+
+    def test_move_once_uses_the_selected_identity_and_excludes_busy_replacements(self):
+        selected = dict(head("next"), instance="first", project="first")
+        shifted = dict(turn(1, head("first")), actual="next", move_once=selected)
+        replay(page(shifted, turn(2, selected)))
+        with self.assertRaises(ValueError):
+            replay(page(shifted, turn(2, dict(selected, owner="other"))))
+        with self.assertRaises(ValueError):
+            replay(page(shifted, turn(2, selected, active=["1"])))
+        with self.assertRaises(ValueError):
+            replay(page(turn(1, selected), dict(shifted, at_ms=2, attempt="2", active=["1"])))
+
     def test_actual_losses_trigger_third_alert_then_next_safe_slot(self):
         sample = page(*(turn(i, head(str(i), 10), head("n")) for i in range(1, 6)))
         facts = [fact(str(i), last_safe_ms=1) for i in range(1, 5)]
