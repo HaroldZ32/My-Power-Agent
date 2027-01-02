@@ -162,7 +162,7 @@ fn timeline(t: &Tray) -> (Vec<Line<'static>>, String) {
             .fg(GOLD),
         );
         tr("Enter  Check outcome", "Enter  进入项目核查")
-    } else if item["state"] == "submitted" {
+    } else if item["state"] == "submitted" && t.has_result() {
         tr("Enter  View project result", "Enter  查看项目交付结果")
     } else if t.has_result() {
         tr(
@@ -385,6 +385,8 @@ impl Tray {
         } else {
             let heading_text = if self.confirm.is_some() {
                 tr("No effect · makes order runnable", "确认未生效后可重新执行")
+            } else if self.result.is_some() && self.detail["state"] == "accepted" {
+                tr("Accepted delivery", "已验收的交付结果")
             } else if self.result.is_some() {
                 tr(
                     "Team submission · check before accepting",
@@ -412,19 +414,36 @@ impl Tray {
             }
             let (lines, hint) = if let Some(result) = &self.result {
                 let target = &self.detail["target"];
-                let mut lines = vec![Line::from(format!(
-                    "{}   {}   v{}",
-                    safe(&target["project"]),
-                    safe(&target["order_id"]),
-                    target["order_version"]
-                ))
-                .fg(ACCENT)];
+                let mut lines = Vec::new();
+                if let Some(path) = self.trial_folder() {
+                    lines.push(Line::from(tr("Private trial folder", "本机试用副本目录")).fg(GOLD));
+                    lines.push(Line::from(path.to_owned()).fg(ACCENT).bold());
+                    lines.push(Line::from(tr(
+                        "Inspect the files before running them. Changes here leave the accepted version intact.",
+                        "运行前请先检查文件。修改此副本不会改变已验收版本。",
+                    )));
+                    lines.push(Line::default());
+                }
+                lines.push(
+                    Line::from(format!(
+                        "{}   {}   v{}",
+                        safe(&target["project"]),
+                        safe(&target["order_id"]),
+                        target["order_version"]
+                    ))
+                    .fg(ACCENT),
+                );
                 lines.extend(
                     visible(result)
                         .lines()
                         .map(|line| Line::from(line.to_owned())),
                 );
-                let action = if self.detail["state"] == "submitted" {
+                let action = if self.offers_trial() {
+                    tr(
+                        "T  Get trial files here · Enter  Open order",
+                        "T  取回本机试用副本 · Enter  打开工单",
+                    )
+                } else if self.detail["state"] == "submitted" && self.has_result() {
                     tr("Enter  Accept or return", "Enter  验收或退回")
                 } else {
                     tr("Enter  Open order", "Enter  打开工单")

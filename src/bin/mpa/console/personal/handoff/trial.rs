@@ -103,6 +103,20 @@ impl App {
 mod tests {
     use super::*;
 
+    #[test]
+    fn project_only_assignment_or_inherited_version_hides_directory_delivery() {
+        let board =
+            json!({"project":opaque(),"instance":opaque(),"project_version":{"revision":1}});
+        let mut goal = json!({"integration":{"revision":1,"snapshot_id":opaque()}});
+        assert!(local_order(&board, &goal).is_some());
+        goal["dispatch_scope"] = json!({"local_only":true});
+        assert!(local_order(&board, &goal).is_none());
+        let mut inherited = board;
+        inherited["project_version"]["local_only"] = json!(true);
+        goal["dispatch_scope"]["local_only"] = json!(false);
+        assert!(local_order(&inherited, &goal).is_none());
+    }
+
     fn opaque() -> String {
         nonce().unwrap()
     }

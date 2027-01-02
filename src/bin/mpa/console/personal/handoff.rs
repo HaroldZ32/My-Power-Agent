@@ -143,7 +143,14 @@ fn tray_handoff_rejects_malformed_or_outdated_versions() {
     }
 }
 
+fn project_only(board: &Value, goal: &Value) -> bool {
+    board["project_version"]["local_only"] == true || goal["dispatch_scope"]["local_only"] == true
+}
+
 fn local_order(board: &Value, goal: &Value) -> Option<Value> {
+    if project_only(board, goal) {
+        return None;
+    }
     let project = board["project"].as_str()?;
     if project.is_empty() || project.contains(['/', '\\']) || project.contains(char::is_control) {
         return None;
@@ -441,7 +448,13 @@ impl App {
             "Y  仅验收 · R  退回等操作 · Esc  稍后",
         )
         .to_owned();
-        if let Some(order) = &local {
+        if project_only(&board, goal) {
+            body.push('\n');
+            body.push_str(tr(
+                "Project only. Acceptance keeps the files in the project. Directory export is disabled.",
+                "成果仅限项目内使用。验收后文件保留在项目中，不能导出到其他目录。",
+            ));
+        } else if let Some(order) = &local {
             body.push_str(&format!(
                 "\n{}  {:?}\n{}",
                 tr(
@@ -534,6 +547,12 @@ impl App {
             project,
             accepted["revision"]
         );
+        if client.uses_local_socket() && accepted["snapshot_id"].is_string() {
+            self.notice.push_str(tr(
+                " · Retrieve files from F7 → Completed → Original request → V → T",
+                " · 取回文件请按 F7 → 已结束 → 原交办 → V → T",
+            ));
+        }
         if op == Operation::PrepareLocal {
             let r = self
                 .prepare_delivery_review(client, &project, &accepted, local.ok_or(STALE)?)

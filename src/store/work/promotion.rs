@@ -129,14 +129,18 @@ pub(super) fn verify(
 
 pub(super) fn head(db: &Connection, uid: &str) -> Result<Value> {
     Ok(db.query_row(
-        "SELECT p.head,p.revision,s.root FROM snapshot_projects p
-        LEFT JOIN snapshots s ON s.uid=p.uid AND s.id=p.head WHERE p.uid=?",
+        "SELECT p.head,p.revision,s.root,v.receipt->>'local_only' FROM snapshot_projects p
+        LEFT JOIN snapshots s ON s.uid=p.uid AND s.id=p.head
+        LEFT JOIN snapshot_versions v ON v.uid=p.uid AND v.revision=p.revision AND v.snapshot_id=p.head
+        WHERE p.uid=?",
         [uid],
         |r| {
-            Ok(
-                json!({"snapshot_id":r.get::<_,String>(0)?,"revision":r.get::<_,i64>(1)?,
-            "root":r.get::<_,Option<String>>(2)?}),
-            )
+            let mut head = json!({"snapshot_id":r.get::<_,String>(0)?,"revision":r.get::<_,i64>(1)?,
+                "root":r.get::<_,Option<String>>(2)?});
+            if r.get::<_,Option<bool>>(3)? == Some(true) {
+                head["local_only"] = json!(true);
+            }
+            Ok(head)
         },
     )?)
 }

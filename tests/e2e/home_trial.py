@@ -11,26 +11,39 @@ from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 
 
+def create_goal(lab):
+    lab.profile("engineering")
+    lab.new_project(PROJECT, {"verify_login.py": CHECK, "login.py": "# stub"})
+    for agent in (LEAD, DEV, QA):
+        lab.spawn(agent)
+        lab.write(PROJECT, action="join", agent=agent, harness="pi", profile_id="engineering", revision=1)
+    lab.write(PROJECT, action="leader", agent=LEAD)
+    return lab.write(PROJECT, action="create", outcome=nonce(), scope=nonce(), acceptance=nonce(),
+                     write_paths=["login.py"], require_independent=True)["id"]
+
+
+def start_goal(lab, engine, goal):
+    login_workflow(lab, engine, goal, LEAD, DEV, QA)
+    lab.write(PROJECT, action="automatic", on=True)
+
+
+def submitted_goal(lab):
+    b = lab.until(lambda: lab.board(PROJECT), lambda v: v["orders"][0]["state"] in
+                  ("SUBMITTED", "FAILED", "CANCELLED"), timeout=45)
+    goal = b["orders"][0]
+    assert goal["state"] == "SUBMITTED", goal.get("note")
+    return goal
+
+
 def exercise(lab):
     with ExitStack() as stack:
         engine = lab.account(stack, "engineering", LEAD, "pi")
         chat = setup(lab, stack, None)
-        lab.profile("engineering")
-        lab.new_project(PROJECT, {"verify_login.py": CHECK, "login.py": "# stub"})
-        for agent in (LEAD, DEV, QA):
-            lab.spawn(agent)
-            lab.write(PROJECT, action="join", agent=agent, harness="pi", profile_id="engineering", revision=1)
-        lab.write(PROJECT, action="leader", agent=LEAD)
-        goal = lab.write(PROJECT, action="create", outcome=nonce(), scope=nonce(), acceptance=nonce(),
-                         write_paths=["login.py"], require_independent=True)
-        login_workflow(lab, engine, goal["id"], LEAD, DEV, QA)
-        lab.write(PROJECT, action="automatic", on=True)
+        start_goal(lab, engine, create_goal(lab))
         with Terminal(lab).open("zh", 146, 48) as tty:
             draft = nonce()
             tty.paste(draft)
-            b = lab.until(lambda: lab.board(PROJECT), lambda v: v["orders"][0]["state"] in
-                          ("SUBMITTED", "FAILED", "CANCELLED"), timeout=45)
-            assert b["orders"][0]["state"] == "SUBMITTED", b["orders"][0].get("note")
+            submitted_goal(lab)
             tty.wait("待你验收 1", also=(draft,))
             tty.keys("F6")
             tty.wait("生成本机试用副本", also=("仅验收", "退回"))
