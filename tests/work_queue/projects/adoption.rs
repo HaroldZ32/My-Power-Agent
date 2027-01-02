@@ -1,4 +1,6 @@
 use super::*;
+#[path = "adoption/chain.rs"]
+mod chain;
 #[path = "adoption/natural_expiry.rs"]
 mod natural_expiry;
 #[path = "adoption/revocation.rs"]

@@ -105,6 +105,9 @@ pub(super) fn edit(db: &Connection, p: &ProjectRecord, actor: &str, r: &Value) -
             {
                 return invalid("outside_relation");
             }
+            if !required::origin_current(db, &here, key, rev)? {
+                return conflict(required::BLOCKED);
+            }
             let mut public = json!({"kind":entry["kind"],"applies_to":entry["applies_to"],"module":link["module"]});
             for key in r["fields"]
                 .as_array()
@@ -139,24 +142,51 @@ pub(super) fn read(db: &Connection, scope: &str, r: &Value) -> Result<Value> {
     if link["from"] != scope {
         return invalid("outside_relation");
     }
-    let mut st=db.prepare("SELECT x.body FROM project_exports x JOIN project_knowledge k ON k.uid=? AND k.id=x.entry AND k.revision=x.revision
+    let mut st=db.prepare("SELECT x.entry,x.revision FROM project_exports x JOIN project_knowledge k ON k.uid=? AND k.id=x.entry AND k.revision=x.revision
         WHERE x.link=? AND k.state='ACTIVE' AND (?3 IS NULL OR x.entry=?3) AND (?4 IS NULL OR x.revision=?4)
-        AND instr(lower(x.body),lower(?5))>0 AND (?6 IS NULL OR json_extract(x.body,'$.entry.kind')=?6)
-        AND (?7 IS NULL OR json_extract(x.body,'$.entry.module')=?7)
-        ORDER BY x.rowid DESC LIMIT ?8 OFFSET ?9")?;
-    let rows = st.query_map(
-        params![
-            link["to"].as_str(),
-            id,
-            r["id"].as_str(),
-            r["revision"].as_i64(),
-            r["query"].as_str().unwrap_or_default(),
-            r["kind"].as_str(),
-            r["module"].as_str(),
-            r["limit"].as_i64().unwrap_or(12).clamp(1, 32),
-            r["offset"].as_i64().unwrap_or(0).max(0)
-        ],
-        |row| stored_json(row.get(0)?),
+        ORDER BY x.rowid DESC")?;
+    let mut projection = db.prepare_cached(
+        "SELECT body FROM project_exports WHERE link=?1 AND entry=?2 AND revision=?3
+        AND instr(lower(body),lower(?4))>0 AND (?5 IS NULL OR json_extract(body,'$.entry.kind')=?5)
+        AND (?6 IS NULL OR json_extract(body,'$.entry.module')=?6)",
     )?;
-    Ok(json!({"items":rows.collect::<rusqlite::Result<Vec<Value>>>()?}))
+    let provider = field(&link, "to")?;
+    let rows = st.query_map(
+        params![provider, id, r["id"].as_str(), r["revision"].as_i64()],
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    let limit = r["limit"].as_i64().unwrap_or(12).clamp(1, 32) as usize;
+    let mut skip = r["offset"].as_i64().unwrap_or(0).max(0);
+    let mut items = Vec::new();
+    for row in rows {
+        let (entry, revision) = row?;
+        if !required::origin_current(db, provider, &entry, revision)? {
+            continue;
+        }
+        let Some(item) = projection
+            .query_row(
+                params![
+                    id,
+                    entry,
+                    revision,
+                    r["query"].as_str().unwrap_or_default(),
+                    r["kind"].as_str(),
+                    r["module"].as_str()
+                ],
+                |row| stored_json(row.get(0)?),
+            )
+            .optional()?
+        else {
+            continue;
+        };
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        items.push(item);
+        if items.len() == limit {
+            break;
+        }
+    }
+    Ok(json!({"items":items}))
 }
