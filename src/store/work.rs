@@ -398,6 +398,10 @@ struct Order {
 }
 
 impl Order {
+    fn implementation_assignment(&self) -> bool {
+        self.dispatch_scope.is_some() && self.parent.is_none() && !self.read_only
+    }
+
     pub(in crate::store::work) fn has_bound_verifier(&self) -> bool {
         self.git_check.is_some() || self.integration_check.is_some()
     }
@@ -1490,7 +1494,10 @@ impl Board {
         if op == "reassign" && o.has_bound_verifier() {
             return conflict("reissue_verification_required");
         }
-        if op == "accept" && o.integration.as_ref().is_some_and(|g| g["kind"] == "goal") {
+        if op == "accept"
+            && (o.integration.as_ref().is_some_and(|g| g["kind"] == "goal")
+                || p.snapshot_id.is_some() && o.implementation_assignment())
+        {
             return conflict("integration_verification_required");
         }
         if op == "revise" && manager {
@@ -1528,9 +1535,7 @@ impl Board {
             return conflict("work_order_locked");
         }
         if op == "submit"
-            && o.dispatch_scope.is_some()
-            && o.parent.is_none()
-            && !o.read_only
+            && o.implementation_assignment()
             && !self.orders.iter().any(|child| {
                 child.parent.as_deref() == Some(id)
                     && child.state == "ACCEPTED"

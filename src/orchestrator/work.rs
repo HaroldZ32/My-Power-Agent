@@ -559,7 +559,14 @@ impl ControlPlaneHandle {
                 }
                 self.interact(job, &request)
                     .await
-                    .unwrap_or_else(|e| json!({"ok":false,"error":e}))
+                    .unwrap_or_else(|e| {
+                        if e == "snapshot_delivery_required" {
+                            json!({"ok":false,"error":e,
+                                "next":"Preview wait with a note and integrate containing orders, verifier and checks. Include the child accept actions if still pending. Review the resulting check before submitting with integration_id."})
+                        } else {
+                            json!({"ok":false,"error":e})
+                        }
+                    })
             }
             Some("project_candidate") => match self.read_candidate(job, r).await {
                 Ok(v) => v,

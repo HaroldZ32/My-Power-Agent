@@ -40,7 +40,7 @@ pub(super) fn definition(leader: bool, snapshot: bool, verification: bool) -> Va
         if snapshot {
             fields["integrate"] = json!({
                 "type":"object","additionalProperties":false,"required":["orders"],
-                "description":"With wait, assemble accepted children into a goal candidate. Include verifier and checks together for promotion.",
+                "description":"With wait, assemble accepted children into a goal candidate. For a writable dispatched goal include the implementation orders, verifier and checks even with one member. Accepting a child alone does not transfer files.",
                 "properties":{
                     "orders":{"type":"array","items":id},
                     "resolver":id,"verifier":id,"checks":text,"independent":{"type":"boolean"}

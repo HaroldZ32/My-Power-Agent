@@ -144,6 +144,12 @@ fn selection(b: &Board, target: &Order, kind: &str, selected: &[String]) -> Resu
             todo.extend(o.depends_on.iter().rev().map(|dep| (dep, false)));
         }
     }
+    if kind == "goal"
+        && target.implementation_assignment()
+        && !ordered.iter().any(|&i| !b.orders[i].write_paths.is_empty())
+    {
+        return conflict("snapshot_delivery_required");
+    }
     Ok(ordered)
 }
 
@@ -462,8 +468,10 @@ pub(super) fn current(db: &Connection, b: &Board, o: &Order, row: &Value) -> Res
             return Ok(false);
         }
     }
+    let mut includes_implementation = false;
     for src in sources.chain(row["resolutions"].as_array().into_iter().flatten()) {
         let member = &b.orders[b.index(field(src, "order_id")?)?];
+        includes_implementation |= member.resolution.is_none() && !member.write_paths.is_empty();
         if member.state != "ACCEPTED"
             || !member.issues.is_empty()
             || member.hold
@@ -478,7 +486,7 @@ pub(super) fn current(db: &Connection, b: &Board, o: &Order, row: &Value) -> Res
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(plan["kind"] != "goal" || !o.implementation_assignment() || includes_implementation)
 }
 
 pub(super) fn check_input(db: &Connection, uid: &str, b: &Board, o: &Order) -> Result<()> {
@@ -574,6 +582,18 @@ pub(super) fn complete(
     let o = &b.orders[i];
     let allowed = p.snapshot_id.is_some() && b.leader(actor) && o.parent.is_none();
     let citation = reply.get("integration_id");
+    // An assignment to produce files cannot finish on the Leader's
+    // read-only tree. Accepting a child does not put its files there.
+    // This is checked in both the preview savepoint and the final commit.
+    let implementation = allowed && o.implementation_assignment();
+    if implementation
+        && reply["action"] == "submit"
+        && o.integration.as_ref().is_none_or(|g| {
+            g["kind"] != "goal" || g["state"] != "ready" || !g["check_id"].is_string()
+        })
+    {
+        return conflict("snapshot_delivery_required");
+    }
     if let Some(req) = reply.get("integrate") {
         if !allowed
             || reply["action"] != "wait"
@@ -610,6 +630,9 @@ pub(super) fn complete(
             detach(db, &knowledge::uid(db, &p.name)?, &mut b.orders[i])?;
             b.orders[i].state = "WAITING".into();
             resolution::retire(b)?;
+        }
+        if implementation && !req["verifier"].is_string() {
+            return conflict("snapshot_delivery_required");
         }
         enqueue(db, p, b, i, "goal", selected, req)?;
     } else if citation.is_some()

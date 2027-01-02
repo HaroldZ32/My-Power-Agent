@@ -571,7 +571,12 @@ impl ControlPlaneHandle {
             } else {
                 ""
             };
-            format!("{role} Enforce order.dispatch_scope.exclude on every write, including new files. Use its assignee for implementation.{delivery}")
+            let candidate = if leader && snapshot && job["order"]["read_only"] != true {
+                " This assignment requires a verified goal integration for file delivery. Accepting a child leaves your own tree unchanged. With wait, include integrate selecting the implementation and a member to check the assembled files, even for one file. The author may check their own work unless independent review is required. Submit only after accepting the successful check, citing integration_id."
+            } else {
+                ""
+            };
+            format!("{role} Enforce order.dispatch_scope.exclude on every write, including new files. Use its assignee for implementation.{delivery}{candidate}")
         } else {
             role
         };
