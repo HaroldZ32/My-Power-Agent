@@ -1336,10 +1336,13 @@ async fn session(
         app.personal.ready = reviews.borrow_and_update().clone();
         let before_resume = app.focus();
         app.expire_personal_view();
+        app.resume_tray().await;
+        // A lease can lapse during the reads. Retire the whole view and
+        // start its authorized refresh before waiting for another event.
+        app.expire_personal_view();
         if let Err(error) = app.pump_outbox(jobs) {
             app.notice = error;
         }
-        app.resume_tray().await;
         if before_resume != app.focus() {
             discard_prepaint_input(app, &mut pending)?;
         }
@@ -1375,7 +1378,11 @@ async fn session(
         }
         let size = terminal.size()?;
         let (width, height) = if app.modern() { (32, 12) } else { (44, 14) };
-        if (size.width < width || size.height < height)
+        // A key can beat the expiry timer after waiting for a display
+        // receipt. Retire the tray before handling it or painting "Working".
+        let expired_tray =
+            app.personal.tray.is_some() && app.personal_deadline() == Some(Duration::ZERO);
+        if (size.width < width || size.height < height || expired_tray)
             && matches!(next, Input::Terminal(_))
             && !matches!(next, Input::Terminal(Event::Key(k)) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c'))
         {
@@ -1548,9 +1555,11 @@ async fn session(
                 }
                 app.operation_failed(e);
             }
-            // Check the final focus, including any error or disconnect.
+            // A page can disappear and fall back to the same item. Even
+            // then a queued key must not act on a page not yet painted.
             let tray = had_tray || app.personal.tray.is_some();
-            if failed && tray
+            if op == Op::Personal(personal::Operation::Tray)
+                || failed && tray
                 || focus != app.focus()
                     && (tray
                         || closing_native

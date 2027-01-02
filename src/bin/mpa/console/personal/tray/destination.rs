@@ -383,6 +383,83 @@ mod tests {
         assert!(focus != app.focus());
     }
 
+    #[tokio::test]
+    async fn tray_empty_list_tail_reloads_first_page_even_if_focus_returns_to_the_same_row() {
+        let mut app = home();
+        let row = detail(&target());
+        let cursor = opaque();
+        app.personal.tray = Some(Tray {
+            page: json!({"items":[row],"cursor":cursor}),
+            ..Default::default()
+        });
+        let before = app.focus();
+        let (op, command) = app.key(KeyCode::PageDown.into()).unwrap();
+        assert!(op == Op::Personal(Operation::Tray));
+        assert_eq!(command, "next");
+        let tray = app.personal.tray.as_mut().unwrap();
+        let mut queries = Vec::new();
+        let mut replies = [json!({"items":[]}), json!({"items":[row]})].into_iter();
+        tray.load_list(&command, async |req| {
+            queries.push(req);
+            Ok(replies.next().unwrap())
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            queries,
+            [
+                json!({"action":"personal.matters","lane":"decision","after":cursor}),
+                json!({"action":"personal.matters","lane":"decision"})
+            ]
+        );
+        assert!(tray.after.is_empty() && tray.page["cursor"].is_null());
+        assert_eq!(tray.chosen(), &row);
+        assert!(before == app.focus());
+    }
+
+    #[tokio::test]
+    async fn tray_empty_notice_tail_reloads_first_page_even_when_assignment_changed() {
+        for changed in [false, true] {
+            let mut app = home();
+            let cursor = opaque();
+            let mut first = detail(&target());
+            let mut current = first.clone();
+            current["notices"]["cursor"] = json!(cursor);
+            app.personal.tray = Some(Tray {
+                detail: current,
+                painted: true,
+                ..Default::default()
+            });
+            let before = app.focus();
+            let (op, command) = app.key(KeyCode::Right.into()).unwrap();
+            assert!(op == Op::Personal(Operation::Tray));
+            assert_eq!(command, "more_notices");
+            let tray = app.personal.tray.as_mut().unwrap();
+            if changed {
+                first["execution"]["phase"] = json!(opaque());
+                first["notices"]["items"][0]["notice_id"] = json!(opaque());
+            }
+            let mut empty = first.clone();
+            empty["notices"]["items"] = json!([]);
+            assert_eq!(tray.matches(&empty), !changed);
+            let query = tray.detail_query().unwrap();
+            let mut tail = query.clone();
+            tail["notice_after"] = json!(cursor);
+            let mut queries = Vec::new();
+            let mut replies = [empty, first.clone()].into_iter();
+            tray.load_detail(&command, async |req| {
+                queries.push(req);
+                Ok(replies.next().unwrap())
+            })
+            .await
+            .unwrap();
+            assert_eq!(queries, [tail, query]);
+            assert_eq!(tray.notice(), &first["notices"]["items"][0]);
+            assert!(!tray.painted && tray.notice()["read_ms"].is_null());
+            assert_eq!(before == app.focus(), !changed);
+        }
+    }
+
     #[test]
     fn tray_lease_expiry_changes_the_input_focus_before_the_next_draw() {
         let mut app = home();
