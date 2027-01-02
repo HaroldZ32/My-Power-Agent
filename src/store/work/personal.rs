@@ -1309,7 +1309,7 @@ pub(super) fn arrangements_enabled() -> bool {
 
 // This switch only enriches an authorized local read. Disabling it must
 // leave the original proposal, history and ordinary work flows intact.
-fn readiness_enabled() -> bool {
+pub(super) fn readiness_enabled() -> bool {
     arrangements_enabled()
         && [
             "MPA_JOINT_READINESS",

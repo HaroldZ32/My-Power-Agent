@@ -78,6 +78,14 @@ demo_work '{"action":"list"}' | jq '{orders,active_runs}'
 
 守护进程先预览，再对同一结果重新扫描并确认。预览失效时应检查当前工单和文件。回执丢失时只用同一请求号和完全相同的参数重试。初始回执中的 `submission_mode=submit_once` 记录本次选择，`status=accepted` 表示已收到提交请求。宿主停止后仍需校验封存内容并完成工单事务，才能得到 `completed`。实际候选核验与用户验收仍按下文执行。
 
+### 单成员候选复核试验
+
+此项默认关闭，和 DSH 的单次提交开关相互独立。启动守护进程前设置 `MPA_SINGLE_REVIEW=on` 可试用。仅有负责人和一名成员、只涉及一个项目的普通快照交办，若没有独立复核或事先审查要求，负责人可在首次收到 `order.single_review_available=true` 时选择。首次 `wait` 的 `result.actions` 只创建一张实现子单，同层的 `result.single_review` 提供 `verifier`（同一成员 ID）和 `checks`（具体实测要求）。未选择时按原流程先审查实现，再申请组合。
+
+理想情况下共四轮。负责人派工，成员实现并自检，同一成员在新目录实测已封存的只读候选，最后负责人一起审查。核验记录保留 `independent=false`。此时两张子单均为 `SUBMITTED`，`integration.kind=single_review` 的候选还不能用于发布或联调。负责人用 `project_candidate` 分别打开两份交付，检查文件和实测证据。通过后同一批 `submit` 需带两条独立的 `accept`、各自的 `review_ref` 和本次 `integration_id`。正式版本仍由用户单独签收。
+
+清除开关或改为 `off` 后重启即可关闭。尚未完成的预订随连接结束而丢弃。任职、授权、基线或交付变化时重新按普通流程审查。已有回执和待核查的运行继续保留。
+
 ### 中断和收尾
 
 先撤销 Run 凭据，保存回复，确认受管进程组已停止，再采集文件并把目录身份、内容根和变更路径记入 `sealed`。对象写入中断时先核对私有引用。需要补写时只接受同一目录中与记录完全一致的字节。确认可还原后进入 `captured`。记忆按 Run 去重，结果和工单状态一起提交为 `finished`。清理前重新核对快照和目录。若清理中断，检查同级的 `.cleanup-<run>` 目录。清理成功后为 `cleaned`。

@@ -2255,6 +2255,18 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
             .unwrap_err();
         assert!(error.contains("required_input_local_only"), "{error}");
     }
+    for action in ["relation.joint.preview", "relation.joint.compare"] {
+        assert!(http
+            .work("proj-rest", json!({"action":action}))
+            .await
+            .unwrap_err()
+            .contains("joint_material_local_only"));
+        assert!(unix
+            .work("proj-rest", json!({"action":action}))
+            .await
+            .unwrap_err()
+            .contains("joint_material_disabled"));
+    }
     for action in VERSION_EVIDENCE_ACTIONS {
         assert!(http
             .work("proj-rest", json!({"action":action}))

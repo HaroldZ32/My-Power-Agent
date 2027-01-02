@@ -12,7 +12,9 @@ pub(super) fn options(r: &Value) -> Result<Vec<String>> {
     for choice in choices {
         let s = choice
             .as_str()
-            .filter(|v| !v.trim().is_empty() && v.len() <= 768 && !v.chars().any(char::is_control))
+            .filter(|v| {
+                !v.trim().is_empty() && v.chars().count() <= 768 && !v.chars().any(char::is_control)
+            })
             .ok_or_else(|| Error::Request("invalid_meeting_options".into()))?;
         let s = s.trim();
         if out

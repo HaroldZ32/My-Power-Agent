@@ -1,6 +1,7 @@
 //! Project-local immutable snapshots. The control plane handles bytes, while
 //! the mailbox actor owns intents, immutable records and all mutable bindings.
 mod git;
+pub(crate) mod material;
 mod service;
 pub(crate) mod source;
 pub(crate) mod tree;

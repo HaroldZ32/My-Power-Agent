@@ -892,6 +892,22 @@ fn manager_review_fields(role: &str, scope: &str) -> Value {
     fields
 }
 
+fn coordinated_scope(role: &str, scope: &str, available: &mut [Value]) {
+    let verification = role == "delegated_manager" && scope == "manager.verification.v1";
+    if verification || scope == "coordinated" {
+        agent_channel::store::configure_coordinated_tools(role, available);
+    }
+    if verification {
+        if let Some(tool) = available.iter_mut().find(|t| t["name"] == "manager_submit") {
+            tool["inputSchema"]["properties"]["verification_refs"] = json!({
+                "type":"array","minItems":1,"maxItems":16,"uniqueItems":true,
+                "description":"Optional check_ref values from context.joint_checks for the proposed read-only verifier. Recommendations only. Omit if none apply.",
+                "items":{"type":"string","minLength":64,"maxLength":64}
+            });
+        }
+    }
+}
+
 fn tools_for_env(
     role: Option<&str>,
     chat_tools_enabled: bool,
@@ -942,9 +958,7 @@ fn tools_for_env(
                         configure_staffing_resume(&mut available);
                     }
                 }
-                if scope == "coordinated" {
-                    agent_channel::store::configure_coordinated_tools(role, &mut available);
-                }
+                coordinated_scope(role, &scope, &mut available);
             }
             return available;
         }
@@ -1981,6 +1995,36 @@ fn credentials() -> MainResult<(Option<String>, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_refs_only_on_the_delegated_manager_batch() {
+        for (role, scope, expected) in [
+            ("delegated_manager", "manager.verification.v1", true),
+            ("delegated_manager", "coordinated", false),
+            ("delegated_manager", "", false),
+            ("planning_manager", "manager.verification.v1", false),
+        ] {
+            let mut tools = agent_channel::store::personal_chat_tools(role, true, true);
+            let before = tools.len();
+            coordinated_scope(role, scope, &mut tools);
+            assert_eq!(tools.len(), before);
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == "manager_submit")
+                .unwrap();
+            let schema = &tool["inputSchema"];
+            assert_eq!(
+                schema["properties"]["verification_refs"].is_object(),
+                expected
+            );
+            if expected {
+                assert_eq!(schema["required"], json!(["items"]));
+                assert!(schema["properties"]["items"]["items"]["properties"]
+                    .get("verification_refs")
+                    .is_none());
+            }
+        }
+    }
 
     fn names(list: &[Value]) -> Vec<&str> {
         list.iter().filter_map(|t| t["name"].as_str()).collect()

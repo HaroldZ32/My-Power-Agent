@@ -1010,6 +1010,11 @@ impl ControlPlaneHandle {
                         }
                     } else if context["staffing_resume"].is_object() {
                         "staffing_resume"
+                    } else if role == ServiceRole::Manager
+                        && context["manager_queue"]["tickets"].is_array()
+                        && context["manager_queue"]["joint_checks"][0].is_object()
+                    {
+                        "manager.verification.v1"
                     } else if (role == ServiceRole::Manager
                         && context["manager_queue"]["tickets"].is_array())
                         || (role == ServiceRole::Secretary

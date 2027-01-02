@@ -1,6 +1,8 @@
 //! A readiness probe for already authorized local arrangement items. This
 //! does not deliver the digest, choose a grant or approve an environment.
 use super::*;
+pub(in crate::store::work) mod access;
+pub(in crate::store::work) mod material;
 
 #[derive(Clone, Copy)]
 pub(in crate::store::work) struct Root<'a> {

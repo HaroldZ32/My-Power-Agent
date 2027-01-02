@@ -2,6 +2,7 @@
 use super::*;
 use crate::orchestrator::environment::{AttemptFault, AttemptUpdate};
 use crate::store::work::liveness;
+mod meeting;
 
 fn opaque() -> String {
     mint_random_hex(12).unwrap()
