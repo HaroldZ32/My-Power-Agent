@@ -2,6 +2,7 @@
 //! envelope is only a transport: each original ticket is still the complete
 //! unit of authority, recovery, review and issuance.
 use super::*;
+pub(in crate::store::work) mod verification;
 
 pub(super) fn inspect(db: &Connection, job: &Job, first: Value) -> Result<Value> {
     let Some(id) = job
@@ -52,10 +53,16 @@ pub(super) fn inspect(db: &Connection, job: &Job, first: Value) -> Result<Value>
     if tickets.len() == 1 {
         return Ok(first);
     }
-    Ok(
-        json!({"ticket":{"tickets":tickets},"service_version":first["service_version"],
-        "context":{"author":first["context"]["author"],"epoch":first["context"]["epoch"],"items":items}}),
-    )
+    let mut result = json!({"ticket":{"tickets":tickets},"service_version":first["service_version"],
+        "context":{"author":first["context"]["author"],"epoch":first["context"]["epoch"],"items":items}});
+    if verification::enabled() {
+        let checks = verification::offers(db, &tickets)?;
+        if !checks.is_empty() {
+            result["ticket"]["joint_checks"] = json!(checks);
+            result["context"]["joint_checks"] = json!(checks);
+        }
+    }
+    Ok(result)
 }
 
 fn same_office(a: &Value, b: &Value) -> bool {
@@ -134,6 +141,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value, phase: &str) -> Result<V
     // A failed recheck rolls every earlier transition back before the host
     // can see any business data.
     if phase == "send" {
+        verification::send(tx, &req["ticket"])?;
         for (ticket, _) in tickets.values() {
             let mut child = json!({"ticket":ticket});
             if let Some(version) = req.get("service_version") {
@@ -162,24 +170,28 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value, phase: &str) -> Result<V
         return Err(stale());
     }
     let args = &req["args"];
-    let call = |ticket: &Value, args: &Value| -> Result<Value> {
+    let call = |ticket: &Value, args: &Value, selection: Option<&Value>| -> Result<Value> {
         let child = json!({"ticket":ticket,"actor":req["actor"],"tool":req["tool"],"args":args});
-        Ok(single(tx, &child, phase)?.value)
+        Job::load(tx, ticket)?.tool(tx, &child, selection)
     };
     if req["tool"] == "chat_lookup" {
         let (t, _) = tickets
             .get(field(args, "operation_id")?)
             .ok_or_else(stale)?;
-        return call(t, args);
+        return call(t, args, None);
     }
     if req["tool"] != "manager_submit" {
         return conflict("service_operation_denied");
     }
-    models::check_fields(args, &["items"])?;
+    models::check_fields(args, &["items", "verification_refs"])?;
+    if req["actor"] != req["ticket"]["tickets"][0]["manager"] {
+        return conflict("service_operation_denied");
+    }
     let choices = args["items"]
         .as_array()
         .filter(|v| v.len() == tickets.len())
         .ok_or_else(|| Error::Request("invalid_manager_advice".into()))?;
+    let selections = verification::choices(tx, &req["ticket"], &tickets, args)?;
     let mut results = Vec::new();
     for choice in choices {
         let (t, retired) = tickets
@@ -194,9 +206,20 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value, phase: &str) -> Result<V
                 json!({"operation_id":t["operation_id"],"recorded":false,"state":"cancelled"}),
             );
         } else {
-            results.push(call(t, choice)?);
+            results.push(call(t, choice, selections.get(field(t, "operation_id")?))?);
         }
     }
     let recorded = results.iter().any(|r| r["recorded"] == true);
-    Ok(json!({"recorded":recorded,"items":results}))
+    let mut result = json!({"recorded":recorded,"items":results});
+    if args.get("verification_refs").is_some() {
+        result["verification_recorded"] = Value::Array(
+            selections
+                .values()
+                .filter_map(|s| s["selected"].as_array())
+                .flatten()
+                .cloned()
+                .collect(),
+        );
+    }
+    Ok(result)
 }

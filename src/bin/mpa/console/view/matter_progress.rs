@@ -33,8 +33,10 @@ pub(super) fn execution(status: &Value) -> &'static str {
         "queued" => tr("Queued", "排队中"),
         "claimed" => tr("Claimed · starting", "已领取，正在启动"),
         "running" => tr("Team working", "团队执行中"),
+        "meeting" => tr("Awaiting meeting outcome", "等待会议结果"),
         "waiting" => tr("Team waiting", "团队等待中"),
         "decision" => tr("Decision needed · check the order", "待你决定，请查看工单"),
+        "blocked" if status["meeting"].is_object() => meeting_stop(&status["meeting"]),
         "blocked" => tr("Blocked · check the order", "执行受阻，请查看工单"),
         "reconcile" => tr(
             "Unknown outcome · check before retrying",
@@ -46,6 +48,39 @@ pub(super) fn execution(status: &Value) -> &'static str {
         "accepted" => tr("Order accepted", "工单已验收"),
         "cancelled" => tr("Order cancelled", "工单已取消"),
         _ => tr("Execution unverified", "执行情况无法核对"),
+    }
+}
+
+fn meeting_stop(meeting: &Value) -> &'static str {
+    match (text(&meeting["stage"]), text(&meeting["reason"])) {
+        ("review", "invalid_meeting_text") => tr(
+            "Meeting review stopped · invalid reply text · check the meeting room",
+            "会议复核已停止，回复文本不符合要求。请到会议室核对",
+        ),
+        ("review", "owner_review_needed") => tr(
+            "Meeting review stopped · unresolved issue · check the meeting room",
+            "会议复核仍有未决事项，请到会议室核对",
+        ),
+        ("review", "no_new_material") => tr(
+            "Meeting review stopped · add evidence in the meeting room",
+            "会议复核缺少新材料，请到会议室补充",
+        ),
+        (_, "meeting_receipt_check_required") => tr(
+            "Meeting outcome unknown · verify the receipt in the meeting room",
+            "会议回执待核查，请到会议室确认原执行结果",
+        ),
+        (_, "user_deadline") => tr(
+            "Meeting deadline reached · check the meeting room",
+            "会议已到截止时间，请到会议室核对",
+        ),
+        ("review", _) => tr(
+            "Meeting review stopped · check the meeting room",
+            "会议复核已停止，请到会议室核对",
+        ),
+        _ => tr(
+            "Meeting stopped · check the meeting room",
+            "会议已停止，请到会议室核对",
+        ),
     }
 }
 
@@ -410,6 +445,27 @@ fn only_committed_unanswered_human_messages_show_receipt() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assignment_meeting_labels_distinguish_a_stopped_review() {
+        assert_eq!(
+            execution(&json!({"phase":"meeting"})),
+            tr("Awaiting meeting outcome", "等待会议结果")
+        );
+        let stopped =
+            json!({"phase":"blocked","meeting":{"stage":"review","reason":"invalid_meeting_text"}});
+        assert_eq!(
+            execution(&stopped),
+            tr(
+                "Meeting review stopped · invalid reply text · check the meeting room",
+                "会议复核已停止，回复文本不符合要求。请到会议室核对"
+            )
+        );
+        assert_eq!(
+            execution(&json!({"phase":"blocked"})),
+            tr("Blocked · check the order", "执行受阻，请查看工单")
+        );
+    }
 
     #[test]
     fn slow_clock_follows_verified_facts_and_the_current_attempt() {

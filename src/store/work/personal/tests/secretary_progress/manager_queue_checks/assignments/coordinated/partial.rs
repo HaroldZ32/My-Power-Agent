@@ -1,6 +1,7 @@
 //! W13/V09. Follow one sealed request through four different outcomes.
 //! All model-visible content is opaque. Only the protocol runs here.
 use super::*;
+mod verification;
 
 fn opaque() -> String {
     mint_random_hex(12).unwrap()

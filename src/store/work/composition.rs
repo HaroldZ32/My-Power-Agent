@@ -4,6 +4,8 @@
 use super::*;
 use crate::snapshot::CompositionResult;
 
+pub(super) mod single_review;
+
 pub(in crate::store) fn initialize_compositions(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "snapshot_compositions")? {
         return Ok(());
@@ -425,7 +427,19 @@ pub(super) fn next(db: &Connection) -> Result<Option<Value>> {
         let id: String = record.get(2)?;
         let p = Store::query_project(db, &project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-        let b = Board::load(db, &p)?;
+        let mut b = Board::load(db, &p)?;
+        // The single input was claimed atomically at preparation. A queued
+        // job here was interrupted before completion. Do not reconstruct the
+        // transient reservation or reread the candidate during recovery.
+        if let Some(root) = b.orders.iter_mut().find(|o| {
+            single_review::pending(o) && o.integration.as_ref().is_some_and(|g| g["id"] == id)
+        }) {
+            detach(db, &uid, root)?;
+            resolution::retire(&mut b)?;
+            b.version += 1;
+            b.save(db, &project)?;
+            return Ok(Some(json!({"stale":true})));
+        }
         let gate = admission::Gate::load(db, &project, &b)?;
         let row = inspect(db, &uid, &id)?;
         if gate.composition(&b, &row["plan"]) {
@@ -562,6 +576,9 @@ pub(super) fn check_input(db: &Connection, uid: &str, b: &Board, o: &Order) -> R
 // Keep snapshots pinned for inspection, but detach superseded live inputs.
 pub(super) fn detach(db: &Connection, uid: &str, o: &mut Order) -> Result<()> {
     if let Some(g) = o.integration.take() {
+        if g["kind"] == single_review::KIND {
+            single_review::forget(db, uid, o)?;
+        }
         db.execute(
             "UPDATE snapshot_compositions SET state='stale' WHERE uid=? AND id=?",
             params![uid, field(&g, "id")?],
@@ -735,7 +752,7 @@ pub(super) fn complete(
             }
         }
     }
-    Ok(())
+    single_review::reserve(db, p, b, &b.orders[i], completion, reply)
 }
 
 pub(in crate::store::work) fn retry(
@@ -786,7 +803,13 @@ pub(super) fn finish(
     let mut output = field(&row, "output")?.to_owned();
     let mut progress = step;
     let mut detail = json!({"target_version":resolution::version(&row)});
-    let mut state = if o.version != resolution::version(&row) || !current(db, &b, o, &row)? {
+    let pending = single_review::pending(o);
+    let applicable = if pending {
+        matches!(&result, CompositionResult::Saved(_)) && single_review::valid(db, p, &b, i, &row)?
+    } else {
+        current(db, &b, o, &row)?
+    };
+    let mut state = if o.version != resolution::version(&row) || !applicable {
         "stale"
     } else {
         match result {
@@ -824,7 +847,15 @@ pub(super) fn finish(
     };
     if state == "ready" && plan["verifier"].is_string() {
         match promotion::delegate(&mut b, &row, &output) {
-            Ok(check) => detail["check_id"] = json!(check),
+            Ok(check) => {
+                if pending {
+                    let index = b.index(&check)?;
+                    if let Some(context) = &mut b.orders[index].integration_check {
+                        context[single_review::KIND] = json!(true);
+                    }
+                }
+                detail["check_id"] = json!(check);
+            }
             Err(err @ Error::Storage(_)) => return Err(err),
             Err(err) => {
                 detail["reason"] = json!(err.code());
@@ -833,6 +864,9 @@ pub(super) fn finish(
                 state = "failed";
             }
         }
+    }
+    if pending && state != "ready" {
+        state = "stale";
     }
     db.execute(
         "UPDATE snapshot_compositions SET state=?,step=?,output=?,detail=? WHERE id=?",
@@ -856,13 +890,20 @@ pub(super) fn finish(
         group["revision"] = plan["revision"].clone();
         if detail["check_id"].is_string() {
             group["check_id"] = detail["check_id"].clone();
-            o.state = "WAITING".into();
+            if pending {
+                group["kind"] = json!(single_review::KIND);
+            } else {
+                o.state = "WAITING".into();
+            }
         }
         o.snapshot_base = Some(output);
         o.snapshot_id = None;
         o.artifact_id = None;
     }
     if state == "stale" {
+        if pending {
+            single_review::forget(db, uid, o)?;
+        }
         o.integration = None;
     } else {
         o.integration = Some(group.clone());

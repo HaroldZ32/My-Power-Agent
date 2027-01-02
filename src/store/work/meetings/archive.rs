@@ -48,7 +48,7 @@ impl Meeting {
             let opinion = &record["body"]["opinion"];
             let seq = record["seq"].as_i64().unwrap();
             choices
-                .entry(field(opinion, "position")?.to_owned())
+                .entry(label(opinion, "position", 1536)?)
                 .or_default()
                 .push(seq);
             facts.push(json!({"source":seq,"agent":record["actor"],"fact":opinion["fact"],"basis":opinion["basis"]}));

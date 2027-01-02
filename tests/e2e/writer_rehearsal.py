@@ -1,12 +1,11 @@
-"""V25: create old mailboxes through real daemons, then upgrade and roll back.
+"""V25 and W29: create old mailboxes through real daemons, upgrade and roll back.
 
 Each --writer argument points to a directory containing agent-channel and mpa.
 Only public, non-conversational operations create business records. SQLite
 connections are read-only and are opened only after the daemon has stopped.
 """
 import argparse
-from contextlib import closing, contextmanager
-from hashlib import sha256
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -14,12 +13,12 @@ import resource
 import secrets
 import select
 import signal
-import sqlite3
 import subprocess
 import tempfile
 import time
 
 from roadmap_lab import Lab, nonce
+from writer_checks import CURRENT_WRITER, check_counts, check_mailbox, check_report, digest, read, writer
 
 
 class Rehearsal(Lab):
@@ -40,12 +39,12 @@ class Rehearsal(Lab):
     def environment(self, binary):
         return dict(self.env, AGENT_CHANNEL_BIN=str(binary))
 
-    def storage(self, binary, action="storage-check", *, rejected=False):
+    def storage(self, binary, action="storage-check", *, rejection=None):
         process = subprocess.run([binary, "--state-dir", self.root / "state", action],
                                  cwd=self.home, env=self.environment(binary),
                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
-        if rejected:
-            assert process.returncode and b"writer" in process.stderr.lower(), action
+        if rejection:
+            assert process.returncode > 0 and rejection in process.stderr, (action, process.stderr[:180])
             return None
         assert process.returncode == 0, (action, process.stderr[:180])
         return json.loads(process.stdout)
@@ -121,15 +120,6 @@ class Rehearsal(Lab):
         return boards, orders, grant
 
 
-def read(path):
-    return closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2))
-
-
-def writer(path):
-    with read(path) as db:
-        return db.execute("SELECT min_writer FROM mpa_format WHERE slot=1").fetchone()[0]
-
-
 def logical_board(board):
     fields = ("id", "parent", "owner", "state", "hold", "approval", "version",
               "outcome", "scope", "acceptance", "depends_on", "run")
@@ -180,16 +170,15 @@ def same_schema(path, fresh):
     assert not diff, diff
 
 
-def digest(path):
-    return {p.name: sha256(p.read_bytes()).digest()
-            for p in [path, path.with_name(path.name + "-wal")] if p.is_file()}
-
-
 def refused(lab, binary):
+    version = writer(lab.mailbox)
     before = digest(lab.mailbox)
-    assert not lab.storage(binary)["writable"]
+    report = lab.storage(binary)
+    check_report(report, version)
+    assert report["writable"] is False and digest(lab.mailbox) == before
+    reason = b"experimental mailbox writer 58" if version == 58 else b"newer writer required"
     for action in ("storage-migrate", "serve"):
-        lab.storage(binary, action, rejected=True)
+        lab.storage(binary, action, rejection=b"unsupported_storage_format: " + reason)
         assert digest(lab.mailbox) == before, action
 
 
@@ -221,13 +210,62 @@ def interrupt_57(lab, binary, boards):
     verify_records(lab.mailbox, boards)
 
 
-def restore(lab, bins, bundle, checksum, dest, version, boards):
+def snapshots(path, boards):
+    """Each sample project has exactly one imported baseline and no promotion."""
+    with read(path) as db:
+        rows = db.execute("""
+            SELECT s.uid,s.id,s.root FROM snapshots s
+            JOIN snapshot_operations o USING(uid,id)
+            JOIN snapshot_projects p ON p.uid=s.uid AND p.baseline=s.id AND p.head=s.id
+            JOIN snapshot_imports i ON i.uid=s.uid AND i.id=s.id
+            WHERE o.state='available' AND i.state='created'""").fetchall()
+    assert len(rows) == len(boards)
+    assert {uid for uid, _, _ in rows} == {b["instance"] for b in boards.values()}
+    return {uid: {key: root} for uid, key, root in rows}
+
+
+def backup(lab, bins, bundle, version, expected):
+    saved = lab.doctor(bins, "--backup", bundle)
+    checksum = saved["sha256"]
+    verified = lab.doctor(bins, "--verify-backup", bundle, "--digest", checksum)
+    assert verified["verified"] is True and verified["sha256"] == checksum
+    assert verified["snapshots"] == expected
+    check_report(verified["source"], version)
+    check_counts(version, verified["source"]["counts"], verified["records"]["mailbox.sqlite3"])
+    return checksum
+
+
+def isolated(lab, bins, bundle, checksum, dest, version, expected):
     args = ("--restore", bundle, "--into", dest, "--digest", checksum)
     result = lab.doctor(bins, *args)
     assert result["phase"] == "isolated" and lab.doctor(bins, *args) == result
+    assert result["digest"] == checksum
+    audit = result["audit"]
+    assert audit["writable"] is False and audit["checked_snapshots"] == expected
+    check_counts(version, audit["counts"], audit["records"]["mailbox.sqlite3"])
     path = dest / "copy/state/mailbox.sqlite3"
-    assert writer(path) == version
+    check_mailbox(path, version)
+    prior = lab.root
+    try:
+        lab.roots(dest / "copy")
+        binary = bins / "agent-channel"
+        before = digest(path)
+        status = lab.storage(binary)
+        check_report(status, version)
+        assert status["writable"] is False and status["maintenance"]["phase"] == "isolated"
+        assert status["maintenance"]["id"] == result["id"] and digest(path) == before
+        for action in ("storage-migrate", "serve", "admin-serve"):
+            lab.storage(binary, action, rejection=b"maintenance_active")
+            assert digest(path) == before, action
+    finally:
+        lab.roots(prior)
+    return path
+
+
+def restore(lab, bins, bundle, checksum, dest, version, boards, expected):
+    path = isolated(lab, bins, bundle, checksum, dest, version, expected)
     verify_records(path, boards)
+    assert snapshots(path, boards) == expected
     return path
 
 
@@ -258,7 +296,7 @@ def inventory(report, boards, orders, limited):
     return data
 
 
-def verify_inventory(lab, candidate, path, boards):
+def verify_inventory(lab, candidate, path, boards, expected_snapshots):
     """Inspect the original instance/order pairs, including pre-dispatch boards."""
     prior = lab.root
     before = digest(path)
@@ -270,6 +308,11 @@ def verify_inventory(lab, candidate, path, boards):
     finally:
         lab.roots(prior)
     assert digest(path) == before
+    imports = report["snapshots"]
+    assert len(imports) == len(expected_snapshots)
+    assert all(row["matched"] and row["state"] == "created" for row in imports)
+    assert {(r["uid"], r["operation"]) for r in imports} == {
+        (uid, key) for uid, group in expected_snapshots.items() for key in group}
     expected = {(b["instance"], order["id"]) for b in boards.values() for order in b["orders"]}
     actual = [(order["uid"], order["order_id"]) for order in report["orders"]]
     assert len(actual) == len(expected) and set(actual) == expected
@@ -291,32 +334,39 @@ def rehearse(version, old, candidate, experiment, fresh, target, audit):
             boards, orders, grant = lab.sample(version)
             pause = lab.doctor(old, "--pause")["maintenance"]
             assert daemon.wait(timeout=10) == 0 and pause["phase"] == "paused"
-        assert writer(lab.mailbox) == version
+        check_mailbox(lab.mailbox, version)
         verify_records(lab.mailbox, boards)
+        original_schema = schema(lab.mailbox)
+        expected = snapshots(lab.mailbox, boards)
         bundle = lab.home / "backup"
-        checksum = lab.doctor(old, "--backup", bundle)["sha256"]
-        assert lab.doctor(old, "--verify-backup", bundle, "--digest", checksum)["verified"]
+        checksum = backup(lab, old, bundle, version, expected)
         before = digest(lab.mailbox)
         check = lab.storage(binary)
-        assert not check["writable"] and check["maintenance"]["phase"] == "paused"
+        check_report(check, version)
+        assert check["writable"] is False and check["maintenance"]["phase"] == "paused"
+        assert check["maintenance"]["id"] == pause["id"]
         inventory(check, boards, orders, grant)
         if audit:
-            verify_inventory(lab, candidate, lab.mailbox, boards)
+            verify_inventory(lab, candidate, lab.mailbox, boards, expected)
         assert digest(lab.mailbox) == before
         assert lab.doctor(old, "--resume", pause["id"])["writable"]
         assert lab.storage(binary)["writable"]
         if version == 57:
             interrupt_57(lab, binary, boards)
         updated = lab.storage(binary, "storage-migrate")
-        assert writer(lab.mailbox) == target
+        check_report(updated, target)
+        check_mailbox(lab.mailbox, target)
+        check_counts(target, updated["counts"])
+        assert snapshots(lab.mailbox, boards) == expected
         inventory(updated, boards, orders, grant)
         if audit:
-            verify_inventory(lab, candidate, lab.mailbox, boards)
+            verify_inventory(lab, candidate, lab.mailbox, boards, expected)
         verify_records(lab.mailbox, boards)
         same_schema(lab.mailbox, fresh)
         assert lab.storage(binary, "storage-migrate")["counts"] == updated["counts"]
         refused(lab, old_binary)
-        refused(lab, experiment)
+        if experiment:
+            refused(lab, experiment)
         with lab.daemon(binary) as live:
             for project, original in boards.items():
                 current = lab.board(project)
@@ -341,8 +391,9 @@ def rehearse(version, old, candidate, experiment, fresh, target, audit):
             assert live.wait(timeout=10) == 0
         # Preserve the post-upgrade result before opening the old backup.
         current_copy = lab.home / "after"
-        sha = lab.doctor(candidate, "--backup", current_copy)["sha256"]
-        assert lab.doctor(candidate, "--verify-backup", current_copy, "--digest", sha)["verified"]
+        check_mailbox(lab.mailbox, target)
+        assert snapshots(lab.mailbox, updated_boards) == expected
+        sha = backup(lab, candidate, current_copy, target, expected)
         with read(lab.mailbox) as db:
             assert db.execute("SELECT count(*) FROM work_runs").fetchone() == (0,)
             assert notices(db) == sorted([orders["held"], orders["manual"], orders["limited"], made["id"]])
@@ -351,33 +402,45 @@ def rehearse(version, old, candidate, experiment, fresh, target, audit):
                 assert db.execute("SELECT goal,json_extract(body, '$.remaining') FROM goal_grants").fetchall() == [
                     (orders["limited"], 3)
                 ]
-        current = restore(lab, candidate, current_copy, sha, lab.home / "current", target, updated_boards)
+        before = digest(lab.mailbox)
+        current = restore(lab, candidate, current_copy, sha, lab.home / "current", target, updated_boards, expected)
         same_schema(current, fresh)
         if audit:
-            verify_inventory(lab, candidate, current, updated_boards)
-        restore(lab, old, bundle, checksum, lab.home / "rollback", version, boards)
-        path = restore(lab, candidate, bundle, checksum, lab.home / "forward", target, boards)
+            verify_inventory(lab, candidate, current, updated_boards, expected)
+        rollback = restore(lab, old, bundle, checksum, lab.home / "rollback", version, boards, expected)
+        same_schema(rollback, original_schema)
+        path = restore(lab, candidate, bundle, checksum, lab.home / "forward", target, boards, expected)
         same_schema(path, fresh)
         if audit:
-            verify_inventory(lab, candidate, path, boards)
-        print(json.dumps(dict(writer=version, orders=sum(len(v["orders"]) for v in boards.values()),
-                              projects=len(boards), legacy_grant=bool(grant), upgrade=target,
-                              historical_runs=0, inventory_checks=4 if audit else 0, interrupted=(version == 57), rollback=version, isolated_restore=target, restored_current_orders=1 + sum(len(v["orders"]) for v in boards.values()))), flush=True)
+            verify_inventory(lab, candidate, path, boards, expected)
+        assert digest(lab.mailbox) == before
+        total = sum(len(v["orders"]) for v in boards.values())
+        print(json.dumps(dict(writer=version, orders=total, projects=len(boards), snapshots=len(expected),
+                              legacy_grant=bool(grant), upgrade=target, historical_runs=0,
+                              inventory_checks=4 if audit else 0, interrupted=(version == 57),
+                              rollback=version, isolated_restore=target, isolated_copies=3,
+                              experimental_58_checked=bool(experiment),
+                              restored_current_orders=total + 1)), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--writer", nargs=2, action="append", metavar=("VERSION", "BIN_DIR"), required=True)
     parser.add_argument("--candidate", type=Path, required=True, help="Candidate binary directory")
-    parser.add_argument("--candidate-writer", type=int, choices=(59, 60, 61, 62, 63, 64), default=64)
-    parser.add_argument("--experimental", type=Path, required=True, help="Writer 58 agent-channel binary")
+    parser.add_argument("--candidate-writer", type=int, choices=range(59, CURRENT_WRITER + 1),
+                        default=CURRENT_WRITER)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--experimental", type=Path, help="Writer 58 agent-channel binary (full V25)")
+    mode.add_argument("--released-only", action="store_true",
+                      help="Run only the selected released writers. Excludes the V25 experimental 58 check.")
     parser.add_argument("--audit-assignments", action="store_true",
                         help="Check the candidate's offline inventory before and after migration and restores")
     args = parser.parse_args()
     if not __debug__:
         parser.error("run with Python assertions enabled")
-    candidate, experiment = args.candidate.resolve(strict=True), args.experimental.resolve(strict=True)
-    if not experiment.is_file() or not os.access(experiment, os.X_OK):
+    candidate = args.candidate.resolve(strict=True)
+    experiment = args.experimental and args.experimental.resolve(strict=True)
+    if experiment and (not experiment.is_file() or not os.access(experiment, os.X_OK)):
         parser.error("experimental must be an executable file")
     target = args.candidate_writer
     old = {int(version): Path(path).resolve(strict=True) for version, path in args.writer}
@@ -392,15 +455,16 @@ def main():
         lab = Rehearsal(Path(tmp))
         with lab.daemon(candidate / "agent-channel"):
             lab.api("secretary", action="status")
-        assert writer(lab.mailbox) == target
+        check_mailbox(lab.mailbox, target)
         fresh = schema(lab.mailbox)
-    with tempfile.TemporaryDirectory(prefix="v25-") as tmp:
-        lab = Rehearsal(Path(tmp))
-        with lab.daemon(experiment):
-            lab.api("secretary", action="status")
-        assert writer(lab.mailbox) == 58
-        refused(lab, candidate / "agent-channel")
-        print(json.dumps(dict(writer=58, rejected_by=target)), flush=True)
+    if experiment:
+        with tempfile.TemporaryDirectory(prefix="v25-") as tmp:
+            lab = Rehearsal(Path(tmp))
+            with lab.daemon(experiment):
+                lab.api("secretary", action="status")
+            assert writer(lab.mailbox) == 58
+            refused(lab, candidate / "agent-channel")
+            print(json.dumps(dict(writer=58, rejected_by=target)), flush=True)
     for version, bins in sorted(old.items()):
         rehearse(version, bins, candidate, experiment, fresh, target, args.audit_assignments)
 

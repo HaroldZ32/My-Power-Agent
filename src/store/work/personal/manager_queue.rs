@@ -3,6 +3,7 @@
 use super::*;
 use crate::store::dispatch::{Action::Manager, Binding};
 mod coordinated;
+pub(in crate::store::work) use coordinated::verification;
 
 // Older workbench, chat-plan and structured API operations share this ledger.
 // Join either the exact chat call or the sealed project API request. Both
@@ -524,7 +525,7 @@ impl Job {
         Ok(())
     }
 
-    fn tool(&self, db: &Connection, req: &Value) -> Result<Value> {
+    fn tool(&self, db: &Connection, req: &Value, verification: Option<&Value>) -> Result<Value> {
         let ticket = &req["ticket"];
         let args = &req["args"];
         let is_submit = req["tool"] == "manager_submit";
@@ -554,7 +555,12 @@ impl Job {
             };
         }
         Self::check_advice(ticket, args)?;
-        let reply = json!({"ticket":ticket,"submission":args});
+        let mut reply = json!({"ticket":ticket,"submission":args});
+        // Only the authenticated batch path can supply this metadata. The
+        // ordinary recommendation and all issuance/review checks stay intact.
+        if let Some(selected) = verification {
+            reply["verification"] = selected.clone();
+        }
         let replay = self.receipt.as_ref() == Some(&reply);
         if !replay {
             let late = self.assignment.is_some() && self.state == "unknown";
@@ -772,7 +778,7 @@ fn single(tx: &Transaction<'_>, req: &Value, phase: &str) -> Result<ControlOutco
             }
             ControlOutcome::plain(out)
         }
-        "tool" => ControlOutcome::plain(job.tool(tx, req)?),
+        "tool" => ControlOutcome::plain(job.tool(tx, req, None)?),
         _ => return conflict("stale_dispatch_attempt"),
     };
     if out.value["changed"] == true {

@@ -108,11 +108,7 @@ impl App {
         if link["view"] == "ask" {
             return self.ask_about(client, link).await;
         }
-        let mut next = App {
-            tab: Tab::Conversation,
-            ..App::default()
-        };
-        next.appearance.saved = self.appearance.saved;
+        let mut next = self.new_link_view();
         next.load_room(client, name.to_owned(), false).await?;
         if next.project != name
             || next.data["board"]["instance"] != uid
