@@ -602,8 +602,12 @@ class Trial:
             os.close(master)
             os.close(slave)
 
-        def setup(action='check', reject=False, selection=team):
+        def setup(action='check', reject=False, selection=team, effort=None):
             option = f' {selection}' if selection and action != 'launch' else ''
+            if effort is None and selection == team and self.dsh_effort == 'low':
+                effort = 'low'
+            if option and effort:
+                option += f' {effort}'
             child.stdin.write((action + option + '\n').encode())
             child.stdin.flush()
             require(select.select([child.stdout], [], [], 35)[0], 'setup runner timed out')
@@ -616,7 +620,7 @@ class Trial:
 
         with child:
             try:
-                self.exercise_team(setup, fail_pty, 'dsh' if self.fast_path else team or 'pi')
+                self.exercise_team(setup, fail_pty, team or 'pi')
             finally:
                 child.stdin.close()
                 try:
@@ -626,7 +630,8 @@ class Trial:
                     raise
         require(child.returncode == 0, 'setup runner failed')
 
-    def exercise_team(self, setup, fail_pty, team):
+    def exercise_team(self, setup, fail_pty, selection):
+        team = 'dsh' if self.fast_path else selection
         self.log('reject existing state, verify read-only preflight')
         setup('apply', reject=True)
         (self.state / 'memory-config.json').rename(self.root / 'parked')
@@ -638,8 +643,12 @@ class Trial:
             require(not any(self.state.iterdir()), 'stale pending marker started the trial')
             pending.unlink()
         before = snapshot(self.home)
+        if team == 'pi':
+            err = setup('apply', selection='pi', effort='low', reject=True)
+            require('--dsh-effort low requires' in err, 'low effort accepted for a mixed team')
         pre = setup()
-        expected = [dict(harness='dsh', model='deepseek-official/deepseek-v4-flash', effort='high')]
+        require(pre['dsh_effort'] == self.dsh_effort, 'wrong DSH effort on preflight')
+        expected = [dict(harness='dsh', model='deepseek-official/deepseek-v4-flash', effort=self.dsh_effort)]
         if team == 'pi':
             expected.append(dict(harness='pi', model='zai-coding-cn/glm-5.3-flash', effort='low'))
         require(pre['state'] == 'pristine' and pre['team'] == team and pre['profiles'] == expected
@@ -665,6 +674,9 @@ class Trial:
         self.log(f'new studio, scoped manager and two {team} seats, fast path={self.fast_path}')
 
         def runtime(receipt):
+            require(receipt['dsh_effort'] == self.dsh_effort, 'wrong configured DSH effort')
+            if self.dsh_effort == 'high':
+                receipt.pop('dsh_effort')  # The default keeps the original on-disk format.
             # Landlock may block /proc/<pid>/environ in the setup child.
             # check_daemon() always verifies it from the parent.
             observed = receipt.pop('runtime_fast_path')
@@ -690,7 +702,7 @@ class Trial:
         verified(setup())
         saved = self.base / 'faststart.json'
         require(json.loads(saved.read_text()) == proof, 'setup did not persist team')
-        if not self.fast_path:
+        if not self.fast_path and self.dsh_effort == 'high':
             # Both old formats (before and after --team) were always off.
             proof['format'] = 1
             legacy = dict(proof)
@@ -699,6 +711,21 @@ class Trial:
                 legacy.pop('team')
             saved.write_text(json.dumps(legacy))
         original = saved.read_bytes()
+        if selection in ('dsh', 'dsh-fast'):
+            for action in ('check', 'apply'):
+                # An omitted choice must not quietly change a low installation.
+                effort = '' if self.dsh_effort == 'low' else 'low'
+                error = setup(action, effort=effort, reject=True)
+                require('cannot change DSH effort' in error, 'effort switch did not reject at receipt')
+            require(saved.read_bytes() == original, 'effort switch rewrote the receipt')
+        if self.dsh_effort == 'low':
+            # Even a receipt that matches the requested default cannot override live seats.
+            try:
+                saved.write_text(json.dumps({k: v for k, v in proof.items() if k != 'dsh_effort'}))
+                error = setup('apply', effort='high', reject=True)
+                require('studio changed' in error, 'verification ignored actual seat effort')
+            finally:
+                saved.write_bytes(original)
         other = 'pi' if team == 'dsh' else 'dsh'
         for action in ('check', 'apply'):
             error = setup(action, reject=True, selection=other)
@@ -747,6 +774,8 @@ class Trial:
         require(director('manager') == revoked, 'setup changed scope or restored manager')
 
     def verify(self, scenario):
+        self.dsh_effort = 'low' if scenario.endswith('-low') else 'high'
+        scenario = scenario.removesuffix('-low')
         configure = scenario != 'plain'
         self.fast_path = scenario in ('dsh-fast', 'interrupted-fast')
         interrupted = scenario in ('interrupted', 'interrupted-fast')
@@ -793,7 +822,8 @@ def main():
         require(not file.is_symlink() and file.is_file() and os.access(file, os.X_OK),
                 f'missing regular executable {name}')
     require(not (release / 'runtime').is_symlink(), 'runtime cannot be a symlink')
-    for scenario in ('plain', 'configured', 'interrupted', 'dsh', 'dsh-fast', 'interrupted-fast'):
+    for scenario in ('plain', 'configured', 'interrupted', 'dsh', 'dsh-fast', 'interrupted-fast',
+                     'dsh-low', 'dsh-fast-low'):
         root = Path(tempfile.mkdtemp(prefix='mpa-trial-', dir='/tmp'))
         trial = Trial(root, release)
         try:

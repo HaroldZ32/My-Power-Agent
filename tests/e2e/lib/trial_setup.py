@@ -12,7 +12,8 @@ def main():
     if len(pair) != 2 or not all(os.isatty(fd) for fd in pair):
         raise RuntimeError("expected a dedicated PTY")
     for line in sys.stdin:
-        action, _, team = line.strip().partition(" ")
+        action, _, options = line.strip().partition(" ")
+        team, _, effort = options.partition(" ")
         fds = ()
         if action == "launch":
             cmd = [home / ".local/bin/mpa-try", "projects"]
@@ -33,6 +34,8 @@ def main():
             cmd += [home.parent / "setup.py", "--home", home]
             if team:
                 cmd += ["--team", team]
+            if effort:
+                cmd += ["--dsh-effort", effort]
             if action != "check":
                 cmd.append("--apply")
         else:

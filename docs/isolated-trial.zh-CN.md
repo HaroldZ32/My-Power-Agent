@@ -39,15 +39,17 @@ TEAM=pi
 /usr/bin/python3 -I -B scripts/trial/setup.py --home "$HOME" --team "$TEAM"
 ```
 
+DSH 默认使用 `high`。仅在全新安装中选 `TEAM=dsh` 或 `TEAM=dsh-fast` 时，可给上面三条 `setup.py` 命令都加上 `--dsh-effort low`，四个角色会共用低档。以后复核也要带上相同选项。档位不同会停止复核，带 `--apply` 也不会改写原配置。输出的 `dsh_effort` 表示配置选择。实际生效档位请核对[会话回报](harnesses.md#会话中的推理强度)。
+
 安装结果应显示 `installed` 为真。后三条依次返回 `pristine`、`configured`、`verified`。每次核对 `team` 和 `fast_path`。选择 `dsh-fast` 时应为 `dsh` 和 `true`。第二条配置命令会启动试用服务，导入一个经摘要确认的空目录，通过管理入口组队并保存中文偏好。
 
 配置和复核还会检查当前试用服务的启动环境。核对 `runtime_fast_path` 与 `fast_path` 一致。如果系统限制读取进程环境，前者为 `null`，只能确认保存的配置，不能据此记录试验已生效。发现运行设置不符时复核会停止，不会切换或重启服务。两个开关只让符合条件的工单有机会选用相应流程。实际采用须查提交和复核回执，仍要实测候选、由负责人审查并由用户验收。两项试验没有承诺提速。
 
 | 角色 | 宿主和模型 | 授权范围 |
 | --- | --- | --- |
-| 秘书 | DSH，`deepseek-official/deepseek-v4-flash`，high | 首页个人对话 |
+| 秘书 | DSH，`deepseek-official/deepseek-v4-flash`，默认 high | 首页个人对话 |
 | 总经理 | DSH，同上 | L2，仅限本次 `studio` 实例，可组织派工、调序和要求返工。未设到期时间，未启用主动观察 |
-| 负责人和一位成员 | `--team pi` 用 Pi，`zai-coding-cn/glm-5.3-flash`，low。`--team dsh` 和 `--team dsh-fast` 与秘书共用 DSH 模型档案，high | 该项目两个独立席位，默认配置仅用于本项目 |
+| 负责人和一位成员 | `--team pi` 用 Pi，`zai-coding-cn/glm-5.3-flash`，low。`--team dsh` 和 `--team dsh-fast` 与秘书共用 DSH 模型档案和档位 | 该项目两个独立席位，默认配置仅用于本项目 |
 
 三人的私聊分别绑定本人模型。新项目不会继承经理委托。配置不打开项目自动执行总开关，不授予跨项目共享、设备配对或 Git 发布权限。已授权的交办仍会调用模型。
 
