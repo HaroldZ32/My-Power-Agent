@@ -28,6 +28,7 @@ pub(super) fn enqueue(
     reply: &Value,
     out: &Value,
     enabled: bool,
+    joint: bool,
 ) -> Result<()> {
     let verified:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM work_runs w
         JOIN run_environments e ON e.run=w.id JOIN project_instances i ON i.uid=e.claim->>'instance' AND i.project=w.project
@@ -39,7 +40,10 @@ pub(super) fn enqueue(
     ) || reply["actions"]
         .as_array()
         .is_some_and(|a| a.iter().any(|v| v["action"] == "meeting.open"));
-    let (state, reason) = if !enabled {
+    let (state, reason) = if joint {
+        // Even with capture disabled, context() must exclude this attempt.
+        ("skipped", Some("private_request"))
+    } else if !enabled {
         ("skipped", Some("capture_disabled"))
     } else if !verified {
         ("skipped", Some("unverified_owner"))

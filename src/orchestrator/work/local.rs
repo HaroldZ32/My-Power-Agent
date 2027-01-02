@@ -609,7 +609,7 @@ impl ControlPlaneHandle {
             model,
             effort: cfg.effort.clone(),
             system_prompt: if joint::eligible(&lease) {
-                format!("{} {}", joint::INSTRUCTIONS, brief::SUBMISSION)
+                joint::INSTRUCTIONS.to_owned()
             } else if snapshot {
                 let planned = leader && !local_only && job["order"]["delivery_plan"].is_object();
                 let delegation = if planned {

@@ -6,28 +6,41 @@ use super::*;
 pub(in crate::store::work) mod result;
 
 #[cfg(test)]
-thread_local! {static TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };}
+thread_local! {static TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };}
 
 #[cfg(test)]
 pub(super) fn testing() -> impl Drop {
-    struct Reset(bool);
+    test_mode(true)
+}
+
+#[cfg(test)]
+pub(super) fn test_mode(on: bool) -> impl Drop {
+    struct Reset(Option<bool>);
     impl Drop for Reset {
         fn drop(&mut self) {
             TEST.set(self.0);
         }
     }
-    Reset(TEST.replace(true))
+    Reset(TEST.replace(Some(on)))
 }
 
 pub(in crate::store::work) fn enabled() -> bool {
     #[cfg(test)]
-    if TEST.get() {
-        return personal::manager_queue::verification::enabled();
+    if let Some(on) = TEST.get() {
+        return on && personal::manager_queue::verification::enabled();
     }
     std::env::var("MPA_JOINT_MEMBER").as_deref() == Ok("on")
         && personal::readiness_enabled()
         && personal::manager_queue::verification::enabled()
         && std::env::var("MPA_JOINT_MATERIAL").as_deref() == Ok("on")
+}
+
+// The run remains private even if it can no longer use the grant.
+// Never use enabled() or a live permission lookup for disclosure checks.
+pub(in crate::store::work) fn bound(db: &Connection, run: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT 1 FROM joint_member_grants WHERE run=?")?
+        .exists([run])?)
 }
 
 // Only the mailbox can make a Pin from the recorded grant and the

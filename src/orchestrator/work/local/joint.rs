@@ -10,7 +10,10 @@ pub(super) const INSTRUCTIONS: &str = concat!(
     "For state observed, use ordinary preview then confirm with result.action submit, ",
     "result.verification_ref copied exactly from the receipt, result.passed equal to the boolean matches, ",
     "and result.evidence reporting the actual checks and outcomes by index. ",
-    "Report mismatches as false. If the comparison is unavailable, wait with a note. ",
+    "Report mismatches as false. If unavailable, preview only result.action wait with a private result.note. ",
+    "Confirm the identical result with top-level review_id from preview and a fresh request_id. ",
+    "Retry a lost confirmation with identical arguments. After acceptance return only the ticket and stop. ",
+    "Only submission or pause status is shared. Do not relay results to anyone else. ",
     "Never claim approval, review or acceptance."
 );
 
@@ -67,6 +70,19 @@ pub fn allows(lease: &WorkLease, request: &Value) -> bool {
     eligible(lease)
         && request["action"] == "joint_compare"
         && request.as_object().is_some_and(|fields| fields.len() == 1)
+}
+
+// Fail closed for a bound job even if live eligibility or discovery changes.
+pub fn blocks(lease: &WorkLease, request: &Value) -> bool {
+    lease.job["joint_member"] == true
+        && match request["op"].as_str() {
+            Some("direct" | "project_question" | "project_context") => true,
+            Some("project_work") => !matches!(
+                request["action"].as_str(),
+                Some("read" | "receipt" | "preview" | "confirm" | "joint_compare")
+            ),
+            _ => false,
+        }
 }
 
 pub fn receipt(result: Option<&Value>) -> Value {

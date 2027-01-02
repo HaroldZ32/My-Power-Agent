@@ -249,6 +249,15 @@ pub(super) fn handle(
     }
     let project = p.name.clone();
     let o = &b.orders[b.index(&id)?];
+    // Check the durable run binding before replay or any checkpoint work.
+    // A stale client may still offer operations absent from discovery.
+    if matches!(
+        r["action"].as_str(),
+        Some("progress" | "checkpoint" | "assistant.reserve" | "assistant.finish")
+    ) && joint_member::bound(&tx, run)?
+    {
+        return invalid("invalid_work_tool_action");
+    }
     let once = r["action"] == "submit_once";
     let action = if once {
         if p.snapshot_id.is_none()
@@ -422,6 +431,14 @@ pub(super) fn handle(
             return conflict("work_preview_changed");
         }
         receipt["status"] = json!("accepted");
+        // History exposes receipts to later runs. Keep the caller's untrusted
+        // idempotency key solely in the ledger for a sealed comparison.
+        if joint_member::bound(&tx, run)? {
+            receipt
+                .as_object_mut()
+                .expect("receipt object")
+                .remove("request_id");
+        }
         if once {
             receipt["submission_mode"] = json!("submit_once");
         }

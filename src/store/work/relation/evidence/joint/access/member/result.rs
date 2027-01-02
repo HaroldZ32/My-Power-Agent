@@ -3,17 +3,22 @@
 //! The final record shares the board's savepoint, including knowledge capture.
 use super::*;
 
-fn core(reply: &Value) -> Result<Value> {
+fn read_only(reply: &Value) -> Result<Value> {
     let mut actual = reply.clone();
     let fields = actual.as_object_mut().ok_or_else(unavailable)?;
     fields.remove("snapshot_id");
-    fields.remove("artifact_id");
-    if fields
-        .remove("_changed_paths")
-        .is_some_and(|v| v != json!([]))
+    if fields.remove("artifact_id").is_some_and(|v| !v.is_null())
+        || fields
+            .remove("_changed_paths")
+            .is_some_and(|v| v != json!([]))
     {
         return Err(unavailable());
     }
+    Ok(actual)
+}
+
+fn core(reply: &Value) -> Result<Value> {
+    let actual = read_only(reply)?;
     only(
         &actual,
         &["action", "verification_ref", "passed", "evidence"],
@@ -36,13 +41,23 @@ pub(in crate::store::work) fn validate(
     completion: Completion<'_>,
     reply: &Value,
 ) -> Result<bool> {
+    let run = completion.run();
     if reply["action"] != "submit" {
         if reply.get("verification_ref").is_some() {
             return Err(unavailable());
         }
-        return Ok(false);
+        if !bound(db, run)? {
+            return Ok(false);
+        }
+        // A pause must remain possible after revocation. It may not carry
+        // a question, handover, knowledge entry, or another side effect.
+        let pause = read_only(reply)?;
+        only(&pause, &["action", "note"])?;
+        if pause["action"] != "wait" || field(&pause, "note")?.trim().is_empty() {
+            return Err(unavailable());
+        }
+        return Ok(true);
     }
-    let run = completion.run();
     let Some(g) = Grant::load(db, run, actor)? else {
         if reply.get("verification_ref").is_some() {
             return Err(unavailable());

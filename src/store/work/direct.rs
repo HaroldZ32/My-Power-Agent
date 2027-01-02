@@ -43,6 +43,9 @@ impl Store {
         let Some((project, pin)) = current else {
             return conflict("stale_run");
         };
+        if op == "direct" && joint_member::bound(&tx, run)? {
+            return invalid("run_operation_denied");
+        }
         if let Some(pin) = pin {
             if !relation::required::run_current(&tx, &project, run, &pin)? {
                 return conflict(relation::required::BLOCKED);
