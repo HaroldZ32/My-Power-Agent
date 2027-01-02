@@ -108,6 +108,48 @@ fn assignment_questions_reverse_order_restart_and_manager_outage() {
 }
 
 #[test]
+fn assignment_questions_restart_at_day_boundary_preserves_only_timely_answers() {
+    use crate::store::test_clock;
+    use std::time::Duration;
+
+    // The synchronous store clock alone drives the persisted clarification deadline.
+    for offset in [-1, 0, 1] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("box");
+        let (mut s, _, id) = empty(&path, true);
+        let q = batch(&mut s);
+        let deadline = q[0]["expires_ms"].as_i64().unwrap();
+        assert_eq!(q[1]["expires_ms"], deadline);
+        assert_eq!(
+            deadline - q[0]["created_ms"].as_i64().unwrap(),
+            Duration::from_secs(24 * 3600).as_millis() as i64
+        );
+        let first = respond(&q[0], "answer");
+        let last = respond(&q[1], "answer");
+        test_clock::at(deadline - 2, || {
+            assert_eq!(s.secretary(&first).unwrap().value["state"], "answered");
+            drop(s);
+            test_clock::advance(Duration::from_millis((offset + 2) as u64));
+            let mut s = Store::open(&path, 32, Default::default()).unwrap();
+            let result = s.secretary(&last);
+            if offset < 0 {
+                assert_eq!(result.unwrap().value["state"], "answered");
+                drain(&mut s);
+                let next = claim(&mut s);
+                assert_eq!(next["context"]["answers"][1]["text"], last["text"]);
+            } else {
+                assert!(result.is_err());
+                requests::expire(&s.db).unwrap();
+                blocked(&mut s, &id, "clarification_closed");
+                assert!(call(&mut s, "claim", &Value::Null).unwrap().is_null());
+            }
+            assert_eq!(s.secretary(&first).unwrap().value["replay"], true);
+            no_work(&s);
+        });
+    }
+}
+
+#[test]
 fn assignment_questions_rejected_or_expired_cannot_reopen() {
     for action in ["deny", "cancel", "expire"] {
         let tmp = tempfile::tempdir().unwrap();
