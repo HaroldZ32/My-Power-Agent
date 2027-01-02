@@ -201,6 +201,19 @@ fn phase(job: &Value) -> Option<Phase> {
         .then_some(Phase::Submit)
 }
 
+// Keep this trial on the measured DSH path. Independent checks, recovered
+// drafts, and jobs without a complete ordinary claim keep their usual tools.
+pub(super) fn member_submit_once(job: &Value, enabled: bool, resumed: bool) -> bool {
+    enabled
+        && !resumed
+        && job["seat"]["harness"] == "dsh"
+        && job["leader"] == false
+        && job["order"]["git_check"].is_null()
+        && matches!(phase(job), Some(Phase::Implement | Phase::Verify))
+}
+
+pub(super) const SUBMIT_ONCE: &str = "If project_work offers submit_once, you can explicitly choose it for your own final submission after finishing all writes and tests. Send action submit_once, a fresh request_id and result with only action submit and evidence, plus boolean passed only for a verification. This requests preview and confirmation of that exact result together. On acceptance return only the ticket and stop. Retry a lost reply only with the identical request. For anything else use the regular protocol below. ";
+
 // The store omits false on the wire. Never infer a planning grant from
 // missing fields, previous replies or the existence of child orders.
 pub(super) fn planning(order: &Value) -> &'static str {

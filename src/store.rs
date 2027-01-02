@@ -10,7 +10,7 @@ mod plan;
 mod work;
 pub use work::action;
 pub(crate) use work::active_manager_term;
-pub use work::assignment::{assignment_tools, is_assignment_tool};
+pub use work::assignment::{assignment_tools, configure_coordinated_tools, is_assignment_tool};
 pub(crate) use work::personal::catalog::manager as manager_tools;
 pub(crate) use work::snapshot_record;
 pub use work::{

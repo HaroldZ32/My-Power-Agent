@@ -207,7 +207,7 @@ pub(in crate::store::work) fn handle(
     }
     let call = json!({"request_id":key,"attempt":t["starts"],"tool":"chat_staffing","actor":t["to"]["id"],
         "args":args,"platform":req["platform"]});
-    let mut out = v2::tool_inner(tx, &call, capacity, &t)?.value;
+    let mut out = v2::tool_inner(tx, &call, capacity, &t, false)?.value;
     let created = out["_card_commit"].is_string();
     finalize_card(tx, &call, &mut out)?;
     if created {

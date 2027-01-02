@@ -66,6 +66,23 @@ A Leader 可直接用 `issue.report` 报告本目标的子单。可选 `referenc
 
 版本核对依赖执行者填写的实测证据和审核，守护进程不会主动连接部署环境。撤权用 A 的 `relation revoke` 加关系 `id`，未结问题转人工。停用前处理完未结依赖并备份整个状态目录。不要在仍有问题锁时降级调度器。
 
+## 查看可用发布，预览使用步骤
+
+这是 [M89](plan-m86-m92.zh-CN.md#m89) 的隔离验证功能。管理入口默认关闭。在隔离环境启动守护进程时设置 `MPA_PUBLICATION_PREVIEW=on` 可启用，移除设置并重启即可关闭。开关不改变现有授权、数据格式或其他关系操作。
+
+本机用户可以通过 Unix 套接字在使用方项目上查询已授权的发布。先从工作看板取得使用方实例、版本和现有定向关系，核对关系的 `from` 与该实例相同。以下两项操作只读，不需要 `request_id`。HTTP 和配对设备没有这两个入口。
+
+```bash
+mpa_project relation --name A '{"action":"sources","expected_instance":"使用方实例","relation":"R-替换","purpose":"contract","limit":12}'
+mpa_project relation --name A '{"action":"adoption.preview","expected_instance":"使用方实例","relation":"R-替换","purpose":"contract","id":"K-替换","revision":1,"fields":["content"],"version":7,"order_id":"WO-替换","order_version":2,"owner":"8"}'
+```
+
+- `sources` 按一条关系列出可用的条目编号、修订和已发布字段名。目录不含字段值。每次最多 32 项，有 `next_offset` 时用作下次的 `offset`。两次查询间发布可能变化，选择时始终使用条目编号与修订。`purpose` 必须是该关系允许的知识类别，取 `contract`、`issue` 或 `development`。报告和回执权限不含知识读取。
+- `adoption.preview` 的 `version` 来自使用方看板，`order_id`、`order_version` 和 `owner` 来自同一张工单的 `id`、`version` 和 `owner`。选用已经明确产物与验收要求的在办步骤。系统检查当前执行人和任职，从工单取回产物、范围和验收要求。已改派、已取消或仍在规划的步骤不能沿用原预览。
+- 两个项目都要处于活动状态。每次请求都重查方向、实例、模块、适用版本、授权期限和 `ACTIVE` 状态。`fields` 只选本条发布中的 `title`、`content`、`tests`，读取测试还要求 `development`。一条关系不足时不合并其他授权。`missing_fields` 仅列请求中缺失的字段，不返回部分正文。无权使用的关系或已失效的发布返回 `publication_unavailable`。
+
+返回 `preview` 时，`source` 标识来源，`publication` 记录所选修订和字段，`entry` 是供本机用户核对的发布内容，`step` 是拟使用步骤。预览不会保存采用关系、创建等待、向执行人或模型发送资料、批准变更或完成验收。已查看的内容和接收人引用不能替代后续核权。
+
 ## 有限委托
 
 不任命总经理也能走完以上流程。L1 可以提议 `issue.authorize`，需本机管理权限确认。单项目设备不能批准跨项目目标。L3 默认关闭，启用时需给出两个项目、有效关系、类别及当前任期。可以按需要指定截止时间。一次任期只委托一条定向关系。仅允许为已报告或重开的对应问题创建修复目标，记录实际操作者和委托人。没有 Git 合并权限。

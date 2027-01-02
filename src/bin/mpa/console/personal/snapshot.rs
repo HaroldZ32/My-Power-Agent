@@ -38,7 +38,12 @@ impl App {
         thread.live.clear();
         thread.reading = reading::Viewport::default();
         thread.next = None;
-        thread.panel = None;
+        let panel = thread.panel.take();
+        if !reload {
+            thread.question_draft = None;
+        } else if let Some(panel) = panel {
+            thread.question_draft = requests::QuestionDraft::capture(panel, &thread.session);
+        }
         thread.shown.clear();
         thread.session = Value::Null;
         thread.model = Value::Null;
@@ -135,6 +140,83 @@ mod tests {
             "peer":{"address":{"identity":"p","role":"secretary","id":"7"}},
             "items":[{"seq":1,"status":"done","request_id":"r"}],
             "pending":[{"id":"q","revision":seq,"state":"pending"}]})
+    }
+
+    #[test]
+    fn order_answer_refresh_only_restores_the_same_authorized_question() {
+        let mut prior = page("a", 1);
+        prior["pending"] = json!([]);
+        prior["session"] = json!(mint_random_hex(8).unwrap());
+        let opts = json!({"choices":[mint_random_hex(8).unwrap(),mint_random_hex(8).unwrap()],
+            "multiple":true,"recommended":1});
+        let review = json!({"instance":"i","order_id":"o","order_version":3,
+            "question_id":"q","revision":3,"asked_by":"8381","review_id":mint_random_hex(8).unwrap()});
+        let receipt = json!({"kind":"root_question","status":"current","project":"delta",
+            "instance":"i","order_id":"o","version":3,"object":"q","revision":3,
+            "owner":"8381","question":mint_random_hex(8).unwrap(),"options":opts,"answer_review":review});
+        prior["items"][0]["source"] = json!("order_result");
+        prior["items"][0]["to"] = prior["peer"]["address"].clone();
+        prior["items"][0]["order_receipt"] = receipt.clone();
+        for change in [
+            "sibling",
+            "identity",
+            "replacement",
+            "withheld",
+            "session",
+            "typing",
+            "disconnect",
+        ] {
+            let mut app = App {
+                tab: Tab::Conversation,
+                ..Default::default()
+            };
+            assert!(app.install_page(&prior, false));
+            let mut p =
+                requests::Panel::reviewed_order(&json!("r"), &receipt, &json!("p")).unwrap();
+            assert_eq!(p.request["requester"]["id"], review["asked_by"]);
+            assert_eq!(p.request["choices"], opts["choices"]);
+            assert_eq!(p.request["recommended"], opts["recommended"]);
+            p.selection = Some(1);
+            p.picked.insert(1);
+            let draft = mint_random_hex(8).unwrap();
+            let mut editor = Editor::default();
+            editor.multiline(&draft);
+            p.custom = Some(editor);
+            app.personal.panel = Some(p);
+            // This panel belongs to the order event, never chat.pending.
+            app.sync_personal_panel(false);
+            assert!(app.personal.panel.is_some());
+            app.personal_change(&page("b", 1));
+            assert!(app.personal.panel.is_none() && app.personal.turns.is_empty());
+            let mut current = prior.clone();
+            current["view_epoch"] = json!("b");
+            current["snapshot_seq"] = json!(2);
+            match change {
+                "identity" => current["peer"]["address"]["identity"] = json!("other"),
+                "replacement" => {
+                    current["items"][0]["order_receipt"]["answer_review"]["review_id"] =
+                        json!(mint_random_hex(8).unwrap())
+                }
+                "withheld" => {
+                    current["items"][0]["order_receipt"] = json!({"status":"unavailable"})
+                }
+                "session" => current["session"] = json!(mint_random_hex(8).unwrap()),
+                "disconnect" => app.disconnect_personal_view(),
+                _ => {}
+            }
+            assert!(app.install_page(&current, false));
+            app.sync_personal_panel(change == "typing");
+            assert!(app.personal.question_draft.is_none());
+            if change == "sibling" {
+                let panel = app.personal.panel.unwrap();
+                assert_eq!(panel.selection, Some(1));
+                assert!(panel.picked.contains(&1));
+                assert_eq!(panel.custom.unwrap().text, draft);
+                assert_eq!(panel.request["review"], review);
+            } else {
+                assert!(app.personal.panel.is_none(), "{change}");
+            }
+        }
     }
 
     #[test]

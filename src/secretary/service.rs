@@ -871,7 +871,7 @@ impl ControlPlaneHandle {
         let turn_attempt = context["personal_attempt"].clone();
         let preserve_turn_seat =
             role == ServiceRole::Secretary && context["preserve_original_turn_seat"] == true;
-        let resolve_role = || async {
+        let resolve_role = async |version| {
             if let Some(scope) = assistant.as_ref() {
                 scope.check(self).await?;
             }
@@ -890,7 +890,7 @@ impl ControlPlaneHandle {
                 .await
             }
         };
-        let selected = resolve_role().await?;
+        let selected = resolve_role(version).await?;
         let harness = HarnessKind::parse(&profile.harness).map_err(ControlError::Invalid)?;
         if selected["harness"] != harness.as_str() || selected["model"] != json!(profile.model) {
             return Err(invalid("secretary_policy_changed"));
@@ -987,6 +987,13 @@ impl ControlPlaneHandle {
                     "MPA_CHAT_SCOPE".into(),
                     if context["staffing_resume"].is_object() {
                         "staffing_resume"
+                    } else if (role == ServiceRole::Manager
+                        && context["manager_queue"]["tickets"].is_array())
+                        || (role == ServiceRole::Secretary
+                            && context["dispatch_protocol"] == 2
+                            && context["assignments"]["arrangement_format"] == 1)
+                    {
+                        "coordinated"
                     } else if role == ServiceRole::Secretary
                         && context["dispatch_protocol"] == 2
                         && !context["assignments"].is_object()
@@ -1146,7 +1153,7 @@ impl ControlPlaneHandle {
             // Initialization can outlive a grant. Recheck the original policy
             // version and expiry, then match the holder's identity and term
             // before giving the host any project data.
-            let current = resolve_role().await?;
+            let current = resolve_role(version).await?;
             if current["appointment"] != *appointment {
                 return Err(ControlError::Conflict("appointment_changed".into()));
             }
@@ -1161,7 +1168,9 @@ impl ControlPlaneHandle {
             }
             self.services.advance(&key)?;
             if role == ServiceRole::Manager && queued_manager.is_object() {
-                self.manager_queue_call("send", &queued_manager).await?;
+                self.secretary_store(json!({"action":"manager.queue","phase":"send",
+                    "ticket":queued_manager,"service_version":status["version"]}))
+                    .await?;
             }
             if plan.is_object() {
                 self.plan_call("send", &plan, &status["version"]).await?;
@@ -1230,7 +1239,8 @@ impl ControlPlaneHandle {
                     HostEvent::Completed {
                         session_id, output, ..
                     } if session_id == sid => {
-                        if reviewing && resolve_role().await?["appointment"] != *appointment {
+                        if reviewing && resolve_role(version).await?["appointment"] != *appointment
+                        {
                             return Err(invalid("appointment_changed"));
                         }
                         if output.len() > 32768 {
@@ -1272,9 +1282,21 @@ impl ControlPlaneHandle {
                 self.event_bus()
                     .personal_event(json!({"request_id":personal,"slow":true}));
             } else {
-                let current = resolve_role().await?;
+                let assignment = role == ServiceRole::Manager
+                    && (queued_manager["assignment_ref"].is_string()
+                        || queued_manager["tickets"].is_array());
+                let current = if assignment {
+                    // Live checks the assignment and resolves its launch
+                    // seat in one mailbox transaction.
+                    self.manager_queue_call("live", &queued_manager).await?["seat"].clone()
+                } else {
+                    resolve_role(version).await?
+                };
                 if current["appointment"] != *appointment {
                     return Err(invalid("appointment_changed"));
+                }
+                if assignment && current != selected {
+                    return Err(invalid("secretary_policy_changed"));
                 }
                 if workbench.is_object() {
                     self.secretary_store(json!({"action":"dispatch.live","ticket":workbench}))
@@ -1283,7 +1305,7 @@ impl ControlPlaneHandle {
                 if plan.is_object() {
                     self.plan_call("renew", &plan, &status["version"]).await?;
                 }
-                if queued_manager.is_object() {
+                if queued_manager.is_object() && !assignment {
                     self.manager_queue_call("live", &queued_manager).await?;
                 }
             }

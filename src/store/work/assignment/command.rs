@@ -9,6 +9,7 @@ pub(in crate::store::work) struct Input<'a> {
     pub live: &'a Value,
     pub call: &'a str,
     pub source: Option<&'a str>,
+    pub arrangements_enabled: bool,
 }
 
 // Hydration already checks the decided leaf and the original authenticated
@@ -606,6 +607,11 @@ pub(in crate::store::work) fn execute(
         "assignment_withdraw" => "withdraw",
         _ => return invalid("invalid_assignment_action"),
     };
+    let grouped = if kind == "create" {
+        coordinated::intake(tx, &input, args)?
+    } else {
+        None
+    };
     tx.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,?,'',?,?,?)",
         params![input.call,field(input.turn,"session")?,field(input.turn,"request_id")?,tool,
             args.to_string(),json!({"state":"accepting"}).to_string(),now_ms()])?;
@@ -619,7 +625,8 @@ pub(in crate::store::work) fn execute(
         if !input.turn["resume_id"].is_null() {
             return conflict("resume_requires_bound_item");
         }
-        fields(args, &["items"]).map_err(|_| Error::Request("invalid_assignment_batch".into()))?;
+        fields(args, &["items", "arrangement"])
+            .map_err(|_| Error::Request("invalid_assignment_batch".into()))?;
         let batch = args["items"]
             .as_array()
             .filter(|b| (1..=16).contains(&b.len()))
@@ -635,7 +642,16 @@ pub(in crate::store::work) fn execute(
         if batch.iter().any(|v| v["constraints"]["after"].is_array()) {
             approval::graph(tx, &replies[0])?;
         }
-        Ok(json!({"state":"registered","items":replies}))
+        let mut result = json!({"state":"registered","items":replies});
+        if let Some(group) = grouped {
+            result["arrangement"] = match group {
+                coordinated::Registration::Replay(receipt) => receipt,
+                coordinated::Registration::New => {
+                    coordinated::save(tx, &input, input.call, &args["arrangement"], &replies)?
+                }
+            };
+        }
+        Ok(result)
     } else {
         let reply = input.command(tx, kind, args)?;
         if args["constraints"]["after"].is_array()

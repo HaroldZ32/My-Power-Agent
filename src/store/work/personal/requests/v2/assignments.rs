@@ -35,7 +35,8 @@ pub(in crate::store::work) fn assignment_limits(
     check_sources(db, &t, &call, &sources)?;
     // Service versions can change before reservation when an offline manager
     // gains a profile. Re-evaluate the frozen and live grants now. Once
-    // reserved, the exact service version forms part of the ticket.
+    // reserved, the original version stays on the ticket. Issuance checks
+    // any later version against the uninterrupted assignment grant.
     let mut entry = frozen.clone();
     entry["manager_version"] = json!(secretary::Service::load(db)?.version());
     t["project_refs"] = json!([entry]);

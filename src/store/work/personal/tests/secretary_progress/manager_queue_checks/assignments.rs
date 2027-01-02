@@ -2,8 +2,10 @@
 //! Opaque data exercises only the durable protocol and transaction fences.
 use super::*;
 mod attention;
+mod coordinated;
 mod disclosed;
 mod execution;
+mod scope;
 
 fn begin_turn(s: &mut Store) -> Value {
     let key = mint_random_hex(16).unwrap();
@@ -1046,6 +1048,53 @@ fn assignment_direct_retires_manager_then_reuses_the_original_slot() {
         assert_eq!(count(&s, "SELECT count(*) FROM order_dispatch"), 1);
         verify(&s);
     }
+}
+
+#[test]
+fn effective_waits_assignment_uses_only_the_live_bound_source_and_revision() {
+    use crate::store::work::effective_waits::{isolated, Check, Point, Wait};
+    isolated(true, || {
+        let (mut s, t) = direct_setup(false);
+        let first = direct_item(&s, &t, false, 1);
+        let mut second = direct_item(&s, &t, false, 2);
+        second["constraints"]["after"] = json!([{"item":1,"receipt":"accepted"}]);
+        let rec = s
+            .secretary(&direct_call(&t, &json!({"items":[first,second]})))
+            .unwrap()
+            .value;
+        let parent = direct_consent(&direct_card(&mut s, &rec["items"][0]));
+        let child = direct_consent(&direct_card(&mut s, &rec["items"][1]));
+        assert_eq!(
+            s.secretary(&child).unwrap().value["reason"],
+            "waiting_for_dependency"
+        );
+        let goal = s.secretary(&parent).unwrap().value;
+        assert!(goal["goal"].is_string());
+        let uid = knowledge::uid(&s.db, "delta").unwrap();
+        let operation = rec["items"][1]["operation_id"].as_str().unwrap();
+        let reverse = [Wait(
+            Point::order(&uid, goal["goal"].as_str().unwrap()),
+            Point::step(&uid, "dispatch", operation),
+        )];
+        for column in ["withdrawn_ms=1", "revision=revision+1"] {
+            let tx = s.db.transaction().unwrap();
+            assert!(Check::new(&tx).cyclic(&reverse).unwrap());
+            // Simulate an old source during recovery without committing
+            // an inconsistent assignment or creating another operation.
+            assert_eq!(
+                tx.execute(
+                    &format!("UPDATE assignments SET {column} WHERE operation_id=?"),
+                    [operation]
+                )
+                .unwrap(),
+                1
+            );
+            assert!(!Check::new(&tx).cyclic(&reverse).unwrap());
+            tx.rollback().unwrap();
+        }
+        assert_eq!(count(&s, "SELECT count(*) FROM order_dispatch"), 1);
+        verify(&s);
+    });
 }
 
 #[test]
