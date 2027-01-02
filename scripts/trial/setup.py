@@ -27,7 +27,10 @@ WORKER = dict(profile_id="studio-pi", revision=1)
 OFFICE = dict(profile_id="studio-dsh", revision=1)
 PI = dict(harness="pi", model="zai-coding-cn/glm-5.3-flash", effort="low")
 DSH = dict(harness="dsh", model="deepseek-official/deepseek-v4-flash", effort="high")
-PROFILES = [(OFFICE, "DSH · 秘书及总经理", DSH), (WORKER, "Pi · 项目团队", PI)]
+TEAMS = {
+    "pi": (WORKER, "Pi · 项目团队", PI),
+    "dsh": (OFFICE, "DSH · 秘书、总经理和项目团队", DSH),
+}
 LABEL = "mpa-try configuration"
 CLOCK = time.monotonic()
 
@@ -48,9 +51,14 @@ def verify_path(p, mode=None, kind=stat.S_ISDIR):
 
 
 class Office:
-    def __init__(self, home):
+    def __init__(self, home, team):
         check(home.is_absolute() and home != Path("/") and home == home.resolve(strict=True),
               "--home must be a canonical absolute path")
+        self.team = team
+        self.worker, _, model = TEAMS[team]
+        self.seat = {**model, **self.worker}
+        self.profiles = [(OFFICE, "DSH · 秘书及总经理", DSH)] if team == "pi" else []
+        self.profiles.append(TEAMS[team])
         self.base = base = home / ".mpa-try"
         self.entry = base / "mpa-try"
         self.source = base / PROJECT
@@ -187,14 +195,14 @@ class Office:
     def configure_models(self, version, uid):
         global LABEL
         LABEL = "model profiles and project defaults"
-        for binding, name, profile in PROFILES:
+        for binding, name, profile in self.profiles:
             result = self.models("create", request_id=key(), version=version, profile_id=binding["profile_id"],
                                  name=name, **profile)
             check(result["revision"] == 1, "initial revision mismatch")
             version = result["version"]
         for role in ("leader", "member"):
             result = self.models("default.set", request_id=key(), version=version, project=PROJECT,
-                                 expected_instance=uid, role=role, harness="pi", **WORKER)
+                                 expected_instance=uid, role=role, harness=self.team, **self.worker)
             version = result["version"]
         LABEL = "service model bindings"
         services = self.models("service.list")
@@ -208,12 +216,12 @@ class Office:
 
     def form_team(self, uid):
         global LABEL
-        LABEL = "Pi project team"
-        self.cmd(self.entry, "-p", PROJECT, "init", "pi", structured=False)
+        LABEL = f"{self.team} project team"
+        self.cmd(self.entry, "-p", PROJECT, "init", self.team, structured=False)
         board = self.read_board()
         seats = board["seats"]
         check(len(seats) == 2 and board["leader"] in seats and board["instance"] == uid
-              and all(s == {**PI, **WORKER} for s in seats.values()), "team mismatch")
+              and all(s == self.seat for s in seats.values()), "team mismatch")
         LABEL = "manager restricted to studio"
         manager = str(secrets.randbits(46) + 100000)
         person = self.local("mpa_agent", "spawn", "--id", manager, "--name", "Mara")
@@ -222,13 +230,13 @@ class Office:
         changed = self.ask("director", "appoint", epoch=0, agent=manager, projects=[PROJECT], level=2, watch=False)
         check(changed["policy"] == dict(level=2, projects={PROJECT: uid}, watch=False),
               "unexpected appointment scope")
-        return dict(format=1, project=PROJECT, instance=uid, manager=manager,
+        return dict(format=1, project=PROJECT, team=self.team, instance=uid, manager=manager,
                     leader=board["leader"], member=next(x for x in seats if x != board["leader"]))
 
     def chat_profiles(self, proof, bind=False):
         people = self.ask("secretary", "personal.contacts")["contacts"]
         addresses = {p["address"]["id"]: p["address"] for p in people if p["address"]["role"] == "person"}
-        for role, pf in (("manager", OFFICE), ("leader", WORKER), ("member", WORKER)):
+        for role, pf in (("manager", OFFICE), ("leader", self.worker), ("member", self.worker)):
             address = addresses[proof[role]]
             view = self.ask("secretary", "personal.profiles", to=address)
             check(not view["secretary"] and view["default"]["binding"] is None, "unexpected chat default")
@@ -240,13 +248,15 @@ class Office:
                 check(view["person"]["binding"] == pf, "private profile changed")
 
     def verify(self, proof, initial=False):
-        self.peer()
         check(proof["format"] == 1 and proof["project"] == PROJECT, "unsupported receipt")
+        # Receipts issued before the team option always used Pi.
+        check(proof.get("team", "pi") == self.team, "cannot change team in an existing trial")
+        self.peer()
         uid = proof["instance"]
         board = self.read_board()
         check(board["instance"] == uid and board["enabled"] and board["leader"] == proof["leader"]
               and set(board["seats"]) == {proof["leader"], proof["member"]}
-              and all(seat == {**PI, **WORKER} for seat in board["seats"].values())
+              and all(seat == self.seat for seat in board["seats"].values())
               and not board.get("runtime_errors"), "studio changed")
         office = self.ask("director", "manager")
         check(office["agent"] == proof["manager"] and office["epoch"] == 1
@@ -257,8 +267,8 @@ class Office:
               {k: {**DSH, **OFFICE} for k in ("manager", "secretary")}, "service settings changed")
         catalog = self.models()
         check(catalog["profiles"] == [dict(**pf, **model, disabled=False, deleted=False, name=name)
-              for pf, name, model in PROFILES], "model catalog changed")
-        check(catalog["defaults"] == [dict(instance=uid, role=role, harness="pi", **WORKER)
+              for pf, name, model in self.profiles], "model catalog changed")
+        check(catalog["defaults"] == [dict(instance=uid, role=role, harness=self.team, **self.worker)
               for role in ("leader", "member")], "model defaults changed")
         self.chat_profiles(proof)
         if initial:
@@ -323,6 +333,7 @@ def main():
     os.umask(0o077)
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     ap.add_argument("--home", required=True, type=Path, help="owner of .mpa-try created by trial-stage.py")
+    ap.add_argument("--team", choices=TEAMS, default="pi", help="studio team to configure or verify (default pi)")
     ap.add_argument("--apply", action="store_true", help="configure only a pristine, never-started trial")
     args = ap.parse_args()
     check(sys.platform == "linux" and sys.flags.isolated and os.geteuid() == os.getuid(),
@@ -330,7 +341,7 @@ def main():
     # Use the daemon's precise allowlist. Unknown values must never opt in.
     recovery = os.environ.get("MPA_CHAT_RECOVERY", "on")
     os.environ.clear()
-    office = Office(args.home)
+    office = Office(args.home, args.team)
     if recovery not in ("1", "on", "true"):
         office.env["MPA_CHAT_RECOVERY"] = "off"
     lock = os.open(office.base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -347,9 +358,9 @@ def main():
             LABEL = "fresh installation preflight"
             office.require_new()
             if not args.apply:
-                print(json.dumps(dict(state="pristine", project=PROJECT, manager_scope=[PROJECT],
+                print(json.dumps(dict(state="pristine", project=PROJECT, team=args.team, manager_scope=[PROJECT],
                                       manager_level=2, watch=False, expires_ms=None,
-                                      profiles=[DSH, PI])))
+                                      profiles=[model for _, _, model in office.profiles])))
                 return
             try:
                 proof = office.create()
@@ -357,7 +368,7 @@ def main():
                 office.stop_incomplete()
                 raise
             state = "configured"
-        print(json.dumps(dict(state=state, **proof, elapsed=round(time.monotonic()-CLOCK, 3))))
+        print(json.dumps(dict(proof, state=state, team=args.team, elapsed=round(time.monotonic()-CLOCK, 3))))
     finally:
         os.close(lock)
 
