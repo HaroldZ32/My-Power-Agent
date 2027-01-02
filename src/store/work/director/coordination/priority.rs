@@ -31,6 +31,7 @@ pub(super) fn reserve(
     m: &Value,
     row: &Value,
     ticket: &str,
+    installed: &[&str],
 ) -> Result<Option<Value>> {
     let Some(requests) = row["requests"].as_array().filter(|a| a.len() == 2) else {
         return Ok(None);
@@ -44,7 +45,7 @@ pub(super) fn reserve(
         let Some(p) = Store::query_project(db, field(request, "project")?)? else {
             return Ok(None);
         };
-        let b = Board::load(db, &p)?;
+        let b = Board::load_with_hosts(db, &p, Some(installed))?;
         let uid = field(request, "instance")?;
         let mut first = None;
         for o in &b.orders {
@@ -185,7 +186,7 @@ fn recheck(
     {
         return Ok(false);
     }
-    let view = scan::snapshot(db, &m)?;
+    let view = scan::snapshot(db, &m, None)?;
     let Some(row) = view["conflicts"]
         .as_array()
         .into_iter()
@@ -201,9 +202,11 @@ fn recheck(
     };
     let state = actions::observation(db, Some(&m), &row, &json!({"installed":installed}))?;
     let once_offered = body["source"]["conflict"]["options"]["move_once"]["protocol"] == 1;
+    let hosts: Vec<_> = installed.iter().map(String::as_str).collect();
     Ok(state["available"] == true
         && state == body["checks"]
-        && once::offer(db, once_offered, &view, &row)? == body["source"])
+        && once::offer(db, &view, &row, once_offered.then_some(hosts.as_slice()))?
+            == body["source"])
 }
 
 // Only called after global arbitration has found exactly two ordinary

@@ -50,22 +50,27 @@ fn eligible(db: &Connection, p: &ProjectRecord, b: &Board, c: &Value) -> Result<
 
 pub(super) fn offer(
     db: &Connection,
-    enabled: bool,
     snapshot: &Value,
     row: &Value,
+    installed: Option<&[&str]>,
 ) -> Result<Value> {
-    let mut input = context(snapshot, row);
     let c = &row["options"]["move"]["candidate"];
-    if enabled && snapshot["level"] == 2 && c.is_object() {
+    if installed.is_some() && snapshot["level"] == 2 && c.is_object() {
         let name = field(c, "project")?;
         if let Some(p) = Store::query_project(db, name)? {
-            if eligible(db, &p, &Board::load(db, &p)?, c)? {
-                input["conflict"]["options"]["move_once"] = json!({"protocol":1,
-                    "effect":"prefer_listed_move_candidate_on_next_project_claim_only"});
+            if eligible(db, &p, &Board::load_with_hosts(db, &p, installed)?, c)? {
+                return Ok(offered(snapshot, row));
             }
         }
     }
-    Ok(input)
+    Ok(context(snapshot, row))
+}
+
+fn offered(snapshot: &Value, row: &Value) -> Value {
+    let mut input = context(snapshot, row);
+    input["conflict"]["options"]["move_once"] = json!({"protocol":1,
+        "effect":"prefer_listed_move_candidate_on_next_project_claim_only"});
+    input
 }
 
 pub(super) fn stage(
@@ -215,7 +220,7 @@ fn recheck(
     {
         return Ok(None);
     }
-    let view = scan::snapshot(db, &m)?;
+    let view = scan::snapshot(db, &m, None)?;
     let Some(row) = view["conflicts"]
         .as_array()
         .into_iter()
@@ -231,7 +236,7 @@ fn recheck(
     if state["available"] != true
         || state != body["checks"]
         || state["candidate"] != *c
-        || offer(db, true, &view, &row)? != body["source"]
+        || offered(&view, &row) != body["source"]
     {
         return Ok(None);
     }

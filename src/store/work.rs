@@ -491,6 +491,16 @@ fn mailbox_state(db: &Connection) -> Option<&Path> {
 
 impl Board {
     pub(super) fn load(db: &Connection, project: &ProjectRecord) -> Result<Self> {
+        Self::load_with_hosts(db, project, None)
+    }
+
+    // A review can have fresher discovery than the last scheduling pass.
+    // Use it for this board only, without publishing it to other readers.
+    fn load_with_hosts(
+        db: &Connection,
+        project: &ProjectRecord,
+        installed: Option<&[&str]>,
+    ) -> Result<Self> {
         let mut board: Self = db
             .query_row(
                 "SELECT body FROM work_boards WHERE project=?",
@@ -502,7 +512,7 @@ impl Board {
             .transpose()?
             .unwrap_or_default();
         board.dispatch = admission::Gate::load(db, &project.name, &board)?;
-        board.hydrate_blockers(db, project, mailbox_state(db))?;
+        board.hydrate_blockers(db, project, mailbox_state(db), installed)?;
         execution_scope::hydrate(db, project, &mut board)?;
         Ok(board)
     }
@@ -514,6 +524,7 @@ impl Board {
         db: &Connection,
         project: &ProjectRecord,
         state: Option<&Path>,
+        installed: Option<&[&str]>,
     ) -> Result<()> {
         if !self.enabled {
             self.leader = project.leader_id.clone();
@@ -528,7 +539,7 @@ impl Board {
                 })
                 .collect();
         }
-        self.hydrate_runtimes(db, &project.name, state)?;
+        self.hydrate_runtimes(db, &project.name, state, installed)?;
         self.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
         Self::verify_stored_owners(db, std::iter::once(self))
     }
@@ -2025,6 +2036,8 @@ struct Schedule<'a> {
 
 type Selection = (ProjectRecord, Board, usize);
 
+// Board::load hydrates dispatch from admission::Gate in this transaction.
+// Both the ordinary head and a one-time alternative must pass that gate.
 fn queue_ready(
     db: &Connection,
     uid: &str,
@@ -2638,8 +2651,15 @@ impl Store {
         }
         let (p, mut b, idx) = selection;
         let idx = shift.as_ref().map_or(idx, |s| s.index);
-        let gate = admission::Gate::load(&tx, &p.name, &b)?;
-        if !gate.order(&b, &b.orders[idx]) {
+        if !b.dispatch.order(&b, &b.orders[idx]) {
+            // Keep retirement durable even if a future selection path
+            // reaches this final guard without going through queue_ready.
+            if let Some(s) = shift {
+                s.retire(&tx, "admission")?;
+                tx.commit()?;
+            } else if retired {
+                tx.commit()?;
+            }
             return Ok(ControlOutcome::plain(Value::Null));
         }
         if b.orders[idx].integration.is_some() {

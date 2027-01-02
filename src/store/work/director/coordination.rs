@@ -12,7 +12,7 @@ mod scan;
 /// A personal Manager host has only the appointed scope. Never use the
 /// operator's all-project scan or expose the internal availability stamp.
 pub(in crate::store::work) fn scoped_snapshot(db: &Connection, m: &Value) -> Result<Value> {
-    scan::snapshot(db, m)
+    scan::snapshot(db, m, None)
 }
 
 pub(in crate::store::work) fn scoped_observation(
@@ -28,7 +28,7 @@ pub(in crate::store::work) fn scoped_move(
     m: &Value,
     plan: &Value,
 ) -> Result<ControlOutcome> {
-    actions::move_order(tx, m, plan, true)
+    actions::move_order(tx, m, plan, true, None)
 }
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -156,7 +156,16 @@ pub(super) fn handle(
         }
         return Ok(out);
     }
-    let snapshot = scan::snapshot(tx, m)?;
+    // The scan filters runnable alternatives before the offer is built.
+    // Use this turn's discovery for both steps, including on submission.
+    let hosts = generated
+        .filter(|_| {
+            (move_once || cross_priority)
+                && m["policy"]["level"] == 2
+                && r["action"] == "coordination.review"
+        })
+        .and_then(actions::installed);
+    let snapshot = scan::snapshot(tx, m, hosts.as_deref())?;
     if r["action"] == "coordination.list" {
         return Ok(ControlOutcome::plain(snapshot));
     }
@@ -195,6 +204,16 @@ pub(super) fn handle(
     let Some(gen) = generated else {
         return invalid("manager_turn_required");
     };
+    let offer = |row: &Value, checks: &Value| {
+        once::offer(
+            tx,
+            &snapshot,
+            row,
+            hosts
+                .as_deref()
+                .filter(|_| move_once && checks["available"] == true),
+        )
+    };
     if gen["reserve"] == true {
         if !row["review"].is_null() {
             return Ok(ControlOutcome::plain(row["review"].clone()));
@@ -204,16 +223,20 @@ pub(super) fn handle(
         }
         let at = now_ms();
         let ticket = mint_random_hex(16)?;
-        let mut input = once::offer(tx, move_once, &snapshot, row)?;
-        let mut body = json!({"epoch":m["epoch"],"ticket":ticket,"source":input,
+        let mut body = json!({"epoch":m["epoch"],"ticket":ticket,
             "result":{"status":"reviewing","next":"user_or_leader"}});
-        if cross_priority && m["policy"]["level"] == 2 {
-            if let Some(option) = priority::reserve(tx, m, row, &ticket)? {
+        actions::reserve(tx, m, row, gen, &mut body)?;
+        let mut input = offer(row, &body["checks"])?;
+        body["source"] = input.clone();
+        if let Some(installed) = hosts
+            .as_deref()
+            .filter(|_| cross_priority && body["checks"]["available"] == true)
+        {
+            if let Some(option) = priority::reserve(tx, m, row, &ticket, installed)? {
                 body["cross_once"] = option.clone();
                 input["conflict"]["options"]["cross_once"] = option;
             }
         }
-        actions::reserve(tx, m, row, gen, &mut body)?;
         tx.execute(
             "INSERT INTO manager_reviews(problem,epoch,body,created_ms) VALUES(?,?,?,?)",
             params![problem, m["epoch"].as_i64(), body.to_string(), at],
@@ -239,7 +262,7 @@ pub(super) fn handle(
         || gen["error"].is_string()
     {
         json!({"status":"unavailable","reason":gen["error"].as_str().unwrap_or("timeout"),"next":"user_or_leader"})
-    } else if body["source"] != once::offer(tx, move_once, &snapshot, &current)? {
+    } else if body["source"] != offer(&current, &body["checks"])? {
         json!({"status":"stale","next":"user_or_leader"})
     } else if !matches!(
         choice,
