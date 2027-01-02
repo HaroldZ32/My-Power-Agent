@@ -18,6 +18,12 @@ impl App {
             || order["owner_verified"] != true
             || order["owner"] != board["leader"]
             || !order["integration"].is_null()
+            || !order["commit"].is_null()
+            || !order["artifact_id"].is_null()
+            || order["require_independent"] == true
+            || order["write_paths"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty())
             || text(&order["result"]).trim().is_empty()
             || review["order_id"] != row.id
             || !review["order_version"].is_u64()

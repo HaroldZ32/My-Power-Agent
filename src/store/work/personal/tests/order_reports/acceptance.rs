@@ -182,7 +182,7 @@ fn text_acceptance_rechecks_the_sealed_snapshot_and_refuses_files_or_artifacts()
         params![
             run,
             uid,
-            json!({"order_id":order["id"],"input":base}).to_string(),
+            json!({"order_id":order["id"],"input":base,"base":base}).to_string(),
             json!({"paths":[],"root":root}).to_string(),
             output
         ],
@@ -201,6 +201,48 @@ fn text_acceptance_rechecks_the_sealed_snapshot_and_refuses_files_or_artifacts()
     assert!(review["review_id"].is_string());
     let request = json!({"action":"accept","id":order["id"],"version":current["version"],
         "expected_instance":uid,"text_acceptance":review,"request_id":mint_random_hex(8).unwrap()});
+    // A later run with no delta can still be based on an earlier edit.
+    // An unchanged tree with a different ID remains valid.
+    let changed = mint_random_hex(32).unwrap();
+    s.db.execute(
+        "UPDATE snapshots SET root=? WHERE id=?",
+        params![changed, base],
+    )
+    .unwrap();
+    assert!(inbox(&mut s)["orders"][0].get("text_acceptance").is_none());
+    assert!(s.work_request("delta", "0", &request).is_err());
+    s.db.execute(
+        "UPDATE snapshots SET root=? WHERE id=?",
+        params![root, base],
+    )
+    .unwrap();
+    let earlier = mint_random_hex(16).unwrap();
+    s.db.execute(
+        "INSERT INTO work_runs(id,project,order_id,owner,started_ms,ended_ms,result)
+        SELECT ?,project,order_id,owner,0,1,'{}' FROM work_runs WHERE id=?",
+        params![earlier, run],
+    )
+    .unwrap();
+    s.db.execute(
+        "INSERT INTO snapshot_runs(run,uid,claim,phase,seal,output,artifact)
+         SELECT ?,uid,claim,phase,seal,output,output FROM snapshot_runs WHERE run=?",
+        params![earlier, run],
+    )
+    .unwrap();
+    assert!(inbox(&mut s)["orders"][0].get("text_acceptance").is_none());
+    assert!(s.work_request("delta", "0", &request).is_err());
+    s.db.execute(
+        "UPDATE snapshot_runs SET artifact=NULL, seal=json_set(seal,'$.paths',json(?)) WHERE run=?",
+        params![json!([mint_random_hex(8).unwrap()]).to_string(), earlier],
+    )
+    .unwrap();
+    assert!(inbox(&mut s)["orders"][0].get("text_acceptance").is_none());
+    s.db.execute(
+        "UPDATE snapshot_runs SET seal=json_set(seal,'$.paths',json('[]')) WHERE run=?",
+        [&earlier],
+    )
+    .unwrap();
+    assert_eq!(&inbox(&mut s)["orders"][0]["text_acceptance"], review);
     for (paths, artifact) in [
         (json!([mint_random_hex(8).unwrap()]), None),
         (json!([]), Some(&output)),
@@ -214,4 +256,39 @@ fn text_acceptance_rechecks_the_sealed_snapshot_and_refuses_files_or_artifacts()
         assert!(s.work_request("delta", "0", &request).is_err());
     }
     assert_eq!(board(&s.db).orders[0].state, "SUBMITTED");
+    s.db.execute("UPDATE snapshot_runs SET artifact=NULL WHERE run=?", [&run])
+        .unwrap();
+    change(&mut s, |b| {
+        let id = b.orders[0].id.clone();
+        b.orders[0].state = "READY".into();
+        create(b, Some(&id), &mint_random_hex(8).unwrap());
+        b.orders[0].state = "SUBMITTED".into();
+        let child = &mut b.orders[1];
+        child.state = "ACCEPTED".into();
+        child.read_only = true;
+        child.snapshot_base = Some(base.clone());
+        child.snapshot_id = Some(output.clone());
+        child.delivery_run = Some(earlier.clone());
+    })
+    .unwrap();
+    // A child cannot borrow an unrelated run as its proof.
+    assert!(inbox(&mut s)["orders"][0].get("text_acceptance").is_none());
+    let child = board(&s.db).orders[1].id.clone();
+    s.db.execute(
+        "UPDATE work_runs SET order_id=? WHERE id=?",
+        params![child, earlier],
+    )
+    .unwrap();
+    s.db.execute(
+        "UPDATE snapshot_runs SET claim=json_set(claim,'$.order_id',?) WHERE run=?",
+        params![child, earlier],
+    )
+    .unwrap();
+    assert!(inbox(&mut s)["orders"][0]["text_acceptance"]["review_id"].is_string());
+    s.db.execute(
+        "UPDATE snapshot_runs SET artifact=output WHERE run=?",
+        [earlier],
+    )
+    .unwrap();
+    assert!(inbox(&mut s)["orders"][0].get("text_acceptance").is_none());
 }
