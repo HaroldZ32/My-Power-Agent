@@ -8,6 +8,14 @@ fn ready(s: &mut Store, change: &str) -> (Value, Value) {
     (receipt, batch)
 }
 
+fn inspect_group(s: &mut Store, turn: &Value, args: &Value) -> Result<(Value, Value)> {
+    let receipt = register(s, turn, args, true)?;
+    assert!(advance(s));
+    let pending = phase(s, "pending", &Value::Null)?;
+    let first = phase(s, "inspect", &pending[0])?;
+    Ok((receipt, first))
+}
+
 fn with_turn(s: &mut Store, change: &str) -> (Value, Value, Value) {
     let (turn, mut args) = setup(s);
     args["items"][3]["constraints"] = json!({"work_kind":"read_only"});
@@ -24,10 +32,7 @@ fn with_turn(s: &mut Store, change: &str) -> (Value, Value, Value) {
         "held" => args["items"][0]["constraints"]["review"] = json!("before_dispatch"),
         _ => (),
     }
-    let receipt = register(s, &turn, &args, true).unwrap();
-    assert!(advance(s));
-    let pending = phase(s, "pending", &Value::Null).unwrap();
-    let first = phase(s, "inspect", &pending[0]).unwrap();
+    let (receipt, first) = inspect_group(s, &turn, &args).unwrap();
     let context = &first["context"];
     assert_eq!(
         context["items"].as_array().unwrap().len(),
@@ -95,6 +100,31 @@ fn issue(s: &mut Store, batch: &Value, n: i64) {
     }
     assert_eq!(orders(s), n);
     verify(s);
+}
+
+impl Store {
+    // Share the original intake and all manager fences with the material
+    // tests. Opt in at the test boundary without changing process settings.
+    pub(in crate::store::work) fn test_issue_joint_batch(
+        &mut self,
+        mut turn: Value,
+        args: &Value,
+    ) -> Result<(Value, String)> {
+        turn["arrangement_format"] = json!(1);
+        let (receipt, first) = inspect_group(self, &turn, args)?;
+        let batch = &first["ticket"];
+        let pin = field(&batch["joint_checks"][0], "check_ref")?;
+        let decision = recommend(batch);
+        phase(self, "send", batch)?;
+        let result = self
+            .secretary(&json!({"action":"manager.queue","phase":"tool","ticket":batch,
+                "actor":turn["assignment_office"]["agent"],"tool":"manager_submit","args":decision}))?
+            .value;
+        assert_eq!(result["verification_recorded"], json!([pin]));
+        issue(self, batch, args["items"].as_array().unwrap().len() as i64);
+        let anchor = args["arrangement"]["anchor_item"].as_i64().unwrap();
+        Ok((item(&receipt, anchor).clone(), pin.to_owned()))
+    }
 }
 
 #[test]

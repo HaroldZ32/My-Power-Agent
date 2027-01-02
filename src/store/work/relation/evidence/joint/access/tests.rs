@@ -3,9 +3,10 @@
 use super::*;
 use crate::store::test_clock;
 use assignment::joint::{
-    tests::{fixture, issue},
+    tests::{fixture, issue, managed_fixture},
     Context,
 };
+use personal::manager_queue::verification::test_enabled;
 
 fn preview(anchor: &Value, context: &Context, expires: i64) -> Value {
     let inputs: Vec<_> = context
@@ -37,6 +38,196 @@ fn compare(request: &Value, receipt: &Value) -> Value {
         result[field] = receipt[field].clone();
     }
     result
+}
+
+fn require_verifier(request: &Value, c: &Context) -> Value {
+    let mut strict = request.clone();
+    strict["required_verifier"] = json!({
+        "step_id":c.step_id,"step_version":c.step_version,"member":c.member.id,"leader":c.leader.id
+    });
+    strict
+}
+
+#[test]
+fn joint_required_verifier_binds_only_the_requested_local_comparison() -> Result<()> {
+    let mut s = Store::open(std::path::Path::new(":memory:"), 32, Default::default())?;
+    let (anchor, c, _manager) = managed_fixture(&mut s)?;
+    let tx = s.db.transaction()?;
+    let request = preview(&anchor, &c, c.expires_ms);
+    let strict = require_verifier(&request, &c);
+    let before = tx.total_changes();
+    let ordinary = approve(&tx, "review", &request)?;
+    let receipt = approve(&tx, "review", &strict)?;
+    assert_eq!(receipt["required_verifier"], strict["required_verifier"]);
+    assert_eq!(receipt["purpose"], "local_digest_comparison");
+    assert_eq!(receipt["manager_recommended"], true);
+    assert_eq!(receipt["recipient"], ordinary["recipient"]);
+    assert!(ordinary.get("required_verifier").is_none());
+    assert!(!receipt
+        .to_string()
+        .contains(c.manager_selection.as_ref().unwrap()));
+    let command = compare(&strict, &receipt);
+    let plans = approve(&tx, "review", &command)?;
+    assert_eq!(plans["plans"].as_array().unwrap().len(), 2);
+    assert_eq!(plans.as_object().unwrap().len(), 3);
+    for field in APPROVALS {
+        assert_ne!(receipt[field], ordinary[field]);
+        let mut mixed = command.clone();
+        mixed[field] = ordinary[field].clone();
+        assert!(approve(&tx, "review", &mixed).is_err());
+    }
+    assert!(approve(&tx, "review", &compare(&strict, &ordinary)).is_err());
+    assert!(approve(&tx, "review", &compare(&request, &receipt)).is_err());
+    let required = &strict["required_verifier"];
+    for replacement in [
+        Value::Null,
+        json!([c.step_id, c.step_version, c.member.id, c.leader.id]),
+        json!({"step_id":c.step_id,"step_version":c.step_version,"member":c.member.id}),
+    ] {
+        let mut invalid = strict.clone();
+        invalid["required_verifier"] = replacement;
+        assert!(parse(&invalid).is_err());
+    }
+    for (field, replacement) in [
+        ("step_id", json!(c.root_id)),
+        ("step_version", json!(c.step_version + 1)),
+        ("member", required["leader"].clone()),
+        ("leader", required["member"].clone()),
+        ("manager_selection", json!(c.manager_selection)),
+    ] {
+        let mut invalid = strict.clone();
+        invalid["required_verifier"][field] = replacement;
+        assert!(approve(&tx, "review", &invalid).is_err(), "{field}");
+    }
+    {
+        let _off = test_enabled(false);
+        assert!(approve(&tx, "review", &strict).is_err());
+        assert!(approve(&tx, "review", &command).is_err());
+        assert!(approve(&tx, "review", &compare(&request, &ordinary)).is_ok());
+    }
+    assert_eq!(tx.total_changes(), before);
+
+    // Same people, assignments and candidate versions, different reviewer
+    // runtime. The old confirmation no longer covers this configuration.
+    let (project, mut board) = active(&tx, &c.uid)?;
+    board.activate(
+        &c.leader.id,
+        Seat::native("codex", Some(mint_random_hex(12)?)),
+    );
+    board.save(&tx, &project.name)?;
+    let fresh = approve(&tx, "review", &strict)?;
+    assert_ne!(
+        receipt["authorization_digest"],
+        fresh["authorization_digest"]
+    );
+    assert!(approve(&tx, "review", &command).is_err());
+    assert!(approve(&tx, "review", &compare(&strict, &fresh)).is_ok());
+    Ok(())
+}
+
+#[test]
+fn joint_required_verifier_rechecks_live_authority_and_actual_participation() -> Result<()> {
+    let mut s = Store::open(std::path::Path::new(":memory:"), 32, Default::default())?;
+    let (anchor, c, _manager) = managed_fixture(&mut s)?;
+    let tx = s.db.transaction()?;
+    let request = preview(&anchor, &c, c.expires_ms);
+    let strict = require_verifier(&request, &c);
+    let receipt = approve(&tx, "review", &strict)?;
+    let command = compare(&strict, &receipt);
+    for change in [
+        "unselected",
+        "waiting",
+        "claimed",
+        "delivered",
+        "writes",
+        "reappointed",
+        "member_contributed",
+        "leader_contributed",
+        "revoked",
+    ] {
+        tx.execute_batch("SAVEPOINT changed")?;
+        let (project, mut board) = active(&tx, &c.uid)?;
+        let index = board.index(&c.step_id)?;
+        match change {
+            "unselected" => {
+                assert_eq!(tx.execute(
+                    "UPDATE dispatch_attempts SET receipt=json_set(receipt,'$.verification.selected',json('[]'))
+                     WHERE action='manager' AND json_type(receipt,'$.verification')='object'", [],
+                )?, 1);
+                assert_eq!(
+                    approve(&tx, "review", &request)?["manager_recommended"],
+                    false
+                );
+            }
+            "member_contributed" | "leader_contributed" => {
+                // A previous participant need not be the final delivery owner.
+                let person = if change == "member_contributed" {
+                    &c.member
+                } else {
+                    &c.leader
+                };
+                let run = mint_random_hex(16)?;
+                assert_eq!(
+                    tx.execute(
+                        "INSERT INTO work_runs(id,project,owner,order_id,started_ms,ended_ms)
+                     SELECT ?,project,?,order_id,1,2 FROM work_runs WHERE project='first'",
+                        params![run, person.id],
+                    )?,
+                    1
+                );
+                tx.execute(
+                    "INSERT INTO run_environments(run,claim) VALUES(?,?)",
+                    params![
+                        run,
+                        json!({"instance":knowledge::uid(&tx,"first")?,
+                        "owner_identity":person.identity})
+                        .to_string()
+                    ],
+                )?;
+            }
+            "revoked" => {
+                assert_eq!(
+                    tx.execute(
+                        "UPDATE publication_adoptions SET invalid='version_revoked' WHERE id=?",
+                        [&c.providers[0].adoption_id],
+                    )?,
+                    1
+                );
+            }
+            "claimed" => {
+                tx.execute(
+                    "INSERT INTO work_runs(id,project,owner,order_id,started_ms) VALUES(?,?,?,?,1)",
+                    params![mint_random_hex(16)?, project.name, c.member.id, c.step_id],
+                )?;
+            }
+            _ => {
+                match change {
+                    "waiting" => board.orders[index].state = "WAITING".into(),
+                    "delivered" => board.orders[index].delivery_run = Some(mint_random_hex(16)?),
+                    "writes" => board.orders[index].write_paths.push(mint_random_hex(8)?),
+                    "reappointed" => {
+                        board
+                            .appointments
+                            .insert(c.member.id.clone(), mint_random_hex(16)?);
+                    }
+                    _ => unreachable!(),
+                }
+                board.save(&tx, &project.name)?;
+            }
+        }
+        let before = tx.total_changes();
+        for r in [&strict, &command] {
+            assert_eq!(
+                approve(&tx, "review", r).unwrap_err().code(),
+                unavailable().code(),
+                "{change}"
+            );
+        }
+        assert_eq!(tx.total_changes(), before);
+        tx.execute_batch("ROLLBACK TO changed; RELEASE changed")?;
+        assert!(approve(&tx, "review", &command).is_ok());
+    }
+    Ok(())
 }
 
 #[test]
@@ -173,6 +364,7 @@ fn joint_approval_binds_the_complete_group_and_rechecks_before_each_read() -> Re
 
 #[test]
 fn joint_preview_rejects_unknown_fields_invalid_scope_and_expiry() -> Result<()> {
+    let _manager = test_enabled(true);
     let mut s = Store::open(std::path::Path::new(":memory:"), 32, Default::default())?;
     let anchor = issue(&mut s)?;
     let tx = s.db.transaction()?;
@@ -180,6 +372,8 @@ fn joint_preview_rejects_unknown_fields_invalid_scope_and_expiry() -> Result<()>
     let context = fixture(&tx, &anchor, now + 60_000)?;
     let request = preview(&anchor, &context, context.expires_ms);
     assert!(approve(&tx, "review", &request).is_ok());
+    // A later arrangement cannot turn separate dispatches into a selection.
+    assert!(approve(&tx, "review", &require_verifier(&request, &context)).is_err());
     let mut too_long = request.clone();
     too_long["expires_ms"] = json!(now + 15 * 60_000 + 1);
     test_clock::at(now, || assert!(parse(&too_long).is_err()));
