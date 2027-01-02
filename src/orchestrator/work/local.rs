@@ -727,7 +727,9 @@ impl ControlPlaneHandle {
                             return Err("snapshot_result_contains_reserved_fields".into());
                         }
                         if may_correct && leader {
-                            if let Some(feedback) = self.leader_rejection(&lease, &reply).await {
+                            let preview = self.leader_rejection(&lease, &reply);
+                            if let Some(feedback) = rejection::before_probe(&window, preview).await
+                            {
                                 // Keep the same lease, host and liveness window. Never
                                 // replay this batch or start another attempt.
                                 may_correct = false;

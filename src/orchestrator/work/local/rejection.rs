@@ -3,6 +3,19 @@
 //! for a corrected result before its read-only session closes.
 use super::*;
 
+// Preview is optional and can queue behind a snapshot writer. Cancel only
+// that read at the existing deadline and let the original result finalize.
+pub(super) async fn before_probe(
+    window: &liveness::Window,
+    preview: impl Future<Output = Option<String>>,
+) -> Option<String> {
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep_until(window.due()) => None,
+        feedback = preview => feedback,
+    }
+}
+
 fn guidance(code: &str) -> Option<&'static str> {
     Some(match code {
         "unexpected_technical_plan" => "The technical plan is already set. Omit result.plan. Keep the current scope and permissions.",
@@ -63,8 +76,15 @@ mod tests {
 
     #[test]
     fn only_structural_rejections_can_request_leader_correction() {
-        assert!(guidance("unexpected_technical_plan").is_some());
-        assert!(guidance("invalid_integration_selection").is_some());
+        for code in [
+            "unexpected_technical_plan",
+            "technical_plan_required",
+            "invalid_batch_continuation",
+            "invalid_integration_request",
+            "invalid_integration_selection",
+        ] {
+            assert!(guidance(code).is_some(), "{code}");
+        }
         for code in [
             "stale_run",
             "write_permission_changed",
@@ -79,5 +99,34 @@ mod tests {
         ] {
             assert_eq!(guidance(code), None);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_preview_cannot_extend_the_current_probe_window() {
+        use tokio::time::{advance, Instant};
+
+        let window = liveness::Window::new();
+        let due = window.due();
+        let ready = || async { Some("rejected".to_owned()) };
+        assert_eq!(
+            before_probe(&window, ready()).await.as_deref(),
+            Some("rejected")
+        );
+        // Enter the preview with one second left on this window. The
+        // snapshot writer stays locked until the optional read is dropped.
+        advance(due - Instant::now() - Duration::from_secs(1)).await;
+        let lock = tokio::sync::RwLock::new(());
+        let writer = lock.write().await;
+        let mut polled = false;
+        let preview = async {
+            polled = true;
+            let _reader = lock.read().await;
+            ready().await
+        };
+        assert_eq!(before_probe(&window, preview).await, None);
+        assert!(polled);
+        assert!((due..=due + Duration::from_millis(1)).contains(&Instant::now()));
+        drop(writer);
+        assert_eq!(before_probe(&window, ready()).await, None);
     }
 }
