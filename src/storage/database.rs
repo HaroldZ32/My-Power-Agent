@@ -117,7 +117,11 @@ pub(crate) const RETRY_WRITER: i64 = 64;
 // editing an assignment with joint proposals disabled.
 pub(crate) mod arrangements;
 pub(crate) const ARRANGEMENT_WRITER: i64 = 65;
-pub(crate) const MAILBOX_WRITER: i64 = ARRANGEMENT_WRITER;
+// Keep direct references invalid when a link or publication is withdrawn,
+// including when creating new evidence is disabled.
+pub(crate) mod evidence;
+pub(crate) const EVIDENCE_WRITER: i64 = 66;
+pub(crate) const MAILBOX_WRITER: i64 = EVIDENCE_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -401,6 +405,7 @@ impl Database {
             staffing::verify(db, min_writer)?;
             retries::verify(db, min_writer)?;
             arrangements::verify(db, min_writer)?;
+            evidence::verify(db, min_writer)?;
             // Writer 54 may predate the optional, independent draft table.
             if has_table(db, "secretary_deferred_drafts")? && (
                 min_writer < PROPOSAL_WRITER
