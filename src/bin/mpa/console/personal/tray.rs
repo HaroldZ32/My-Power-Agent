@@ -213,12 +213,25 @@ fn action(command: &str) -> Option<(Op, String)> {
 }
 
 impl App {
+    // A terminal preference only. Keep the authorized page, its unread
+    // occurrences and the explicit F6/F7 controls independent of rendering.
+    pub(in crate::console) fn home_alerts(&self) -> &[Value] {
+        if self.quiet_assignments || !self.personal_home() || !self.personal.secretary() {
+            return &[];
+        }
+        &self.personal.assignment_alerts
+    }
+
     pub(in crate::console) fn home_actions(&self) -> Option<String> {
+        let tray = self.personal_home()
+            && self.personal.secretary()
+            && self.capability("personal.matters.v1");
+        if self.quiet_assignments {
+            return tray
+                .then(|| tr(" F7  Assignments · alerts off", " F7  交办 · 提醒已关闭").to_owned());
+        }
         let ready = self.ready_notice();
-        if !self.personal_home()
-            || !self.personal.secretary()
-            || !self.capability("personal.matters.v1")
-        {
+        if !tray {
             return ready;
         }
         let unread = &self.personal.notices;
@@ -236,7 +249,7 @@ impl App {
                 tr("unread", "条未读")
             ));
         }
-        if !self.personal.assignment_alerts.is_empty() {
+        if !self.home_alerts().is_empty() {
             label.push_str(tr(" · Manager needs attention", " · 经理异常"));
         }
         if let Some(s) = ready {
