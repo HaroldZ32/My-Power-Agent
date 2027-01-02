@@ -374,7 +374,13 @@ pub(in crate::store::work) fn validate(
     Ok(())
 }
 
-pub(super) fn project(db: &Connection, r: &Record, f: &Facts, out: &mut Value) -> Result<()> {
+pub(super) fn project(
+    db: &Connection,
+    r: &Record,
+    f: &Facts,
+    out: &mut Value,
+    include_progress: bool,
+) -> Result<()> {
     if r.withdrawn {
         return Ok(());
     }
@@ -384,7 +390,12 @@ pub(super) fn project(db: &Connection, r: &Record, f: &Facts, out: &mut Value) -
             WHERE a.id=? AND o.uid=a.bound_uid AND o.order_id=? AND o.constraints_json->>'assignment_ref'=a.id
              AND o.constraints_json->>'assignment_revision'=a.revision",
              params![r.id,order],|row|row.get::<_,Option<String>>(0)).optional()?.flatten();
-        if owner.is_some() && f.authorized && f.project == decide::Binding::Bound {
+        // The local matters page uses its own cached, verified board.
+        if include_progress
+            && owner.is_some()
+            && f.authorized
+            && f.project == decide::Binding::Bound
+        {
             out["claimed"] = json!(db
                 .prepare(
                     "SELECT 1 FROM order_attempts a JOIN work_runs w

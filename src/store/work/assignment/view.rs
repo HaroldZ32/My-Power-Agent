@@ -4,6 +4,8 @@ use super::*;
 use aws_lc_rs::hmac;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use facts::Record;
+mod matters;
+pub(in crate::store::work) use matters::request as matters;
 const SIZE: usize = 8;
 const CHARS: usize = 160;
 
@@ -44,6 +46,22 @@ impl Cursor {
 }
 
 fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
+    let mode = if detail {
+        Projection::Detail
+    } else {
+        Projection::Summary
+    };
+    Ok(project_with_step(db, r, mode)?.0)
+}
+
+enum Projection {
+    Summary,
+    Detail,
+    Matter,
+}
+
+fn project_with_step(db: &Connection, r: &Record, mode: Projection) -> Result<(Value, Step)> {
+    let detail = matches!(mode, Projection::Detail);
     let f = r.facts(db)?;
     let next = decide::decide(&f);
     let state = match next {
@@ -122,7 +140,7 @@ fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
         entry["leader"] = Value::Null;
     }
     if dispatch_capable(&r.ceiling["capability"]) {
-        issuance::project(db, r, &f, &mut entry)?;
+        issuance::project(db, r, &f, &mut entry, !matches!(mode, Projection::Matter))?;
     }
     if detail {
         if f.authorized
@@ -149,7 +167,7 @@ fn project(db: &Connection, r: &Record, detail: bool) -> Result<Value> {
         entry["sources"] = json!(r.sources);
         entry["sources_ready"] = json!(f.sources_ready);
     }
-    Ok(entry)
+    Ok((entry, next))
 }
 
 fn opt(args: &Value, key: &str) -> Result<Option<String>> {
