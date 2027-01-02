@@ -420,6 +420,11 @@ fn fingerprints(
     } else {
         &[]
     };
+    let joint_members = if kind == Kind::Mailbox {
+        database::joint_members::TABLES
+    } else {
+        &[]
+    };
     for &table in tables
         .iter()
         .chain(dispatch)
@@ -427,6 +432,7 @@ fn fingerprints(
         .chain(retries)
         .chain(arrangements)
         .chain(evidence)
+        .chain(joint_members)
     {
         if has_table(db, table)? {
             let width = db

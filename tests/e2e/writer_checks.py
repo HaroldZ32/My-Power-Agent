@@ -4,7 +4,7 @@ from hashlib import sha256
 import sqlite3
 
 
-CURRENT_WRITER = 67
+CURRENT_WRITER = 68
 
 # Check the expected objects independently of a fresh candidate database.
 # A common omission in both initialization and migration must still fail.
@@ -27,6 +27,10 @@ LEDGERS = {
                                   "order_id order_version step_digest fields proof created_ms expires_ms invalid"),
         "version_operations": "uid request_id action digest object_id created_ms",
     },
+    68: {
+        "joint_member_grants": ("id consumer step step_version authorization_digest request "
+                                "created_ms expires_ms revoked_ms run observation delivery review"),
+    },
 }
 
 GUARDS = {
@@ -42,6 +46,7 @@ GUARDS = {
          ("trigger", "invalidate_knowledge_adoptions", "project_knowledge")],
     67: [("trigger", "invalidate_replaced_export", "project_exports"),
          ("trigger", "invalidate_removed_export", "project_exports")],
+    68: [("index", "joint_member_active", "joint_member_grants")],
 }
 
 
@@ -82,6 +87,13 @@ def check_mailbox(path, version, *, populated=None):
         for first, guards in GUARDS.items():
             for kind, name, table in guards:
                 assert objects.get(name) == ((kind, table) if first <= version else None), name
+        if version >= 68:
+            index = db.execute("""
+                SELECT "unique",partial FROM pragma_index_list('joint_member_grants')
+                WHERE name='joint_member_active'""").fetchone()
+            assert index == (1, 1), "joint_member_active"
+            fields = db.execute("PRAGMA index_info(joint_member_active)").fetchall()
+            assert [row[2] for row in fields] == ["consumer", "step"], "joint_member_active"
         counts = {}
         for first, tables in LEDGERS.items():
             for table, fields in tables.items():

@@ -1,4 +1,4 @@
-"""Exercise adjacent writer fences from 59 through 67 with disposable state."""
+"""Exercise adjacent writer fences from 59 through 68 with disposable state."""
 import argparse
 import os
 from pathlib import Path
