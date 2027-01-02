@@ -1,10 +1,42 @@
 use super::*;
 
+mod member;
+
+struct Archives {
+    dir: tempfile::TempDir,
+    records: Vec<Snapshot>,
+    inputs: Vec<Value>,
+    plans: Vec<Value>,
+    expires: i64,
+}
+
+impl Archives {
+    fn reply(&self, cmd: Ledger, reads: usize) -> Value {
+        let i = reads / 2;
+        let record = &self.records[i];
+        assert_eq!(cmd.project, self.plans[i]["read"]["project"]);
+        match cmd.op {
+            Op::Scope if reads.is_multiple_of(2) => {
+                json!({"uid":record.uid, "path":self.dir.path().join(&cmd.project)})
+            }
+            Op::Record(id)
+                if !reads.is_multiple_of(2) && id == record.id && cmd.uid == record.uid =>
+            {
+                json!(record)
+            }
+            _ => panic!("unexpected archive access"),
+        }
+    }
+}
+
 // The mailbox tests exercise the real authorization transaction separately.
 // Here only its replies are served in-process. Both archives, the projection
 // worker and all reads of the captured files use the production path.
-#[tokio::test]
-async fn joint_comparison_checks_both_archives_before_reporting_an_observation() {
+async fn fixture() -> (
+    ControlPlaneHandle,
+    tokio::sync::mpsc::Receiver<WorkerJob>,
+    Archives,
+) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
     let state = home.join("state");
@@ -44,7 +76,7 @@ async fn joint_comparison_checks_both_archives_before_reporting_an_observation()
     }
     let memory =
         MemoryService::open(&state, Some(home.join("memory")), Default::default()).unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<WorkerJob>(4);
+    let (tx, rx) = tokio::sync::mpsc::channel::<WorkerJob>(4);
     let cp = ControlPlaneHandle::new(
         state,
         tx,
@@ -54,11 +86,28 @@ async fn joint_comparison_checks_both_archives_before_reporting_an_observation()
         memory,
         std::sync::Arc::new(OrchestratorState::new(paths)),
     );
+    (
+        cp,
+        rx,
+        Archives {
+            dir,
+            records,
+            inputs,
+            plans,
+            expires,
+        },
+    )
+}
+
+#[tokio::test]
+async fn joint_comparison_checks_both_archives_before_reporting_an_observation() {
+    let (cp, mut rx, archives) = fixture().await;
+    let inputs = &archives.inputs;
     for variant in 0..4 {
         let mut req = json!({"action":"relation.joint.compare","authorization_digest":"e".repeat(64),
-            "expires_ms":expires,"inputs":inputs});
+            "expires_ms":archives.expires,"inputs":inputs});
         let mut group = json!({"authorization_digest":req["authorization_digest"],
-            "expires_ms":expires,"plans":plans});
+            "expires_ms":archives.expires,"plans":archives.plans});
         if variant == 1 {
             req["inputs"][1]["expected_digest"] = json!("0".repeat(64));
             group["plans"][1]["expected_digest"] = req["inputs"][1]["expected_digest"].clone();
@@ -85,13 +134,7 @@ async fn joint_comparison_checks_both_archives_before_reporting_an_observation()
                             group.clone()
                         }
                         WorkCommand::Snapshot(cmd) => {
-                            let i = reads/2;
-                            assert_eq!(cmd.project, inputs[i]["assignment_ref"].as_str().unwrap());
-                            let response = match cmd.op {
-                                Op::Scope if reads%2==0 => json!({"uid":records[i].uid, "path":home.join(&cmd.project)}),
-                                Op::Record(id) if reads%2==1 && id==records[i].id && cmd.uid==records[i].uid => json!(records[i]),
-                                _ => panic!("unexpected archive access"),
-                            };
+                            let response = archives.reply(*cmd, reads);
                             reads+=1;
                             response
                         }
@@ -122,7 +165,7 @@ async fn joint_comparison_checks_both_archives_before_reporting_an_observation()
         assert_eq!(
             result.unwrap(),
             json!({"state":"observed","format":material::FORMAT,
-            "authorization_digest":req["authorization_digest"],"expires_ms":expires,
+            "authorization_digest":req["authorization_digest"],"expires_ms":archives.expires,
             "matches":variant==0,"inputs":expected,"reviewed":false,"accepted":false})
         );
     }

@@ -58,6 +58,7 @@ mod knowledge;
 mod leadership;
 pub(super) use knowledge::flush_index;
 mod relation;
+use relation::evidence::joint::access::member as joint_member;
 mod runs;
 mod scope;
 mod text_acceptance;
@@ -85,6 +86,12 @@ pub enum WorkCommand {
     JointAuthorization {
         project: String,
         request: Value,
+    },
+    #[non_exhaustive]
+    JointMember {
+        run: String,
+        actor: String,
+        observed: Option<Value>,
     },
     DirectRun {
         run: String,
@@ -2736,6 +2743,7 @@ impl Store {
             frame.observe_load(&tx);
         }
         tx.execute_batch("SAVEPOINT prepare_attempt")?;
+        let joint = joint_member::select(&tx, &p, &b.orders[idx])?;
         let o = &mut b.orders[idx];
         if resuming {
             o.scope_request["resumed"] = json!(run);
@@ -2816,6 +2824,10 @@ impl Store {
             result["required_input_pin"] = json!(pin);
         }
         environment::claim(&tx, &p, &result)?;
+        if let Some(permit) = joint {
+            joint_member::claim(&tx, &permit, &run)?;
+            result["joint_member"] = json!(true);
+        }
         result.as_object_mut().unwrap().remove("required_input_pin");
         admission::begin(&tx, &p, o, &run)?;
         if let Some(reason) = retries::reserve(&tx, &p, o, &result)? {
@@ -3064,6 +3076,19 @@ impl Store {
     pub(super) fn work_control(&mut self, command: WorkCommand) -> Result<ControlOutcome> {
         match command {
             WorkCommand::JointAuthorization { project, request } => {
+                if matches!(
+                    request["action"].as_str(),
+                    Some(
+                        "relation.joint.member.preview"
+                            | "relation.joint.member.grant"
+                            | "relation.joint.member.revoke"
+                    )
+                ) {
+                    let tx = self.db.transaction()?;
+                    let value = joint_member::owner(&tx, &project, &request)?;
+                    tx.commit()?;
+                    return Ok(ControlOutcome::plain(value));
+                }
                 if !personal::readiness_enabled()
                     || std::env::var("MPA_JOINT_MATERIAL").as_deref() != Ok("on")
                 {
@@ -3071,6 +3096,16 @@ impl Store {
                 }
                 let tx = self.db.transaction()?;
                 let result = relation::evidence::joint::access::approve(&tx, &project, &request)?;
+                tx.commit()?;
+                Ok(ControlOutcome::plain(result))
+            }
+            WorkCommand::JointMember {
+                run,
+                actor,
+                observed,
+            } => {
+                let tx = self.db.transaction()?;
+                let result = joint_member::inspect(&tx, &run, &actor, observed.as_ref())?;
                 tx.commit()?;
                 Ok(ControlOutcome::plain(result))
             }
@@ -3455,6 +3490,7 @@ impl Board {
         let index = self.index(id)?;
         self.require_input(&self.orders[index])?;
         admission::validate_reply(db, run, &self.orders[index], reply)?;
+        joint_member::result::validate(db, p, actor, id, completion, reply)?;
         if !self.dispatch.permits(&self.orders[index]) {
             return conflict("write_permission_changed");
         }
