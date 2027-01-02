@@ -47,7 +47,8 @@ impl App {
             || !order["integration"].is_null()
             || !order["commit"].is_null()
             || !order["artifact_id"].is_null()
-            || !order["snapshot_id"].is_null()
+            // Read-only snapshot runs still seal a distinct output ID.
+            // The local inbox proof covers the unchanged tree and all runs.
             || order["require_independent"] == true
             || !order["write_paths"].is_null()
                 && !order["write_paths"].as_array().is_some_and(Vec::is_empty)
@@ -120,6 +121,9 @@ impl App {
         if board["instance"] != fresh["instance"]
             || board["version"] != fresh["version"]
             || source["text_acceptance"] != current["text_acceptance"]
+            || source["snapshot_id"] != current["snapshot_id"]
+            || source["snapshot_base"] != current["snapshot_base"]
+            || source["delivery_run"] != current["delivery_run"]
             || source["result"] != current["result"]
         {
             return Err(changed());

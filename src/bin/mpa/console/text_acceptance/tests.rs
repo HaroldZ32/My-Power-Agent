@@ -95,7 +95,6 @@ fn text_handoff_preserves_other_decisions_and_unproven_results() {
         ("commit", json!(mint_random_hex(20).unwrap())),
         ("integration", json!({})),
         ("artifact_id", json!(mint_random_hex(8).unwrap())),
-        ("snapshot_id", json!(mint_random_hex(8).unwrap())),
         ("write_paths", json!([mint_random_hex(4).unwrap()])),
         ("owner_verified", json!(false)),
         ("state", json!("ACCEPTED")),
@@ -114,6 +113,38 @@ fn text_handoff_preserves_other_decisions_and_unproven_results() {
     ));
     app.show_text_handoff(&link, true);
     assert!(matches!(app.dialog, Some(Dialog::Pick(..))));
+}
+
+#[test]
+fn text_handoff_uses_the_sealed_no_change_receipt_not_snapshot_id_equality() {
+    let (mut app, link) = fixture();
+    let order = &mut app.data["board"]["orders"][0];
+    order["read_only"] = json!(true);
+    order["snapshot_base"] = json!(mint_random_hex(16).unwrap());
+    order["snapshot_id"] = json!(mint_random_hex(16).unwrap());
+    order["delivery_run"] = json!(mint_random_hex(16).unwrap());
+    let proof = order["text_acceptance"].take();
+    app.show_text_handoff(&link, true);
+    assert!(matches!(app.dialog, Some(Dialog::Pick(..))));
+    app.data["board"]["orders"][0]["text_acceptance"] = proof;
+    app.show_text_handoff(&link, true);
+    let shown = copy_key(&mut app);
+    let board = &app.data["board"];
+    let mut bytes = Vec::new();
+    app.copy_reviewed_text(&shown, board, &mut bytes).unwrap();
+    assert!(!bytes.is_empty());
+    for field in [
+        "snapshot_id",
+        "snapshot_base",
+        "delivery_run",
+        "text_acceptance",
+    ] {
+        let mut fresh = board.clone();
+        fresh["orders"][0][field] = Value::Null;
+        bytes.clear();
+        assert!(app.copy_reviewed_text(&shown, &fresh, &mut bytes).is_err());
+        assert!(bytes.is_empty());
+    }
 }
 
 #[test]
