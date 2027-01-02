@@ -174,6 +174,7 @@ class Trial:
         self.project = 'trial-' + os.urandom(5).hex()
         self.fence, self.enter = restrict_children(root, release)
         self.fast_path = False
+        self.confirm_preview = False
         self.started = time.monotonic()
         self.stage = 'prepare'
 
@@ -245,6 +246,7 @@ class Trial:
         # The installation must win in both directions, including cold starts.
         for name in ('MPA_MEMBER_SUBMIT_ONCE', 'MPA_SINGLE_REVIEW'):
             self.env[name] = 'off' if self.fast_path else 'on'
+        self.env['MPA_CONFIRM_PREVIEW'] = 'off' if self.confirm_preview else 'on'
         self.env['MPA_MANAGER_VERIFICATION'] = 'on'
 
     def popen_options(self, env):
@@ -425,6 +427,8 @@ class Trial:
             for flag in (b'MPA_MEMBER_SUBMIT_ONCE', b'MPA_SINGLE_REVIEW'):
                 require(env.get(flag) == (b'on' if self.fast_path else None),
                         'wrong experiment switch on the running daemon')
+            require(env.get(b'MPA_CONFIRM_PREVIEW') == (b'on' if self.confirm_preview else None),
+                    'wrong preview confirmation switch on the running daemon')
             paths = env.get(b'PATH', b'').split(b':')
             require(paths[:2] == [os.fsencode(self.bin), os.fsencode(self.base / 'tool-bin')]
                     and all(p.startswith(b'/') for p in paths) and os.fsencode(self.entry.parent) not in paths,
@@ -616,7 +620,7 @@ class Trial:
 
         with child:
             try:
-                self.exercise_team(setup, fail_pty, 'dsh' if self.fast_path else team or 'pi')
+                self.exercise_team(setup, fail_pty, team or 'pi')
             finally:
                 child.stdin.close()
                 try:
@@ -626,15 +630,36 @@ class Trial:
                     raise
         require(child.returncode == 0, 'setup runner failed')
 
-    def exercise_team(self, setup, fail_pty, team):
+    def exercise_team(self, setup, fail_pty, selection):
+        team = 'dsh' if self.fast_path else selection
+
+        def experiments(proof):
+            return (proof['fast_path'] is self.fast_path and
+                    (proof.get('confirm_preview') is True if self.confirm_preview else 'confirm_preview' not in proof))
+
         self.log('reject existing state, verify read-only preflight')
         setup('apply', reject=True)
         (self.state / 'memory-config.json').rename(self.root / 'parked')
+        if self.confirm_preview:
+            expected_launcher = self.root / 'mpa-try.ready'
+            canonical = expected_launcher.read_bytes()
+            try:
+                expected_launcher.write_bytes(canonical + b'\n')
+                error = setup('apply', reject=True)
+                require('matching trial launcher' in error, 'accepted mismatched preview launcher')
+            finally:
+                expected_launcher.write_bytes(canonical)
         if self.fast_path:
             pending = self.base / 'faststart.pending'
-            write(pending, str(os.getpid()))
+            write(pending, f'dsh-preview:{os.getpid()}' if self.confirm_preview else str(os.getpid()))
             self.run('projects', reject=True, diagnostic=b'mpa-try:')
             setup('apply', reject=True)
+            if self.confirm_preview:
+                with pending.open() as marker:
+                    fcntl.flock(marker, fcntl.LOCK_EX)
+                    for text in (f'dsh-preview:{os.getpid()+1}', f'unknown:{os.getpid()}'):
+                        pending.write_text(text)
+                        self.run('projects', reject=True, diagnostic=b'mpa-try:')
             require(not any(self.state.iterdir()), 'stale pending marker started the trial')
             pending.unlink()
         before = snapshot(self.home)
@@ -643,7 +668,7 @@ class Trial:
         if team == 'pi':
             expected.append(dict(harness='pi', model='zai-coding-cn/glm-5.3-flash', effort='low'))
         require(pre['state'] == 'pristine' and pre['team'] == team and pre['profiles'] == expected
-                and pre['fast_path'] is self.fast_path,
+                and experiments(pre),
                 'wrong preflight team')
         require(snapshot(self.home) == before, 'preflight changed HOME')
         if fail_pty:
@@ -653,6 +678,8 @@ class Trial:
             if self.fast_path:
                 require((self.base / 'faststart.pending').is_file(),
                         'provisional choice vanished before terminal setup completed')
+                pattern = r'dsh-preview:[1-9][0-9]*' if self.confirm_preview else r'[1-9][0-9]*'
+                require(re.fullmatch(pattern, pending.read_text()), 'unexpected provisional choice')
             require(f'OSError errno={errno.EMFILE}' in error and (self.base / 'setup-failed').is_file()
                     and not (self.base / 'faststart.json').exists() and report['writable'] is False
                     and report['maintenance']['phase'] == 'paused' and 'studio' in report['maintenance']['projects']
@@ -662,18 +689,20 @@ class Trial:
             setup('apply', reject=True)
             require(json.loads(self.run('doctor', '--storage')) == report, 'incomplete setup reopened')
             return
-        self.log(f'new studio, scoped manager and two {team} seats, fast path={self.fast_path}')
+        self.log(f'new studio, scoped manager and two {team} seats with --team {selection}')
 
         def runtime(receipt):
             # Landlock may block /proc/<pid>/environ in the setup child.
             # check_daemon() always verifies it from the parent.
             observed = receipt.pop('runtime_fast_path')
             require(observed is None or observed is self.fast_path, 'misreported live switches')
+            if self.confirm_preview:
+                require(receipt.pop('runtime_confirm_preview') is observed, 'misreported live preview switch')
 
         proof = setup('create')
         runtime(proof)
         require(proof.pop('state') == 'configured' and proof['project'] == 'studio' and proof['team'] == team
-                and proof['format'] == 2 and proof['fast_path'] is self.fast_path,
+                and proof['format'] == (3 if self.confirm_preview else 2) and experiments(proof),
                 'wrong project or team')
         proof.pop('elapsed')
         self.project = proof['project']
@@ -699,37 +728,61 @@ class Trial:
                 legacy.pop('team')
             saved.write_text(json.dumps(legacy))
         original = saved.read_bytes()
-        other = 'pi' if team == 'dsh' else 'dsh'
         for action in ('check', 'apply'):
-            error = setup(action, reject=True, selection=other)
-            require('cannot change team' in error, 'team switch did not reject at receipt')
-            if team == 'dsh':
-                switch = 'dsh' if self.fast_path else 'dsh-fast'
-                error = setup(action, reject=True, selection=switch)
-                require('cannot change experiment' in error, 'experiment changed on live trial')
+            for other in ('pi', 'dsh', 'dsh-fast', 'dsh-preview'):
+                if other == selection:
+                    continue
+                error = setup(action, reject=True, selection=other)
+                reason = 'cannot change team' if 'pi' in (other, selection) else 'cannot change experiment'
+                require(reason in error, 'selection switch did not reject at receipt')
         verified(setup())
         require(saved.read_bytes() == original, 'verification changed the receipt')
+        # Verify setup rejects corrupt selections while its peer is still
+        # reachable. After pause and resume, the launcher must reject them too.
+        stored = json.loads(original)
+        invalid = [dict(stored, confirm_preview=not self.confirm_preview)]
+        if self.fast_path:
+            invalid.extend(dict(stored, **change) for change in (
+                {'fast_path': 1}, {'fast_path': 'on'}, {'fast_path': None}, {'format': 1}, {'team': 'pi'}))
+        if self.confirm_preview:
+            invalid.extend(dict(stored, confirm_preview=value) for value in (1, 'true', None))
+            invalid.extend((dict(stored, format=2), dict(stored, fast_path=False),
+                            {k: v for k, v in stored.items() if k != 'confirm_preview'}))
+        else:
+            invalid.extend((dict(stored, format=3), dict(stored, confirm_preview=False)))
+        malformed = [json.dumps(item) for item in invalid]
+        if self.confirm_preview:
+            malformed.append('{"confirm_preview":false,' + original.decode()[1:])
+        try:
+            for body in malformed:
+                saved.write_text(body)
+                setup('apply', reject=True)
+                require(saved.read_text() == body, 'setup rewrote a malformed receipt')
+        finally:
+            saved.write_bytes(original)
         require(self.check_daemon(projects=True) == first, 'unexpected daemon restart')
         self.console()
         self.log('pause, reject setup, cold restart and verify project and identities')
         report = self.paused()
         setup('apply', reject=True)
-        require(json.loads(self.run('doctor', '--storage')) == report, 'maintenance mutation')
+        try:
+            saved.write_text(malformed[0])
+            require(json.loads(self.run('doctor', '--storage')) == report, 'maintenance mutation')
+        finally:
+            saved.write_bytes(original)
         self.resume(report)
-        if self.fast_path:
-            self.log('reject malformed experiment settings before cold launch')
-            try:
-                for changes in ({'fast_path': 1}, {'fast_path': 'on'}, {'fast_path': None},
-                                {'format': 1}, {'team': 'pi'}):
-                    saved.write_text(json.dumps({**proof, **changes}))
-                    self.run('projects', reject=True, diagnostic=b'mpa-try:')
-                    setup('apply', reject=True)
-                    require(not (self.state / 'admin.sock').exists(), 'invalid receipt started daemon')
-                saved.chmod(0o644)
+        self.log('reject malformed experiment settings before cold launch')
+        try:
+            for body in malformed:
+                saved.write_text(body)
                 self.run('projects', reject=True, diagnostic=b'mpa-try:')
-            finally:
-                saved.chmod(0o600)
-                saved.write_bytes(original)
+                require(not (self.state / 'admin.sock').exists(), 'invalid receipt started daemon')
+            saved.write_bytes(original)
+            saved.chmod(0o644)
+            self.run('projects', reject=True, diagnostic=b'mpa-try:')
+        finally:
+            saved.chmod(0o600)
+            saved.write_bytes(original)
         setup('launch')
         require(self.check_daemon(projects=True) != first, 'daemon did not restart')
         verified(setup())
@@ -748,16 +801,18 @@ class Trial:
 
     def verify(self, scenario):
         configure = scenario != 'plain'
-        self.fast_path = scenario in ('dsh-fast', 'interrupted-fast')
-        interrupted = scenario in ('interrupted', 'interrupted-fast')
+        team = {'interrupted-fast': 'dsh-fast', 'interrupted-preview': 'dsh-preview'}.get(
+            scenario, scenario if scenario.startswith('dsh') else None)
+        self.fast_path = team in ('dsh-fast', 'dsh-preview')
+        self.confirm_preview = team == 'dsh-preview'
+        interrupted = scenario.startswith('interrupted')
         self.prepare(discover=configure)
         self.install(discover=configure)
         if not configure:
             self.check_inputs()
         installation = snapshot(self.base / 'release')
         if configure:
-            self.verify_setup(fail_pty=interrupted,
-                              team='dsh-fast' if self.fast_path else 'dsh' if scenario == 'dsh' else None)
+            self.verify_setup(fail_pty=interrupted, team=team)
         else:
             self.verify_plain()
         if not interrupted:
@@ -793,7 +848,8 @@ def main():
         require(not file.is_symlink() and file.is_file() and os.access(file, os.X_OK),
                 f'missing regular executable {name}')
     require(not (release / 'runtime').is_symlink(), 'runtime cannot be a symlink')
-    for scenario in ('plain', 'configured', 'interrupted', 'dsh', 'dsh-fast', 'interrupted-fast'):
+    for scenario in ('plain', 'configured', 'interrupted', 'dsh', 'dsh-fast', 'interrupted-fast',
+                     'dsh-preview', 'interrupted-preview'):
         root = Path(tempfile.mkdtemp(prefix='mpa-trial-', dir='/tmp'))
         trial = Trial(root, release)
         try:
