@@ -266,6 +266,19 @@ pub(in crate::store::work) fn page(db: &Connection, identity: &str, args: &Value
     Ok(json!({"state":"verified","items":items,"more":next.is_some(),"cursor":next}))
 }
 
+// Planning and issuance can supersede the initial decision. Describe only
+// the final, visible blocker without disclosing an appointment or identity.
+fn describe_blocker(entry: &mut Value) {
+    let role = match entry["blocked"].as_str() {
+        Some("manager_offline" | "manager_required" | "manager_scope" | "manager_changed") => {
+            "general_manager"
+        }
+        Some("missing_leader" | "leader_changed") => "project_leader",
+        _ => return,
+    };
+    entry["blocker_role"] = json!(role);
+}
+
 // The local owner still sees the full brief. Do not inject text derived
 // from disclosures into another host turn through its default directory.
 // An explicit detail read records fresh provenance before returning text.
@@ -275,8 +288,11 @@ pub(in crate::store::work) fn host_page(
     args: &Value,
 ) -> Result<Value> {
     let mut page = page(db, identity, args)?;
-    if let Some(items) = page.get_mut("items").and_then(Value::as_array_mut) {
+    if let Some(item) = page.get_mut("assignment") {
+        describe_blocker(item);
+    } else if let Some(items) = page.get_mut("items").and_then(Value::as_array_mut) {
         for item in items {
+            describe_blocker(item);
             if item["review_required"] == true {
                 item.as_object_mut()
                     .unwrap()

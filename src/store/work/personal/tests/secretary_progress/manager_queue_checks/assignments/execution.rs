@@ -449,11 +449,95 @@ fn read(s: &mut Store, turn: &Value, name: &str, args: Value) -> Value {
 }
 
 #[test]
+fn assignment_progress_identifies_the_blocked_office_without_granting_roster_access() {
+    for access in [false, true] {
+        let (mut s, t) = lab(false, access);
+        let rec = create(&mut s, &t, 1, false);
+        assert!(!advance(&mut s));
+        let turn = next(&mut s, &t);
+        let query = json!({"assignment_ref":rec["assignment_ref"]});
+        let page = read(&mut s, &turn, "assignment_read", json!({}));
+        let detail = read(&mut s, &turn, "assignment_read", query.clone());
+        for entry in [
+            &turn["assignments"]["items"][0],
+            &page["items"][0],
+            &detail["assignment"],
+        ] {
+            assert_eq!(entry["blocked"], "manager_offline");
+            assert_eq!(entry["blocker_role"], "general_manager");
+            assert_eq!(
+                entry["leader"],
+                if access { json!("8381") } else { Value::Null }
+            );
+            assert!(entry.get("manager").is_none());
+            assert!(entry["assigned_to"].is_null() && entry["order_id"].is_null());
+        }
+        if access {
+            let team = read(
+                &mut s,
+                &turn,
+                "chat_lookup",
+                json!({"view":"team_leader","project":"delta"}),
+            );
+            assert_eq!(team["people"][0]["role"], "leader");
+            assert_eq!(
+                team["people"][0]["agent_id"],
+                detail["assignment"]["leader"]
+            );
+            // The manager is still offline. A changed leader now takes precedence.
+            s.work_request(
+                "delta",
+                "0",
+                &json!({"action":"leader","agent":"8382",
+                "version":team["version"],"request_id":opaque()}),
+            )
+            .unwrap();
+            let changed = read(&mut s, &turn, "assignment_read", query);
+            assert_eq!(changed["assignment"]["blocked"], "leader_changed");
+            assert_eq!(changed["assignment"]["blocker_role"], "project_leader");
+            assert_eq!(changed["assignment"]["leader"], "8382");
+        }
+        assert_eq!(orders(&s), 0);
+        assert_eq!(count(&s, "SELECT count(*) FROM dispatch_attempts"), 0);
+    }
+}
+
+#[test]
+fn assignment_progress_keeps_private_status_out_of_delegated_manager_lookups() {
+    let (mut s, t) = lab(true, false);
+    let rec = create(&mut s, &t, 1, false);
+    assert!(advance(&mut s));
+    let job = ticket(&mut s);
+    let op = &job["operation_id"];
+    assert!(tool(
+        &mut s,
+        &job,
+        "assignment_read",
+        &json!({"operation_id":op,"assignment_ref":rec["assignment_ref"]})
+    )
+    .is_err());
+    let target = tool(
+        &mut s,
+        &job,
+        "chat_lookup",
+        &json!({"operation_id":op,"view":"assignee"}),
+    )
+    .unwrap();
+    assert_eq!(
+        target,
+        json!({"operation_id":op,
+        "assignee":{"assignee_ref":job["assignee_ref"],"role":"leader"}})
+    );
+    assert_eq!(orders(&s), 0);
+}
+
+#[test]
 fn assignment_progress_distinguishes_issuance_and_an_unknown_launch_outcome() {
     let (mut s, t, rec) = issue_order();
     let turn = next(&mut s, &t);
     let issued = &turn["assignments"]["items"][0];
     assert_eq!(issued["state"], "issued");
+    assert!(issued.get("blocker_role").is_none());
     assert_eq!(issued["issued_via"], "manager");
     assert_eq!(issued["assigned_to"], "8381");
     assert_eq!(issued["assigned_role_at_issue"], "project_leader");
