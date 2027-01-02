@@ -98,6 +98,55 @@ fn v09_claim_lands_with_the_attempt_and_does_not_enable_the_project() {
 }
 
 #[test]
+fn initial_plan_only_yields_once_without_manufacturing_a_question_or_a_child() {
+    for (extra, advance) in [
+        (json!({}), true),
+        (json!({"actions":[]}), true),
+        (json!({"options":[]}), false),
+        (json!({"continue":false}), false),
+    ] {
+        let (f, mut s) = setup();
+        let id = write(
+            &mut s,
+            "a",
+            json!({"action":"create","outcome":"o","work_kind":"change",
+                   "planning":true,"write_paths":["src"],"dispatch_intent":"execute"}),
+        )["id"]
+            .clone();
+        let job = next(&mut s);
+        let mut reply = json!({"action":"wait","note":"n",
+          "plan":{"scope":"s","acceptance":"a","verification":"v","write_paths":["src/file"]}});
+        reply
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let receipt = complete(&mut s, &job, reply);
+        let expected = if advance { "READY" } else { "WAITING" };
+        assert_eq!(receipt["state"], expected, "{receipt}");
+        drop(s);
+        let mut s = f.open();
+        let current = board(&mut s);
+        let root = &current["orders"][0];
+        assert_eq!(current["orders"].as_array().unwrap().len(), 1);
+        assert_eq!(root["id"], id);
+        assert_eq!(root["write_paths"], json!(["src/file"]));
+        assert_eq!(root["question_id"].is_null(), advance, "{root}");
+        let turn = next(&mut s);
+        if !advance {
+            assert!(turn.is_null());
+            continue;
+        }
+        assert_eq!(turn["order_id"], id);
+        assert_eq!(turn["owner"], job["owner"]);
+        assert_ne!(turn["run"], job["run"]);
+        assert_ne!(turn["order"]["planning"], true);
+        let stopped = complete(&mut s, &turn, json!({"action":"wait","note":"n"}));
+        assert_eq!(stopped["state"], "WAITING");
+        assert!(next(&mut s).is_null());
+    }
+}
+
+#[test]
 fn v04_leader_completes_a_read_only_plan_before_authorizing_any_writes() {
     for (kind, ceiling, chosen, ok) in [
         ("change", json!([]), json!(["src/app"]), true),
