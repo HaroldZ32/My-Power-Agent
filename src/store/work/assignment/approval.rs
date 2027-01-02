@@ -169,6 +169,12 @@ pub(in crate::store::work) fn bind(
     }
     let approved = direct_review::approved(tx, op, &live)?;
     slot.item().bind_assignment_direct(tx, op, &approved)?;
+    if approved["create"]["after"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+    {
+        effective_waits::check_dispatch(tx, op)?;
+    }
     if !direct_review::ready(tx, &slot.source, &approved)? {
         return Ok(ControlOutcome::plain(
             json!({"operation_id":op,"item":approved["create"]["item"],
