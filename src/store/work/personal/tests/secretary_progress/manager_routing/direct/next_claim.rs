@@ -200,11 +200,19 @@ fn move_once_probe_failures_preserve_the_board_and_retire_the_preference() {
         let hint = submit(&mut s, &r, &t, "move_once").unwrap();
         let target = schedule(&mut s, None).unwrap()["probe_git"].clone();
         assert_eq!(target["owner"], "8382");
-        let result = s.work_control(WorkCommand::Schedule {
-            deferred: vec![], reserved: None,
-            installed: if missing_git { vec!["pi","codex"] } else { vec!["codex"] },
-            git_input: Some(json!({"target":target, "input":null})),
-        }).unwrap().value;
+        let result = s
+            .work_control(WorkCommand::Schedule {
+                deferred: vec![],
+                reserved: None,
+                installed: if missing_git {
+                    vec!["pi", "codex"]
+                } else {
+                    vec!["codex"]
+                },
+                git_input: Some(json!({"target":target, "input":null})),
+            })
+            .unwrap()
+            .value;
         let fallback = if missing_git {
             assert_eq!(result["reason"], "git_input_unavailable", "{result}");
             schedule(&mut s, None).unwrap()["probe_git"].clone()
@@ -213,11 +221,11 @@ fn move_once_probe_failures_preserve_the_board_and_retire_the_preference() {
             // restore the invalidated preference after the fallback probe.
             result["probe_git"].clone()
         };
-        assert_eq!(read(&mut s, &r)["status"],"stale");
-        assert_eq!(board(&s.db).version,before);
+        assert_eq!(read(&mut s, &r)["status"], "stale");
+        assert_eq!(board(&s.db).version, before);
         assert_eq!(fallback["owner"], "8381");
         let work = schedule(&mut s, Some(&fallback)).unwrap();
-        assert_eq!(work["order_id"],hint["candidate"]["before"],"{work}");
+        assert_eq!(work["order_id"], hint["candidate"]["before"], "{work}");
     }
 }
 

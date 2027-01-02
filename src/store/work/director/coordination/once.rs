@@ -152,12 +152,15 @@ pub(in crate::store::work) fn take(
         return Ok((None, true));
     }
     match recheck(tx, p, b, index, &problem, &body) {
-        Ok(Some(index)) => Ok((Some(Shift {
-            index,
-            uid: knowledge::uid(tx, &p.name)?,
-            problem,
-            body,
-        }), false)),
+        Ok(Some(index)) => Ok((
+            Some(Shift {
+                index,
+                uid: knowledge::uid(tx, &p.name)?,
+                problem,
+                body,
+            }),
+            false,
+        )),
         Err(e @ Error::Storage(_)) => Err(e),
         Ok(None) | Err(_) => {
             body["result"] =
@@ -215,9 +218,13 @@ fn recheck(
 }
 
 impl Shift {
-    pub(in crate::store::work) fn retire(mut self, tx: &Transaction<'_>, reason:&str) -> Result<()> {
+    pub(in crate::store::work) fn retire(
+        mut self,
+        tx: &Transaction<'_>,
+        reason: &str,
+    ) -> Result<()> {
         self.body["result"] = json!({"status":"stale","changed":[reason],"next":"user_or_leader"});
-        save(tx,&self.problem,&self.body)
+        save(tx, &self.problem, &self.body)
     }
 
     pub(in crate::store::work) fn applied(
