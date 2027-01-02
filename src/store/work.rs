@@ -51,6 +51,7 @@ pub(super) use resolution::initialize_resolutions;
 mod director;
 pub(crate) use director::authority::in_term as active_manager_term;
 pub(super) use director::coordination::initialize as initialize_manager_reviews;
+pub(super) use director::coordination::priority::initialize as initialize_cross_priority;
 mod inspection;
 mod issuance;
 mod issue;
@@ -1996,6 +1997,8 @@ struct Schedule<'a> {
     git_input: Option<Value>,
 }
 
+type Selection = (ProjectRecord, Board, usize);
+
 fn queue_ready(
     db: &Connection,
     uid: &str,
@@ -2486,6 +2489,10 @@ impl Store {
         }
         let mut selected = None;
         let mut meeting = None;
+        // A cross-project choice can exchange the two ordinary heads only.
+        // Any third head or ready meeting keeps the original arbitration.
+        let mut pair = self.cross_priority && schedule.is_some();
+        let mut alternate = None;
         let mut best = (i64::MAX, i64::MAX);
         let mut sample = self.schedule_replay.as_ref().map(|_| replay::Sample::new());
         {
@@ -2509,9 +2516,11 @@ impl Store {
                 // Each project priority point advances a candidate by one
                 // completed turn. The lead is bounded, unlike strict priority.
                 let rank_for = |last: i64| (last.saturating_sub(board.priority), last);
-                if let Some((task, last)) = meetings::candidate(&tx, &p, &board, gate)?
-                    .filter(|(_, last)| rank_for(*last) < best)
-                {
+                let attendance = meetings::candidate(&tx, &p, &board, gate)?;
+                if attendance.is_some() {
+                    pair = false;
+                }
+                if let Some((task, last)) = attendance.filter(|(_, last)| rank_for(*last) < best) {
                     best = rank_for(last);
                     meeting = Some((p.clone(), board.clone(), task));
                 }
@@ -2535,10 +2544,18 @@ impl Store {
                         && tx.query_row(
                             "SELECT EXISTS(SELECT 1 FROM work_runs w JOIN meeting_runs m ON m.run=w.id WHERE w.rowid=?)",
                             [last], |r|r.get::<_,bool>(0))?;
+                    if alternate.is_some() {
+                        pair = false;
+                    }
                     if rank < best || ordinary_turn {
                         best = rank;
                         meeting = None;
+                        if pair {
+                            alternate = selected.take();
+                        }
                         selected = Some((p, board, idx));
+                    } else if pair {
+                        alternate = Some((p, board, idx));
                     }
                     // Keep the user's queue order within this project. Fair
                     // turns arbitrate between projects and meetings.
@@ -2551,22 +2568,32 @@ impl Store {
             tx.commit()?;
             return Ok(job);
         }
-        let Some((p, mut b, idx)) = selected else {
+        let Some(mut selection) = selected else {
             let next = direct::dialogue::next(&tx, schedule.map(|s| (s.deferred, s.reserved)))?;
             tx.commit()?;
             return Ok(ControlOutcome::plain(next));
         };
         // Preserve the project and meeting arbitration above. A manager
         // preference can replace just this project's head for one claim.
-        let (shift, retired) = if self.move_once {
-            director::coordination::once::take(&tx, &p, &b, idx)?
+        let (mut shift, mut retired) = if self.move_once {
+            director::coordination::once::take(&tx, &selection.0, &selection.1, selection.2)?
         } else {
             (None, false)
         };
-        let idx = shift.as_ref().map_or(idx, |s| s.index);
         if let (Some(frame), Some(s)) = (&mut sample, &shift) {
-            frame.move_once(&tx, &s.uid, &p, &b, &b.orders[idx], best);
+            let (p, b, _) = &selection;
+            frame.move_once(&tx, &s.uid, p, b, &b.orders[s.index], best);
         }
+        if pair && shift.is_none() && !retired {
+            if let Some(other) = alternate {
+                (shift, retired) = director::coordination::priority::take(&tx, &selection, &other)?;
+                if shift.is_some() {
+                    selection = other;
+                }
+            }
+        }
+        let (p, mut b, idx) = selection;
+        let idx = shift.as_ref().map_or(idx, |s| s.index);
         let gate = admission::Gate::load(&tx, &p.name, &b)?;
         if !gate.order(&b, &b.orders[idx]) {
             return Ok(ControlOutcome::plain(Value::Null));

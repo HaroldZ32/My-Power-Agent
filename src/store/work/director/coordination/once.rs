@@ -2,6 +2,27 @@
 //! suggestion and actual receipt survive a restart. Neither can arm a turn.
 use super::*;
 
+pub(super) fn fresh(
+    db: &Connection,
+    uid: &str,
+    p: &ProjectRecord,
+    b: &Board,
+    order: &Order,
+) -> Result<bool> {
+    Ok(order.run.is_none()
+        && !order.resuming_scope()
+        && order.integration.is_none()
+        && order.depends_on.len() <= 1
+        && order.snapshot_blockers.is_empty()
+        && queue_ready(db, uid, p, b, order)?
+        && !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM order_attempts WHERE uid=?1 AND order_id=?2)
+                OR EXISTS(SELECT 1 FROM work_runs WHERE project=?3 AND order_id=?2)",
+            params![uid, order.id, p.name],
+            |r| r.get::<_, bool>(0),
+        )?)
+}
+
 fn eligible(db: &Connection, p: &ProjectRecord, b: &Board, c: &Value) -> Result<bool> {
     let uid = knowledge::uid(db, &p.name)?;
     let before = &b.orders[b.index(field(c, "before")?)?];
@@ -20,19 +41,7 @@ fn eligible(db: &Connection, p: &ProjectRecord, b: &Board, c: &Value) -> Result<
         return Ok(false);
     }
     for order in [before, target] {
-        if order.run.is_some()
-            || order.resuming_scope()
-            || order.integration.is_some()
-            || order.depends_on.len() > 1
-            || !order.snapshot_blockers.is_empty()
-            || !queue_ready(db, &uid, p, b, order)?
-            || db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM order_attempts WHERE uid=?1 AND order_id=?2)
-                    OR EXISTS(SELECT 1 FROM work_runs WHERE project=?3 AND order_id=?2)",
-                params![uid, order.id, p.name],
-                |r| r.get::<_, bool>(0),
-            )?
-        {
+        if !fresh(db, &uid, p, b, order)? {
             return Ok(false);
         }
     }
@@ -96,12 +105,22 @@ fn exists(db: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
+pub(super) fn pending(db: &Connection, name: &str) -> Result<bool> {
+    Ok(exists(db)?
+        && db
+            .prepare("SELECT 1 FROM temp.next_claim_preferences WHERE project=?")?
+            .exists([name])?)
+}
+
 fn expired(plan: &Value) -> bool {
     plan.get("expires_ms")
         .is_some_and(|v| v.as_i64().is_none_or(|t| t <= now_ms()))
 }
 
 pub(super) fn receipt(db: &Connection, problem: &str, plan: Value) -> Result<Value> {
+    if plan["status"] == "suggestion" && plan["choice"] == "cross_once" {
+        return priority::receipt(db, problem, plan);
+    }
     if plan["status"] == "suggestion" && plan["choice"] == "move_once"
         && (expired(&plan) || !exists(db)? || !db.query_row(
             "SELECT EXISTS(SELECT 1 FROM temp.next_claim_preferences WHERE project=? AND problem=? AND proposal=?)",
@@ -115,8 +134,9 @@ pub(super) fn receipt(db: &Connection, problem: &str, plan: Value) -> Result<Val
 pub(in crate::store::work) struct Shift {
     pub(in crate::store::work) index: usize,
     pub(in crate::store::work) uid: String,
-    problem: String,
-    body: Value,
+    pub(super) problem: String,
+    pub(super) body: Value,
+    pub(super) delegation: Option<String>,
 }
 
 // Only the winner of ordinary project/meeting arbitration can consume a
@@ -152,12 +172,16 @@ pub(in crate::store::work) fn take(
         return Ok((None, true));
     }
     match recheck(tx, p, b, index, &problem, &body) {
-        Ok(Some(index)) => Ok((Some(Shift {
-            index,
-            uid: knowledge::uid(tx, &p.name)?,
-            problem,
-            body,
-        }), false)),
+        Ok(Some(index)) => Ok((
+            Some(Shift {
+                index,
+                uid: knowledge::uid(tx, &p.name)?,
+                problem,
+                body,
+                delegation: None,
+            }),
+            false,
+        )),
         Err(e @ Error::Storage(_)) => Err(e),
         Ok(None) | Err(_) => {
             body["result"] =
@@ -215,9 +239,13 @@ fn recheck(
 }
 
 impl Shift {
-    pub(in crate::store::work) fn retire(mut self, tx: &Transaction<'_>, reason:&str) -> Result<()> {
+    pub(in crate::store::work) fn retire(
+        mut self,
+        tx: &Transaction<'_>,
+        reason: &str,
+    ) -> Result<()> {
         self.body["result"] = json!({"status":"stale","changed":[reason],"next":"user_or_leader"});
-        save(tx,&self.problem,&self.body)
+        save(tx, &self.problem, &self.body)
     }
 
     pub(in crate::store::work) fn applied(
@@ -230,8 +258,15 @@ impl Shift {
         if expired(plan) {
             return Ok(false);
         }
+        if let Some(id) = self.delegation {
+            if !priority::consume(tx, &id)? {
+                return Ok(false);
+            }
+            plan["mode"] = json!("automatic_cross_once");
+        } else {
+            plan["mode"] = json!("automatic_once");
+        }
         plan["status"] = json!("applied");
-        plan["mode"] = json!("automatic_once");
         plan["attempt"] = json!(replay::attempt(run));
         plan["version"] = json!(version);
         plan["applied_ms"] = json!(now_ms());

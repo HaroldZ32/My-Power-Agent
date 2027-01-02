@@ -741,6 +741,7 @@ pub struct Store {
     roster: BTreeSet<String>,
     schedule_replay: Option<work::replay::History>,
     move_once: bool,
+    cross_priority: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1144,12 +1145,17 @@ impl Store {
         })?;
         work::initialize_overview(&db)?;
         work::initialize_resident_inbox(&mut db)?;
+        let cross_priority = std::env::var("MPA_CROSS_PRIORITY").as_deref() == Ok("on");
+        if cross_priority {
+            work::initialize_cross_priority(&db)?;
+        }
         Ok(Self {
             db,
             capacity,
             roster,
             schedule_replay: work::replay::History::configured(),
             move_once: std::env::var("MPA_MOVE_ONCE").as_deref() == Ok("on"),
+            cross_priority,
         })
     }
 

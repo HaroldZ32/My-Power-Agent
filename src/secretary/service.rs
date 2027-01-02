@@ -810,6 +810,13 @@ impl ControlPlaneHandle {
             review,
             answer: Default::default(),
         };
+        let instructions = if matches!(review, Review::Conflict)
+            && context["conflict"]["options"]["cross_once"]["protocol"] == 1
+        {
+            format!("{instructions} You can also recommend cross_once with project_ref set to the preferred instance from options.cross_once.instances. This requests one exchange of two ready heads for the same worker. It requires a separate local delegation and changes no project priority.")
+        } else {
+            instructions.to_string()
+        };
         let prompt = json!({"instructions":instructions, "context":context});
         // A final answer, including JSON-shaped prose, cannot select an operation.
         self.guarded_turn(
@@ -990,9 +997,17 @@ impl ControlPlaneHandle {
                     if recommendation
                         .as_ref()
                         .is_some_and(|r| matches!(r.review, Review::Conflict))
-                        && context["context"]["conflict"]["options"]["move_once"]["protocol"] == 1
                     {
-                        "manager.move_once.v1"
+                        let options = &context["context"]["conflict"]["options"];
+                        match (
+                            options["move_once"]["protocol"] == 1,
+                            options["cross_once"]["protocol"] == 1,
+                        ) {
+                            (true, true) => "manager.both_once.v1",
+                            (true, false) => "manager.move_once.v1",
+                            (false, true) => "manager.cross_once.v1",
+                            (false, false) => "",
+                        }
                     } else if context["staffing_resume"].is_object() {
                         "staffing_resume"
                     } else if (role == ServiceRole::Manager

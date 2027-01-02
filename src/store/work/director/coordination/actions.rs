@@ -141,7 +141,7 @@ pub(super) fn reserve(
     checked: &Value,
     body: &mut Value,
 ) -> Result<()> {
-    if row["options"]["move"]["candidate"].is_object() {
+    if row["options"]["move"]["candidate"].is_object() || body["cross_once"].is_object() {
         body["checks"] = stamp(db, m, row, checked)?;
     }
     Ok(())
@@ -260,6 +260,9 @@ pub(super) fn recommend(
         return Ok(stale(changes));
     }
     let plan = proposal(m, &state)?;
+    if checked["reply"]["choice"] == "cross_once" {
+        return priority::stage(tx, row, &checked["reply"], body, plan, out);
+    }
     if checked["reply"]["choice"] == "move_once" {
         return once::stage(tx, row, plan, out);
     }

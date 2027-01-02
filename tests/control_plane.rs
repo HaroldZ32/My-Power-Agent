@@ -2239,6 +2239,15 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
     )
     .unwrap();
     let inbox = json!({"action":"inbox","project":"proj-rest"});
+    for op in ["preview", "grant", "list", "revoke"] {
+        for client in [&http, &device] {
+            assert!(client
+                .director(json!({"action":format!("coordination.priority.{op}")}))
+                .await
+                .unwrap_err()
+                .contains("claim_priority_local_only"));
+        }
+    }
     assert_eq!(
         device.director(inbox.clone()).await.unwrap()["board"]["project"],
         "proj-rest"

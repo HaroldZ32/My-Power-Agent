@@ -1496,6 +1496,13 @@ async fn director_request(
     device: Option<axum::Extension<Device>>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if request["action"]
+        .as_str()
+        .is_some_and(|action| action.starts_with("coordination.priority."))
+        && (state.mode != "live-unix" || state.bearer_token.is_some())
+    {
+        return Err(ControlError::Invalid("claim_priority_local_only".into()).into());
+    }
     let cp = require_control(&state)?;
     let digest = device.map(|axum::Extension(Device(digest))| digest);
     let result = cp.director_request(request, digest).await?;

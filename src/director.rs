@@ -35,13 +35,16 @@ impl Recommendation {
             || !req.as_object()?.keys().all(|k| {
                 matches!(
                     k.as_str(),
-                    "op" | "token" | "agent_id" | "choice" | "issue_id"
+                    "op" | "token" | "agent_id" | "choice" | "issue_id" | "project_ref"
                 )
             })
         {
             return None;
         }
         let choice = req["choice"].as_str()?;
+        if req.get("project_ref").is_some() != (choice == "cross_once") {
+            return None;
+        }
         let mut result = json!({"choice":choice});
         match (self.review, choice, req.get("issue_id")) {
             (_, "wait", None) | (Review::Conflict, "staff", None) => {}
@@ -51,6 +54,19 @@ impl Recommendation {
                 if context["level"] == 2
                     && context["conflict"]["options"]["move_once"]["protocol"] == 1
                     && context["conflict"]["options"]["move"]["candidate"].is_object() => {}
+            (Review::Conflict, "cross_once", None) if context["level"] == 2 => {
+                let option = &context["conflict"]["options"]["cross_once"];
+                let uid = req["project_ref"].as_str()?;
+                let pair = option["instances"].as_array()?;
+                if option["protocol"] != 1
+                    || pair.len() != 2
+                    || pair[0] == pair[1]
+                    || !pair.iter().any(|v| v == uid)
+                {
+                    return None;
+                }
+                result["project_ref"] = json!(uid);
+            }
             (Review::Issue, "repair", Some(Value::String(id))) => {
                 let issue = context["issues"]
                     .as_array()?
@@ -247,6 +263,7 @@ mod tests {
         let mut facts = json!({"issues":[{"id":"I-1","round":2,"serial":7}]});
         let shift = json!({"op":"manager_submit","choice":"move"});
         let once = json!({"op":"manager_submit","choice":"move_once"});
+        let prefer = json!({"op":"manager_submit","choice":"cross_once","project_ref":"uid-b"});
         let repair = json!({"op":"manager_submit","choice":"repair","issue_id":"I-1"});
         assert!(conflict.submit(&facts, &shift).is_none());
         facts["conflict"]["options"]["move"]["candidate"] = json!({"owner":"1"});
@@ -269,6 +286,25 @@ mod tests {
         facts["level"] = json!(2);
         assert!(issue.submit(&facts, &once).is_none());
         assert!(next.submit(&facts, &once).is_some());
+        let cross = scope(Review::Conflict);
+        assert!(cross.submit(&facts, &prefer).is_none());
+        facts["conflict"]["options"]["cross_once"] =
+            json!({"protocol":1,"instances":["uid-a","uid-b"]});
+        assert!(issue.submit(&facts, &prefer).is_none());
+        for invalid in [
+            json!({"op":"manager_submit","choice":"wait","project_ref":"uid-b"}),
+            json!({"op":"manager_submit","choice":"cross_once","project_ref":"uid-c"}),
+            json!({"op":"manager_submit","choice":"cross_once","project_ref":"uid-b","issue_id":"I-1"}),
+            json!({"op":"manager_submit","choice":"cross_once"}),
+        ] {
+            assert!(cross.submit(&facts, &invalid).is_none());
+        }
+        facts["level"] = json!(1);
+        assert!(cross.submit(&facts, &prefer).is_none());
+        facts["level"] = json!(2);
+        assert!(cross.submit(&facts, &prefer).is_some());
+        assert!(cross.submit(&facts, &prefer).is_some());
+        assert!(cross.submit(&facts, &once).is_none());
         assert!(next.submit(&facts, &shift).is_none());
         assert!(issue.submit(&facts, &shift).is_none());
         assert!(conflict.submit(&facts, &shift).is_some());

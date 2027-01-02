@@ -6,6 +6,7 @@ use rusqlite::Transaction;
 mod actions;
 pub(in crate::store::work) mod once;
 pub(in crate::store::work) mod owner;
+pub(in crate::store) mod priority;
 mod scan;
 
 /// A personal Manager host has only the appointed scope. Never use the
@@ -137,12 +138,23 @@ pub(super) fn handle(
     r: &Value,
     generated: Option<&Value>,
     move_once: bool,
+    cross_priority: bool,
 ) -> Result<ControlOutcome> {
+    if field(r, "action")?.starts_with("coordination.priority.") {
+        if !cross_priority || generated.is_some() {
+            return invalid("claim_priority_unavailable");
+        }
+        return priority::handle(tx, m, r);
+    }
     if matches!(
         r["action"].as_str(),
         Some("coordination.owner" | "coordination.preview" | "coordination.move")
     ) {
-        return owner::handle(tx, m, r, generated.unwrap_or(&Value::Null));
+        let mut out = owner::handle(tx, m, r, generated.unwrap_or(&Value::Null))?;
+        if cross_priority && r["action"] == "coordination.owner" {
+            out.value["cross_priority"] = json!(true);
+        }
+        return Ok(out);
     }
     let snapshot = scan::snapshot(tx, m)?;
     if r["action"] == "coordination.list" {
@@ -158,7 +170,8 @@ pub(super) fn handle(
         };
         let mut receipt = once::receipt(tx, problem, public(&body))?;
         if (receipt["status"] == "pending"
-            || (receipt["status"] == "suggestion" && receipt["choice"] == "move_once"))
+            || (receipt["status"] == "suggestion"
+                && matches!(receipt["choice"].as_str(), Some("move_once" | "cross_once"))))
             && (snapshot["status"] != "active" || snapshot["epoch"] != body["epoch"])
         {
             receipt =
@@ -191,9 +204,15 @@ pub(super) fn handle(
         }
         let at = now_ms();
         let ticket = mint_random_hex(16)?;
-        let input = once::offer(tx, move_once, &snapshot, row)?;
+        let mut input = once::offer(tx, move_once, &snapshot, row)?;
         let mut body = json!({"epoch":m["epoch"],"ticket":ticket,"source":input,
             "result":{"status":"reviewing","next":"user_or_leader"}});
+        if cross_priority && m["policy"]["level"] == 2 {
+            if let Some(option) = priority::reserve(tx, m, row, &ticket)? {
+                body["cross_once"] = option.clone();
+                input["conflict"]["options"]["cross_once"] = option;
+            }
+        }
         actions::reserve(tx, m, row, gen, &mut body)?;
         tx.execute(
             "INSERT INTO manager_reviews(problem,epoch,body,created_ms) VALUES(?,?,?,?)",
@@ -222,7 +241,14 @@ pub(super) fn handle(
         json!({"status":"unavailable","reason":gen["error"].as_str().unwrap_or("timeout"),"next":"user_or_leader"})
     } else if body["source"] != once::offer(tx, move_once, &snapshot, &current)? {
         json!({"status":"stale","next":"user_or_leader"})
-    } else if !matches!(choice, Some("wait" | "staff" | "move" | "move_once"))
+    } else if !matches!(
+        choice,
+        Some("wait" | "staff" | "move" | "move_once" | "cross_once")
+    ) || (choice == Some("cross_once")
+        && (!cross_priority
+            || body["cross_once"]["protocol"] != 1
+            || reply["ask"] == true
+            || m["policy"]["level"] != 2))
         || (choice == Some("move") && !row["options"]["move"]["candidate"].is_object())
         || (choice == Some("move_once")
             && (body["source"]["conflict"]["options"]["move_once"]["protocol"] != 1
@@ -237,7 +263,8 @@ pub(super) fn handle(
         if reply["ask"] == true && m["policy"]["level"] != 0 {
             body["contact"] = json!({"status":"unknown"});
         }
-        if matches!(choice, Some("move" | "move_once")) && m["policy"]["level"] != 0 {
+        if matches!(choice, Some("move" | "move_once" | "cross_once")) && m["policy"]["level"] != 0
+        {
             actions::recommend(tx, m, row, gen, &mut body, &mut outcome)?
         } else {
             json!({"status":if m["policy"]["level"]==0 {"observation"}else{"suggestion"},
