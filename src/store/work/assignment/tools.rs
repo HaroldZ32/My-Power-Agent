@@ -14,12 +14,13 @@ pub fn configure_coordinated_tools(role: &str, tools: &mut [Value]) {
     for tool in tools {
         match (role, tool["name"].as_str()) {
             ("personal_secretary", Some("assignment_create")) => {
+                tool["description"] = json!(format!("If adding a deliverable to an earlier objective, first use assignment_read on its original assignment_ref and register only the additions with items and arrangement.continue_from. {}", tool["description"].as_str().unwrap_or_default()));
                 let schema = &mut tool["inputSchema"];
                 let item = json!({"type":"integer","minimum":1});
                 let text = json!({"type":"string","minLength":1,"maxLength":1024});
                 schema["properties"]["arrangement"] = json!({
                 "type":"object","additionalProperties":false,
-                "description":"Only for separately executable parts of one shared objective, delegated in this human turn to existing teams through the appointed manager. Use the first items batch and include all new outcomes there. Select only related item numbers. Leave unrelated outcomes outside members. No attachments, reviewed external material, overrides or new projects. This records a proposal, never grants access, enforces dependencies or jointly accepts results.",
+                "description":"For separately executable parts of one shared objective delegated to existing teams through the appointed manager. Extend an earlier objective with continue_from and additions, or start a new one with anchor_item, purpose and members. Use the first items batch and include all new outcomes there. Select only related item numbers. No attachments, reviewed external material, overrides or new projects. This records a proposal, never grants access, enforces dependencies or jointly accepts results.",
                 "required":["anchor_item","purpose","members"],
                 "properties":{
                     "anchor_item":item,"purpose":text,
