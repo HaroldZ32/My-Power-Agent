@@ -21,11 +21,56 @@ struct Start {
     original_deliverable: String,
 }
 
+fn verified_root(db: &Connection, r: &facts::Record) -> Result<bool> {
+    let Some(order) = &r.order else {
+        return Ok(false);
+    };
+    let status = execution::Page::default().local(db, r, order)?;
+    Ok(status["order_version"].is_u64()
+        && !matches!(
+            status["phase"].as_str(),
+            None | Some("reconcile" | "unverified" | "cancelled")
+        )
+        && status["needs_reconciliation"] != true)
+}
+
+// The same human can group their own issued goal with a new goal without
+// granting project reads. Check the original manager's completed operation
+// locally. No order, project result or owner data enters the offered pin.
+fn private_receipt(db: &Connection, r: &facts::Record, live: &Facts) -> Result<bool> {
+    use crate::store::dispatch::Action;
+    if !live.execution
+        || live.paused
+        || !matches!(live.route, Route::Manager | Route::Offline)
+        || !verified_root(db, r)?
+    {
+        return Ok(false);
+    }
+    let binding = issuance::binding(db, r)?;
+    let Some(issued) = binding.item().lookup(db, Action::Manager)? else {
+        return Ok(false);
+    };
+    let Some(receipt) = issued.receipt else {
+        return Ok(false);
+    };
+    let ticket = &receipt["ticket"];
+    Ok(issued.state == "completed"
+        && issued.operation == r.operation
+        && ticket["assignment_ref"] == r.id
+        && ticket["assignment_revision"] == r.revision
+        && ticket["attempt"] == issued.attempt
+        && ticket["manager"] == r.ceiling["office"]["agent"]
+        && ticket["epoch"] == r.ceiling["office"]["epoch"]
+        && ticket["operation_id"] == r.operation
+        && ticket["assignee_ref"].is_string()
+        && ticket["assignee_ref"] == receipt["submission"]["assignee_ref"]
+        && receipt["submission"]["operation_id"] == r.operation)
+}
+
 fn eligible(db: &Connection, turn: &Value, r: &facts::Record) -> Result<bool> {
     if !r.visible(db, field(&turn["to"], "identity")?)?
         || r.withdrawn
         || r.intent != Intent::Execute
-        || r.directory_only()
         || r.needs_appointment
         || r.uid.is_none()
         || !r.sources.is_empty()
@@ -40,15 +85,16 @@ fn eligible(db: &Connection, turn: &Value, r: &facts::Record) -> Result<bool> {
         && !live.leader_changed
         && !live.unknown
         && live.project == Binding::Bound
-        && live.leader)
+        && live.leader
+        && (!r.directory_only() || private_receipt(db, r, &live)?))
 }
 
 // A non-anchor member already belongs to its original objective. Do not
 // treat an issued member as a standalone order, even after a local edit.
 fn standalone(db: &Connection, r: &facts::Record) -> Result<bool> {
-    let Some(order) = &r.order else {
+    if r.order.is_none() {
         return Ok(false);
-    };
+    }
     if !db.prepare_cached(
         "SELECT 1 FROM assignment_revisions v JOIN chat_calls c ON c.id=v.call_id AND c.turn=v.turn
          WHERE v.assignment_id=?1 AND v.revision=?2 AND v.kind='create'
@@ -57,10 +103,8 @@ fn standalone(db: &Connection, r: &facts::Record) -> Result<bool> {
     )?.exists(params![r.id, r.revision, r.authority["session"].as_str()])? {
         return Ok(false);
     }
-    let status = execution::Page::default().local(db, r, order)?;
-    Ok(status["order_version"].is_u64()
-        && status["phase"] != "reconcile"
-        && status["needs_reconciliation"] != true)
+    // The private path already checked its root in eligible().
+    Ok(r.directory_only() || verified_root(db, r)?)
 }
 
 struct Continuation {
@@ -116,14 +160,28 @@ fn current(tx: &Transaction<'_>, t: &Value, id: &str) -> Result<Continuation> {
             return Err(unavailable());
         }
         for original in members {
-            if original["owner_status"] != "verified"
-                || original["needs_reconciliation"] != false
-                || original["state"] == "unverified"
-            {
+            if original["needs_reconciliation"] != false || original["state"] == "unverified" {
                 return Err(unavailable());
             }
             let member = field(original, "assignment_ref")?;
-            if member != id && !eligible(tx, t, &facts::load(tx, member)?)? {
+            let other;
+            let record = if member == id {
+                &r
+            } else {
+                other = facts::load(tx, member)?;
+                if !eligible(tx, t, &other)? {
+                    return Err(unavailable());
+                }
+                &other
+            };
+            // A private receipt never upgrades to an owner lookup. A normal
+            // grant that has since been revoked cannot use this exception.
+            let expected = if record.directory_only() {
+                "restricted"
+            } else {
+                "verified"
+            };
+            if original["owner_status"] != expected {
                 return Err(unavailable());
             }
         }
