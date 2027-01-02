@@ -20,12 +20,15 @@ fn description(value: &Value) -> Result<&str> {
 struct Snapshot {
     uid: String,
     owner: Option<Value>,
+    // An unavailable or stale owner is also stored as NULL. Only a
+    // positively verified vacancy may later display a first appointment.
+    owner_vacant: bool,
 }
 
 enum OwnerState {
     Restricted,
     Stale,
-    Current,
+    Current { by_appointment: bool },
 }
 
 // Saving a new proposal cannot rebind the assignment to today's leader.
@@ -37,6 +40,7 @@ fn snapshot(db: &Connection, r: &Record) -> Result<(Snapshot, OwnerState)> {
     let mut binding = Snapshot {
         uid: uid.clone(),
         owner: None,
+        owner_vacant: false,
     };
     if r.directory_only() || !secretary::report_access(db, project, uid)? {
         return Ok((binding, OwnerState::Restricted));
@@ -67,9 +71,15 @@ fn snapshot(db: &Connection, r: &Record) -> Result<(Snapshot, OwnerState)> {
     if !matches {
         return Ok((binding, OwnerState::Stale));
     }
+    binding.owner_vacant = r.needs_appointment && current.is_none();
     binding.owner =
         current.map(|(agent, appointment)| json!({"agent":agent,"appointment":appointment}));
-    Ok((binding, OwnerState::Current))
+    Ok((
+        binding,
+        OwnerState::Current {
+            by_appointment: r.needs_appointment,
+        },
+    ))
 }
 
 struct Proposal {
@@ -164,13 +174,16 @@ impl Proposal {
             let status = match owner_state {
                 OwnerState::Restricted => "restricted",
                 OwnerState::Stale => "stale",
-                OwnerState::Current if original.owner != current.owner => "stale",
-                OwnerState::Current => match &current.owner {
-                    Some(owner) => {
+                OwnerState::Current { by_appointment } => match &current.owner {
+                    Some(owner)
+                        if original.owner.as_ref() == Some(owner)
+                            || original.owner_vacant && by_appointment =>
+                    {
                         item["owner"] = json!({"role":"leader","agent":owner["agent"]});
                         "verified"
                     }
-                    None => "unassigned",
+                    None if original.owner_vacant => "unassigned",
+                    _ => "stale",
                 },
             };
             item["owner_status"] = json!(status);
@@ -235,8 +248,8 @@ impl Proposal {
                 self.selection["joint_checks"].to_string(),self.created])?;
         let mut insert = tx.prepare(
             "INSERT INTO arrangement_members
-             (anchor_id,revision,position,assignment_id,assignment_revision,operation_id,uid,required,deliverable,owner)
-             VALUES(?,?,?,?,?,?,?,?,?,?)")?;
+             (anchor_id,revision,position,assignment_id,assignment_revision,operation_id,uid,required,deliverable,owner,owner_vacant)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?)")?;
         for (i, binding) in snapshots.iter().enumerate() {
             let member = &self.selection["members"][i];
             insert.execute(params![
@@ -249,7 +262,8 @@ impl Proposal {
                 binding.uid,
                 member["required"].as_bool(),
                 self.deliverables[i],
-                binding.owner.as_ref().map(Value::to_string)
+                binding.owner.as_ref().map(Value::to_string),
+                binding.owner_vacant
             ])?;
         }
         Ok(())
@@ -279,7 +293,7 @@ impl Proposal {
             .optional()?
             .ok_or_else(|| Error::NotFound("arrangement_not_found".into()))?;
         let mut query = db.prepare(
-            "SELECT assignment_id,assignment_revision,operation_id,required,deliverable,uid,owner
+            "SELECT assignment_id,assignment_revision,operation_id,required,deliverable,uid,owner,owner_vacant
              FROM arrangement_members WHERE anchor_id=? AND revision=? ORDER BY position",
         )?;
         let mut rows = query.query(params![id, revision])?;
@@ -296,6 +310,7 @@ impl Proposal {
                     .get::<_, Option<String>>(6)?
                     .map(stored_json)
                     .transpose()?,
+                owner_vacant: row.get(7)?,
             });
         }
         proposal.selection["members"] = Value::Array(members);

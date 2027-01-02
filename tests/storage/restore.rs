@@ -498,7 +498,8 @@ fn writer_65_restore_preserves_references_without_reserving_or_dispatching() {
         JOIN arrangement_members m USING(anchor_id,revision)
         WHERE r.anchor_id='aa' AND r.revision=1 AND r.request_id='req' AND r.purpose='p'
           AND r.joint_checks->>'$[0].verifier_ref'=m.assignment_id
-          AND m.assignment_id='ab' AND m.operation_id='op6' AND m.required=0 AND m.owner IS NULL"
+          AND m.assignment_id='ab' AND m.operation_id='op6' AND m.required=0 AND m.owner IS NULL
+          AND m.owner_vacant=1"
         )
         .unwrap()
         .exists([])

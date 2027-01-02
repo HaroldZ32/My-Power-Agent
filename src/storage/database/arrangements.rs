@@ -35,6 +35,7 @@ const OBJECTS: &[(&str, &str)] = &[
         owner TEXT CHECK(owner IS NULL OR (json_type(owner)='object' AND
           json_type(owner,'$.agent') IS 'text' AND length(owner->>'agent')>0 AND
           json_type(owner,'$.appointment') IS 'text' AND length(owner->>'appointment')>0)),
+        owner_vacant INTEGER NOT NULL DEFAULT 0 CHECK(owner_vacant IN (0,1) AND (owner_vacant=0 OR owner IS NULL)),
         PRIMARY KEY(anchor_id,revision,assignment_id), UNIQUE(anchor_id,revision,position),
         CHECK(assignment_id!=anchor_id OR required=1),
         FOREIGN KEY(anchor_id,revision) REFERENCES arrangement_revisions(anchor_id,revision)
@@ -107,6 +108,7 @@ pub(crate) fn verify(db: &Connection, writer: i64) -> rusqlite::Result<()> {
     if db.prepare(
         "SELECT 1 FROM arrangement_revisions r, json_each(r.joint_checks) c
          WHERE c.type!='object' OR json_type(c.value,'$.verifier_ref') IS NOT 'text'
+           OR (SELECT count(*) FROM json_each(c.value))!=2
            OR json_type(c.value,'$.inputs') IS NOT 'array'
            OR json_array_length(c.value,'$.inputs') NOT BETWEEN 2 AND 16
            OR NOT EXISTS(SELECT 1 FROM arrangement_members v

@@ -116,7 +116,6 @@ fn arrangement_journal_first_appointment_only_fills_its_own_vacancy() {
     let mut other = create(&turn, &json!({"project_ref":uid}), 2);
     other["args"]["intent"] = json!("record");
     let other = s.secretary(&other).unwrap().value;
-    let (mut s, card) = finalize_team(&path, s, "team_only", false);
     let first = detail(&mut s, &id);
     let member = |a: &Value| {
         json!({"assignment_ref":a["assignment_ref"],"operation_id":a["operation_id"],
@@ -126,19 +125,57 @@ fn arrangement_journal_first_appointment_only_fills_its_own_vacancy() {
         "operation_id":first["operation_id"],"revision":first["revision"],
         "request_id":mint_random_hex(16).unwrap(),"expected_revision":0,
         "purpose":mint_random_hex(8).unwrap(),"members":[member(&first),member(&other)]});
-    let tx = s.db.transaction().unwrap();
-    let audience = field(&card["requester"], "identity").unwrap();
-    let view = assignment::arrangement(&tx, audience, &req, true).unwrap();
-    tx.commit().unwrap();
-    let members = &view["members"];
-    assert_eq!(members[0]["owner_status"], "verified");
-    assert_eq!(
-        members[0]["owner"]["agent"],
-        card["effect"]["target"]["leader"]
-    );
-    // Same board and current term, but the other brief has no appointment receipt.
-    assert_eq!(members[1]["owner_status"], "stale");
-    assert!(members[1]["owner"].is_null());
+    let read = json!({"action":"personal.arrangement.get","assignment_ref":id,
+        "operation_id":first["operation_id"],"revision":first["revision"]});
+    let invoke = |s: &mut Store, input: &Value, enabled: bool| {
+        let tx = s.db.transaction().unwrap();
+        let who = crate::store::work::personal::peer(&tx, &Value::Null).unwrap();
+        let view = assignment::arrangement(&tx, &who.address.identity, input, enabled).unwrap();
+        tx.commit().unwrap();
+        view
+    };
+    let initial = invoke(&mut s, &req, true);
+    assert_eq!(initial["members"][0]["owner_status"], "unassigned");
+    assert!(initial["members"][0]["owner"].is_null());
+    let (mut s, card) = finalize_team(&path, s, "team_only", false);
+    let verify = |view: &Value| {
+        let members = &view["members"];
+        assert_eq!(members[0]["owner_status"], "verified");
+        assert_eq!(
+            members[0]["owner"]["agent"],
+            card["effect"]["target"]["leader"]
+        );
+        // Same board and current term, but no receipt for this other assignment.
+        assert_eq!(members[1]["owner_status"], "stale");
+        assert!(members[1]["owner"].is_null());
+    };
+    let before = s.db.total_changes();
+    for input in [&read, &req] {
+        let view = invoke(&mut s, input, false);
+        assert_eq!(view["arrangement_revision"], 1);
+        verify(&view);
+    }
+    assert_eq!(s.db.total_changes(), before);
+    let mut second = req.clone();
+    second["expected_revision"] = json!(1);
+    second["request_id"] = json!(mint_random_hex(16).unwrap());
+    verify(&invoke(&mut s, &second, true));
+    // Changing the term invalidates even the original vacancy's receipt.
+    s.db.execute(
+        "UPDATE work_boards SET body=json_set(body,'$.appointments.'||?1,?2) WHERE project='delta'",
+        params![
+            card["effect"]["target"]["leader"].as_str(),
+            mint_random_hex(16).unwrap()
+        ],
+    )
+    .unwrap();
+    let before = s.db.total_changes();
+    for input in [&read, &req, &second] {
+        let view = invoke(&mut s, input, false);
+        assert_eq!(view["members"][0]["owner_status"], "stale");
+        assert!(view["members"][0]["owner"].is_null());
+    }
+    assert_eq!(s.db.total_changes(), before);
     no_work(&s);
 }
 

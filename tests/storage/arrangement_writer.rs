@@ -45,9 +45,10 @@ pub(super) fn with_arrangement() -> Fixture {
         INSERT INTO arrangement_revisions VALUES(
             'aa',1,'0','local','a','req',lower(hex(zeroblob(32))),'p',NULL,
             '[{"inputs":["aa","ab"],"verifier_ref":"ab"}]',7);
-        INSERT INTO arrangement_members VALUES
-            ('aa',1,1,'aa',1,'op5','app-instance',1,'x','{"agent":"801","appointment":"term"}'),
-            ('aa',1,2,'ab',1,'op6','app-instance',0,'y',NULL);
+        INSERT INTO arrangement_members
+            (anchor_id,revision,position,assignment_id,assignment_revision,operation_id,uid,required,deliverable,owner,owner_vacant) VALUES
+            ('aa',1,1,'aa',1,'op5','app-instance',1,'x','{"agent":"801","appointment":"term"}',0),
+            ('aa',1,2,'ab',1,'op6','app-instance',0,'y',NULL,1);
         COMMIT;
     "#,
         )
@@ -65,6 +66,12 @@ fn writer_65_refuses_partial_or_unbound_arrangements_before_migration() {
     .unwrap();
     assert!(db.execute_batch("COMMIT").is_err());
     db.execute_batch("ROLLBACK").unwrap();
+    assert!(db
+        .execute(
+            "UPDATE arrangement_members SET owner_vacant=1 WHERE assignment_id='aa'",
+            []
+        )
+        .is_err());
     assert!(db
         .execute(
             "UPDATE arrangement_members SET required=0 WHERE assignment_id='aa'",
@@ -85,6 +92,7 @@ fn writer_65_refuses_partial_or_unbound_arrangements_before_migration() {
         "UPDATE arrangement_members SET revision=2; UPDATE arrangement_revisions SET revision=2",
         "UPDATE arrangement_revisions SET joint_checks=json_set(joint_checks,'$[0].inputs[0]','ab')",
         "UPDATE arrangement_revisions SET joint_checks=json_set(joint_checks,'$[0].verifier_ref','outside')",
+        "UPDATE arrangement_revisions SET joint_checks=json_set(joint_checks,'$[0].extra',1)",
         "UPDATE arrangement_revisions SET joint_checks=json_insert(joint_checks,'$[#]',
             json_object('inputs',json_array('ab','aa'),'verifier_ref','aa'))",
     ] {

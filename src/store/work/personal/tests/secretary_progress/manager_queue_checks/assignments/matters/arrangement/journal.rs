@@ -80,6 +80,13 @@ fn arrangement_journal_replays_the_named_revision_and_never_dispatches() {
     );
     assert_eq!(first["members"][0]["owner_status"], "restricted");
     assert!(first["members"][0]["owner"].is_null());
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM arrangement_members WHERE owner_vacant=1"
+        ),
+        0
+    );
     assert_eq!(first["joint_checks"], request["joint_checks"]);
     assert_eq!(first["deadline_ms"], request["deadline_ms"]);
     assert_eq!(first["purpose"], request["purpose"]);
@@ -213,6 +220,21 @@ fn arrangement_journal_never_binds_a_new_term_on_first_save_revision_or_replay()
             "SELECT count(*) FROM arrangement_members WHERE owner IS NOT NULL"
         ),
         0
+    );
+    // Only the second member was genuinely vacant in each revision.
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM arrangement_members WHERE position=1 AND owner_vacant=1"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM arrangement_members WHERE position=2 AND owner_vacant=1"
+        ),
+        2
     );
     assert_eq!(orders(&s), 0);
 }
@@ -374,6 +396,31 @@ fn arrangement_journal_rolls_back_a_partial_proposal_and_preserves_an_unknown_se
             "SELECT count(*) FROM dispatch_attempts WHERE action='manager' AND state='unknown'"
         ),
         1
+    );
+    assert_eq!(orders(&s), 0);
+    verify(&s);
+}
+
+#[test]
+fn arrangement_journal_refreshes_an_explicitly_revised_anchor_without_rebinding_history() {
+    let (mut s, t) = lab(false, false);
+    let a = create(&mut s, &t, 1, false);
+    let b = create(&mut s, &t, 2, false);
+    let first = save(&a, &b, 0);
+    invoke(&mut s, &first, true).unwrap();
+    let later = next(&mut s, &t);
+    let updated = edit(&mut s, &later, &a, false).unwrap();
+    restricted(&mut s, &updated, 1);
+    let next = save(&updated, &b, 1);
+    let result = invoke(&mut s, &next, true).unwrap();
+    assert_eq!(result["arrangement_revision"], 2);
+    assert_eq!(result["members"][0]["revision"], updated["revision"]);
+    assert_eq!(invoke(&mut s, &get(&updated), false).unwrap(), result);
+    let mut history = get(&updated);
+    history["arrangement_revision"] = json!(1);
+    assert_eq!(
+        invoke(&mut s, &history, false).unwrap(),
+        json!({"state":"restricted","arrangement_revision":1,"latest_revision":2})
     );
     assert_eq!(orders(&s), 0);
     verify(&s);
