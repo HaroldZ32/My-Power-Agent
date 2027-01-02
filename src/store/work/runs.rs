@@ -183,6 +183,9 @@ pub(super) fn claim(
     }
     if o.parent.is_none() {
         claim["reviews"] = composition::reviews(b, o);
+        if let Some(input) = revision::source(db, &uid, b, o)? {
+            claim["revision_input"] = input;
+        }
     }
     db.execute(
         "INSERT INTO snapshot_runs(run,uid,claim,phase) VALUES(?,?,?,'claimed')",

@@ -445,3 +445,93 @@ fn snapshot_leader_previews_integration_before_the_review_run_is_captured() {
         }
     }
 }
+
+#[test]
+fn returned_single_author_snapshot_is_a_versioned_revision_input() {
+    let script = r#"    path=Path("src/data")
+    if job.get("integration_check"):
+        assert path.read_text()=="v1"
+        return dict(action="submit",passed=True,evidence="proof")
+    if not info["is_leader"]:
+        if job["scope"]=="v1": path.write_text("v1")
+        else:
+            if job.get("depends_on"):
+                assert path.read_text()=="v1" and snap["dependencies"][0]["snapshot_id"]==snap["input"]
+            else: assert path.read_text()=="old"
+            path.write_text("v2")
+        return dict(action="submit",evidence="proof")
+    items=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+    if not items:return wait(create("v1",write_paths=["src/data"]))
+    if not job.get("feedback"):
+        reviews=[dict(action="accept",id=o["id"],note="ok") for o in items if o["state"]=="SUBMITTED"]
+        if not job.get("integration"):
+            return dict(wait(*reviews),integrate=dict(orders=[items[0]["id"]],verifier="63",checks="v1"))
+        return dict(action="submit",actions=reviews,integration_id=job["integration"]["id"],evidence="v1")
+    if len(items)>2:return dict(action="wait",note="done",options=[])
+    source=snap.get("revision_input")
+    child=create("v2",write_paths=["src/data"])
+    for change in (dict(depends_on=[]),dict(owner="63"),dict(write_paths=["src/deleted"])):
+        preview=call("project_work",action="preview",result=wait(dict(child,**change)))
+        assert preview["status"]=="preflight" and "revision_input" not in preview, preview
+    result=wait(child)
+    preview=call("project_work",action="preview",result=result)
+    assert preview["status"]=="preflight" and preview.get("revision_input")==source,preview
+    confirmations=[call("project_work",action="confirm",result=result,review_id=preview["review_id"],request_id="v2") for _ in range(2)]
+    assert confirmations[0]==confirmations[1] and confirmations[0].get("revision_input")==source, confirmations
+    return dict(action="wait",note="unconfirmed")"#;
+    for changed in ["none", "instance", "version"] {
+        let p = TestProject::new();
+        p.assignment(script);
+        let _daemon = p.start();
+        begin(&p);
+        let board = p.until(|b| b["orders"][0]["state"] == "SUBMITTED" || failed(b));
+        let root = &board["orders"][0];
+        let old = &board["orders"][1];
+        assert_eq!(root["state"], "SUBMITTED", "{board}");
+        let db = p.db();
+        // Alter only the isolated historic proof to simulate a foreign run
+        // or an out-of-date selection. Neither case authorizes inheritance.
+        if changed == "instance" {
+            assert_eq!(db.execute("UPDATE run_environments SET claim=json_set(claim,'$.instance','other') WHERE run=?",[old["delivery_run"].as_str().unwrap()]).unwrap(),1);
+        } else if changed == "version" {
+            assert_eq!(db.execute("UPDATE snapshot_compositions SET plan=json_set(plan,'$.members[0].version',987) WHERE id=?", [root["integration"]["id"].as_str().unwrap()]).unwrap(),1);
+        }
+        p.write(json!({"action":"rework","id":root["id"],"note":agent_channel::store::mint_random_hex(12).unwrap()}));
+        let next = p.until(|b| failed(b) || b["orders"][3]["state"] == "SUBMITTED");
+        let child = &next["orders"][3];
+        assert_eq!(child["state"], "SUBMITTED", "{next}");
+        assert_eq!(next["orders"][1]["snapshot_id"], old["snapshot_id"]);
+        assert_eq!(next["orders"][1]["version"], old["version"]);
+        let run = p.work(json!({"action":"snapshot.run","run":child["delivery_run"]}));
+        let raw: String = db
+            .query_row(
+                "SELECT receipt FROM work_interactions WHERE request_id='v2' AND kind='confirm'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let receipt: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(receipt["status"], "completed");
+        assert_eq!(
+            receipt["revision_input"],
+            receipt["outcome"]["revision_input"]
+        );
+        if changed == "none" {
+            assert_eq!(child["depends_on"], json!([old["id"]]));
+            assert_eq!(run["claim"]["input"], old["snapshot_id"]);
+            assert_eq!(receipt["revision_input"]["order_id"], old["id"]);
+            assert_eq!(receipt["revision_input"]["version"], old["version"]);
+        } else {
+            assert_eq!(child["depends_on"], json!([]));
+            assert_eq!(run["claim"]["input"], run["claim"]["baseline"]);
+            assert!(receipt.get("revision_input").is_none());
+        }
+    }
+    fn failed(board: &Value) -> bool {
+        board["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["state"] == "FAILED")
+    }
+}

@@ -38,6 +38,7 @@ mod protocol;
 mod questions;
 mod resident;
 mod retries;
+mod revision;
 pub(super) use resident::initialize_resident_inbox;
 mod resolution;
 pub(super) use composition::initialize_compositions;
@@ -2788,7 +2789,10 @@ impl Store {
                     Completion::Final(run),
                     &reply,
                 )
-                .and_then(|()| knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply))
+                .and_then(|input| {
+                    knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply)?;
+                    Ok(input)
+                })
         } else {
             conflict("snapshot_order_changed")
         };
@@ -2800,9 +2804,13 @@ impl Store {
         }
         tx.execute_batch("RELEASE completion")?;
         let mut res = match decision {
-            Ok(()) => {
+            Ok(input) => {
                 b = candidate;
-                json!({"id":id,"state":b.orders[i].state})
+                let mut result = json!({"id":id,"state":b.orders[i].state});
+                if let Some(input) = input {
+                    result["revision_input"] = input;
+                }
+                result
             }
             Err(err) => {
                 if detached {
@@ -3257,7 +3265,7 @@ impl Board {
         id: &str,
         completion: Completion<'_>,
         reply: &Value,
-    ) -> Result<()> {
+    ) -> Result<Option<Value>> {
         let run = completion.run();
         let index = self.index(id)?;
         admission::validate_reply(db, run, &self.orders[index], reply)?;
@@ -3281,19 +3289,20 @@ impl Board {
             }
         }
         if meetings::preserve_held_reply(&mut self.orders[index], actor, run, reply)? {
-            return Ok(());
+            return Ok(None);
         }
         let prior_len = self.orders.len();
         self.plan(db, p, actor, id, reply)?;
         if reply["action"] == "scope.request" {
-            return scope::request(db, p, self, actor, id, run, reply);
+            return scope::request(db, p, self, actor, id, run, reply).map(|()| None);
         }
         if reply["action"] == "staffing.request" {
-            return shortages::request(db, p, self, actor, id, run, reply);
+            return shortages::request(db, p, self, actor, id, run, reply).map(|()| None);
         }
         if meetings::leader_open(db, p, self, actor, id, run, reply)? {
-            return Ok(());
+            return Ok(None);
         }
+        let mut revision_input = None;
         if self.leader(actor) {
             questions::validate(db, p, self, id, run, reply)?;
             composition::validate_reviews(db, p, self, id, run, reply)?;
@@ -3340,6 +3349,10 @@ impl Board {
                 }
                 if op == "create" {
                     a["parent"] = json!(id);
+                    if actions.len() == 1 && reply["action"] == "wait" {
+                        revision_input =
+                            revision::bind(db, p, self, &self.orders[index], run, &mut a)?;
+                    }
                     // A managed batch is already bound to this running parent.
                     if a.get("parent_version").is_none() {
                         a["parent_version"] = json!(self.orders[self.index(id)?].version);
@@ -3450,7 +3463,7 @@ impl Board {
         if op == "submit" {
             meetings::after_submit(db, p, self, actor, &r)?;
         }
-        Ok(())
+        Ok(revision_input)
     }
 }
 
