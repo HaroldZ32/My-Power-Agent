@@ -239,6 +239,51 @@ fn assignment_origin_inbox_recovers_legacy_status_and_rechecks_authority() {
 }
 
 #[test]
+fn assignment_origin_inbox_never_recovers_a_notice_outside_its_session_or_live_project() {
+    for end_project in [true, false] {
+        let (mut s, _, work) = setup();
+        stage(
+            &mut s,
+            &work,
+            json!({"action":"submit","evidence":opaque(),
+            "plan":{"scope":opaque(),"acceptance":opaque(),"verification":opaque(),"write_paths":[]}}),
+        );
+        let run = field(&work, "run").unwrap();
+        assert_eq!(
+            s.finish_work(run, false).unwrap().value["state"],
+            "SUBMITTED"
+        );
+        advance(&mut s);
+        let id = page(&mut s)[0]["notice_id"].clone();
+        ack(&mut s, &id, "displayed").unwrap();
+        if end_project {
+            assert_eq!(
+                s.db.execute(
+                    "UPDATE projects SET status='aborted' WHERE name=?",
+                    [field(&work, "project").unwrap()]
+                )
+                .unwrap(),
+                1
+            );
+        } else {
+            s.db.execute("UPDATE chat_sessions SET session=?", [opaque()])
+                .unwrap();
+        }
+        s.secretary(&json!({"action":"recover_turns","recovery":true}))
+            .unwrap();
+        assert_eq!(page(&mut s), json!([]));
+        assert!(ack(&mut s, &id, "read").is_err());
+        assert_eq!(
+            count(
+                &s,
+                "SELECT count(*) FROM assignment_outbox WHERE receipt->>'read_ms' IS NOT NULL"
+            ),
+            0
+        );
+    }
+}
+
+#[test]
 fn assignment_origin_inbox_publication_is_atomic_and_an_old_click_never_reads_rework() {
     let (mut s, _, work) = setup();
     let secret = opaque();
