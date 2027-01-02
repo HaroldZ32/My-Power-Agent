@@ -128,7 +128,7 @@ fn validate(
     run: &str,
     o: &Order,
     reply: &Value,
-) -> Result<()> {
+) -> Result<Option<Value>> {
     if !matches!(
         reply["action"].as_str(),
         Some(
@@ -163,7 +163,10 @@ fn validate(
     db.execute_batch("SAVEPOINT interactive_preview")?;
     let checked = preview
         .complete(db, p, &o.owner, &o.id, Completion::Preflight(run), reply)
-        .and_then(|()| knowledge::capture(db, p, &mut preview.orders[idx], run, reply));
+        .and_then(|input| {
+            knowledge::capture(db, p, &mut preview.orders[idx], run, reply)?;
+            Ok(input)
+        });
     db.execute_batch("ROLLBACK TO interactive_preview; RELEASE interactive_preview")?;
     checked
 }
@@ -346,13 +349,20 @@ pub(super) fn handle(
         if p.snapshot_id.is_some() && !observed["seal"].is_string() {
             return invalid("missing_workspace_preview");
         }
-        validate(&tx, &p, &b, run, o, &reply)?;
-        let review = sha256_hex(&json!([run, id, o.version, reply, observed]).to_string());
+        let input = validate(&tx, &p, &b, run, o, &reply)?;
+        let review = if let Some(binding) = &input {
+            receipt["revision_input"] = binding.clone();
+            sha256_hex(&json!([run, id, o.version, reply, observed, binding]).to_string())
+        } else {
+            sha256_hex(&json!([run, id, o.version, reply, observed]).to_string())
+        };
         if action == "preview" {
-            return Ok(ControlOutcome::plain(
-                json!({"status":"preflight","review_id":review,
-                "order_id":id,"order_version":o.version,"changed":observed["changed"]}),
-            ));
+            let mut out = json!({"status":"preflight","review_id":review,
+                "order_id":id,"order_version":o.version,"changed":observed["changed"]});
+            if let Some(binding) = input {
+                out["revision_input"] = binding;
+            }
+            return Ok(ControlOutcome::plain(out));
         }
         if r["review_id"] != review {
             return conflict("work_preview_changed");

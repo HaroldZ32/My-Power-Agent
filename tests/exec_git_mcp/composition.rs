@@ -445,3 +445,144 @@ fn snapshot_leader_previews_integration_before_the_review_run_is_captured() {
         }
     }
 }
+
+#[test]
+fn returned_single_author_snapshot_is_a_versioned_revision_input() {
+    let script = r#"    case=CASE
+    path=Path("src/data")
+    if job["scope"]=="read-review":
+        assert not snap["write_paths"]
+        return dict(action="submit",evidence="checked")
+    if job.get("integration_check"):
+        assert path.read_text()=="v1"
+        return dict(action="submit",passed=True,evidence="proof")
+    if not info["is_leader"]:
+        if job["scope"]=="v1": path.write_text("v1")
+        else:
+            if job.get("depends_on"):
+                assert path.read_text()=="v1" and snap["dependencies"][0]["snapshot_id"]==snap["input"]
+            else: assert path.read_text()=="old"
+            path.write_text("v2")
+        return dict(action="submit",evidence="proof")
+    items=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+    if not items:return wait(create("v1",write_paths=["src/data"]))
+    if not job.get("feedback"):
+        reviews=[dict(action="accept",id=o["id"],note="ok") for o in items if o["state"]=="SUBMITTED"]
+        if case=="review" and len(items)==1:
+            return wait(*reviews,create("read-review",work_kind="read_only"))
+        if not job.get("integration"):
+            return dict(wait(*reviews),integrate=dict(orders=[items[0]["id"]],verifier="63",checks="v1"))
+        if case=="notify":
+            check=job["integration"]["check_id"]
+            assert snap["reviews"][check]["state"]=="SUBMITTED"
+            # The local user accepts the check on this invocation. Inspect
+            # the exact current version after that notification.
+            for _ in range(128):
+                queue=call("project_plan",action="queue")["orders"]
+                current=next(o for o in queue if o["id"]==check)
+                if current["state"]=="ACCEPTED":break
+            assert current["state"]=="ACCEPTED",current
+            proof=call("project_candidate",action="evidence",order_id=check,version=current["version"])
+            return dict(action="submit",review_refs={check:proof["review_ref"]},integration_id=job["integration"]["id"],evidence="v1")
+        return dict(action="submit",actions=reviews,integration_id=job["integration"]["id"],evidence="v1")
+    if len(items)>2+(case=="review"):return dict(action="wait",note="done",options=[])
+    source=snap.get("revision_input")
+    child=create("v2",write_paths=["src/data"])
+    for change in (dict(depends_on=[]),dict(owner="63"),dict(write_paths=["src/deleted"])):
+        preview=call("project_work",action="preview",result=wait(dict(child,**change)))
+        assert preview["status"]=="preflight" and "revision_input" not in preview, preview
+    result=wait(child)
+    preview=call("project_work",action="preview",result=result)
+    assert preview["status"]=="preflight" and preview.get("revision_input")==source,preview
+    confirmations=[call("project_work",action="confirm",result=result,review_id=preview["review_id"],request_id="v2") for _ in range(2)]
+    assert confirmations[0]==confirmations[1] and confirmations[0].get("revision_input")==source, confirmations
+    return dict(action="wait",note="unconfirmed")"#;
+    for changed in [
+        "none",
+        "notify",
+        "review",
+        "instance",
+        "version",
+        "submission",
+    ] {
+        let p = TestProject::new();
+        p.assignment(&script.replace("CASE", &json!(changed).to_string()));
+        let _daemon = p.start();
+        begin(&p);
+        if changed == "notify" {
+            let active = p.until(|b| {
+                failed(b)
+                    || (b["orders"][0]["state"] == "RUNNING"
+                        && b["orders"][2]["state"] == "SUBMITTED")
+            });
+            assert_eq!(
+                active["orders"][0]["integration"]["check_id"], active["orders"][2]["id"],
+                "{active}"
+            );
+            p.write(json!({"action":"accept","id":active["orders"][2]["id"],"note":agent_channel::store::mint_random_hex(12).unwrap()}));
+        }
+        let board = p.until(|b| b["orders"][0]["state"] == "SUBMITTED" || failed(b));
+        let root = &board["orders"][0];
+        let old = &board["orders"][1];
+        assert_eq!(root["state"], "SUBMITTED", "{board}");
+        let db = p.db();
+        if changed == "notify" {
+            let job = p.work(json!({"action":"snapshot.run","run":root["delivery_run"]}));
+            assert_eq!(
+                root["version"],
+                job["claim"]["order_version"].as_u64().unwrap() + 2
+            );
+        }
+        if changed == "review" {
+            assert_eq!(board["orders"][2]["state"], "ACCEPTED");
+            assert!(board["orders"][2]["integration_check"].is_null());
+        }
+        // Alter only the isolated historic proof to simulate a foreign run
+        // or an out-of-date selection. Neither case authorizes inheritance.
+        if changed == "instance" {
+            assert_eq!(db.execute("UPDATE run_environments SET claim=json_set(claim,'$.instance','other') WHERE run=?",[old["delivery_run"].as_str().unwrap()]).unwrap(),1);
+        } else if changed == "submission" {
+            assert_eq!(db.execute("UPDATE work_captures SET final=json_set(final,'$.order_version',987) WHERE run=?", [root["delivery_run"].as_str().unwrap()]).unwrap(),1);
+        } else if changed == "version" {
+            assert_eq!(db.execute("UPDATE snapshot_compositions SET plan=json_set(plan,'$.members[0].version',987) WHERE id=?", [root["integration"]["id"].as_str().unwrap()]).unwrap(),1);
+        }
+        p.write(json!({"action":"rework","id":root["id"],"note":agent_channel::store::mint_random_hex(12).unwrap()}));
+        let index = board["orders"].as_array().unwrap().len();
+        let next = p.until(|b| failed(b) || b["orders"][index]["state"] == "SUBMITTED");
+        let child = &next["orders"][index];
+        assert_eq!(child["state"], "SUBMITTED", "{next}");
+        assert_eq!(next["orders"][1]["snapshot_id"], old["snapshot_id"]);
+        assert_eq!(next["orders"][1]["version"], old["version"]);
+        let run = p.work(json!({"action":"snapshot.run","run":child["delivery_run"]}));
+        let raw: String = db
+            .query_row(
+                "SELECT receipt FROM work_interactions WHERE request_id='v2' AND kind='confirm'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let receipt: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(receipt["status"], "completed");
+        assert_eq!(
+            receipt["revision_input"],
+            receipt["outcome"]["revision_input"]
+        );
+        if matches!(changed, "none" | "notify" | "review") {
+            assert_eq!(child["depends_on"], json!([old["id"]]));
+            assert_eq!(run["claim"]["input"], old["snapshot_id"]);
+            assert_eq!(receipt["revision_input"]["order_id"], old["id"]);
+            assert_eq!(receipt["revision_input"]["version"], old["version"]);
+        } else {
+            assert_eq!(child["depends_on"], json!([]));
+            assert_eq!(run["claim"]["input"], run["claim"]["baseline"]);
+            assert!(receipt.get("revision_input").is_none());
+        }
+    }
+    fn failed(board: &Value) -> bool {
+        board["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["state"] == "FAILED")
+    }
+}

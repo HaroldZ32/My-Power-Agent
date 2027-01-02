@@ -659,7 +659,7 @@ impl ControlPlaneHandle {
 // structured feedback on that order distinguishes it from a first delivery.
 fn rework_guidance(order: &Value) -> &'static str {
     if order["parent"].is_null() && order["feedback"].as_array().is_some_and(|f| !f.is_empty()) {
-        " Rework stays under this root. Read its latest feedback and check existing children. Accepted children are closed historical results. Within current permissions and user constraints, delegate changed work through fresh children of this root when needed. Check the new candidate independently as required. Preserve explicit limits on delegation and ask only about genuine unresolved decisions."
+        " Rework stays under this root. Read its latest feedback and check existing children. Accepted children are closed historical results. Use depends_on to give changed work its original accepted implementation inputs. A single create in a wait with the same author and exact write_paths can inherit snapshot.revision_input when dependencies are omitted. Check the preview. An explicit empty depends_on starts from the baseline. Within current permissions and user constraints, delegate changed work through fresh children of this root when needed. Check the new candidate independently as required. Preserve explicit limits on delegation and ask only about genuine unresolved decisions."
     } else {
         ""
     }
