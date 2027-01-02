@@ -621,7 +621,7 @@ impl App {
                     return Ok(());
                 }
                 // Buffered keys and paste still belong to the composer.
-                self.sync_personal_panel(event::poll(Duration::ZERO).unwrap_or(true));
+                self.sync_personal_panel(terminal_input_pending().unwrap_or(true));
                 if self.editing() {
                     if let Some(req) = self.personal_seen() {
                         let client = AdminClient::connect_unix(socket()?);
