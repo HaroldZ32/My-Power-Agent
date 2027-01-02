@@ -52,14 +52,19 @@ fn proof(scope: &str, id: &str, saved: &Value, link: &Value) -> String {
     sha256_hex(&json!([scope, id, saved, link]).to_string())
 }
 
+// Project pauses and temporary work holds leave an existing review intact.
+// Losing the appointment, identity or permission to write this step does not.
+fn authorized(b: &Board, o: &Order) -> bool {
+    b.enabled && o.owner_verified && b.leader(&o.owner) && b.dispatch.permits(o)
+}
+
 impl Input {
+    fn same_step(&self, b: &Board, o: &Order) -> bool {
+        authorized(b, o) && self.step == step(b, o)
+    }
+
     fn matches(&self, b: &Board, o: &Order) -> bool {
-        !self.retired
-            && b.enabled
-            && o.owner_verified
-            && b.leader(&o.owner)
-            && self.expires_ms > now_ms()
-            && self.step == step(b, o)
+        !self.retired && self.expires_ms > now_ms() && self.same_step(b, o)
     }
 
     fn current(&self, db: &Connection, scope: &str, order: &str) -> Result<bool> {
@@ -97,24 +102,26 @@ impl Input {
 }
 
 impl Board {
-    // A second edit can restore the original text or assignee. Retire the
-    // review on the first committed change, while keeping its release handle.
-    // Pauses and mechanical version bumps leave the reviewed step intact.
-    pub(in crate::store::work) fn retire_changed_inputs(&mut self) {
+    // A second edit can restore the original text, assignee or permissions.
+    // Retire on the first committed change, while keeping the release handle.
+    pub(in crate::store::work) fn retire_changed_inputs(&mut self) -> bool {
         if self.required_inputs.is_empty() {
-            return;
+            return false;
         }
+        let mut changed = false;
         for o in &self.orders {
             if self
                 .required_inputs
                 .get(&o.id)
-                .is_some_and(|i| !i.retired && i.step != step(self, o))
+                .is_some_and(|i| !i.retired && !i.same_step(self, o))
             {
                 if let Some(input) = self.required_inputs.get_mut(&o.id) {
                     input.retired = true;
+                    changed = true;
                 }
             }
         }
+        changed
     }
 
     pub(super) fn reviewed_binding(&self, o: &Order, id: &str) -> Result<bool> {
@@ -204,6 +211,40 @@ impl Board {
     }
 }
 
+// Settings can be changed twice without any intervening work request.
+// Persist a lost write grant in the transaction that changed the policy.
+pub(in crate::store::work) fn policy_changed(
+    db: &Connection,
+    before: &crate::secretary::Policy,
+    after: &crate::secretary::Policy,
+) -> Result<()> {
+    let projects = before
+        .snapshots
+        .keys()
+        .chain(after.snapshots.keys())
+        .collect::<BTreeSet<_>>();
+    for project in projects {
+        if before.snapshots.get(project).map(|g| &g.write_paths)
+            == after.snapshots.get(project).map(|g| &g.write_paths)
+            || !db
+                .prepare_cached(
+                    "SELECT 1 FROM work_boards WHERE project=?
+                     AND json_type(body,'$.required_inputs')='object'",
+                )?
+                .exists([project])?
+        {
+            continue;
+        }
+        let p = Store::query_project(db, project)?.ok_or_else(unavailable)?;
+        let mut b = Board::load(db, &p)?;
+        if b.retire_changed_inputs() {
+            b.version += 1;
+            b.save(db, project)?;
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::store::work) fn run_current(
     db: &Connection,
     project: &str,
@@ -229,7 +270,7 @@ fn review(
     let o = &b.orders[b.index(field(r, "order_id")?).map_err(hidden)?];
     if p.snapshot_id.is_some()
         || migration_pending(db, &p.name)?
-        || !b.enabled
+        || !authorized(b, o)
         || o.parent.is_some()
         || o.state != "READY"
         || o.run.is_some()
@@ -238,7 +279,6 @@ fn review(
         || o.verifying.is_some()
         || o.git_check.is_some()
         || o.integration.is_some()
-        || !b.dispatch.permits(o)
     {
         return Err(unavailable());
     }
@@ -340,15 +380,17 @@ pub(in crate::store::work) fn request(
     if r["version"].as_u64() != Some(b.version) {
         return conflict("stale_work_version");
     }
-    // A meeting runs under its own cell IDs even when the root looks READY.
-    // Keep the same input until all its in-flight calls have settled.
+    // Meeting calls own cells even when an order looks READY. Match the
+    // goal and stored targets checked by Meeting::input_blocked.
     if db
-        .prepare(
-            "SELECT 1 FROM requirement_meetings m WHERE m.uid=? AND m.goal=? AND (
+        .prepare_cached(
+            "SELECT 1 FROM requirement_meetings m WHERE m.uid=?1 AND (
                 EXISTS(SELECT 1 FROM meeting_runs r
                     WHERE r.uid=m.uid AND r.meeting=m.id AND r.receipt IS NULL)
                 OR (m.phase NOT IN ('CLOSED','CANCELLED')
-                    AND json_array_length(m.body,'$.unconfirmed')>0))",
+                    AND json_array_length(m.body,'$.unconfirmed')>0))
+             AND (m.goal=?2 OR EXISTS(
+                SELECT 1 FROM json_each(m.body,'$.targets') t WHERE t.key=?2))",
         )?
         .exists(params![scope, order])?
     {

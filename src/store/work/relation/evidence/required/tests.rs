@@ -2,6 +2,7 @@
 use super::*;
 use crate::store::test_clock;
 use std::time::Duration;
+mod authority;
 mod meeting_inputs;
 mod snapshot_migration;
 
