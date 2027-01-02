@@ -1250,6 +1250,9 @@ impl App {
         };
         let hint = if self.modern() && footer.width < 40 {
             match dialog {
+                Dialog::Confirm(Op::AcceptText, _) => {
+                    tr("Y Accept E Note Esc", "Y 验收 E 写意见 Esc")
+                }
                 Dialog::Confirm(..) => tr("↑↓ Read  Y Yes  Esc No", "↑↓ 阅读 Y 确认 Esc 取消"),
                 Dialog::Pick(..) => tr("↑↓ Pick  Enter  Esc Back", "↑↓ 选择 Enter Esc 取消"),
                 Dialog::Action(..) | Dialog::Meeting(..) | Dialog::Targets(..) => {
@@ -1268,7 +1271,19 @@ impl App {
             hint
         };
         if let Dialog::Confirm(op, value) = dialog {
-            for label in [tr("Y Confirm", "Y 确认"), tr("Y Yes", "Y 确认")] {
+            if *op == Op::AcceptText {
+                self.pointer.button(
+                    footer,
+                    hint,
+                    tr("E Note", "E 写意见"),
+                    pointer::Target::ReviewNote(value.clone()),
+                );
+            }
+            for label in [
+                tr("Y Confirm", "Y 确认"),
+                tr("Y Yes", "Y 确认"),
+                tr("Y Accept", "Y 验收"),
+            ] {
                 self.pointer.button(
                     footer,
                     hint,

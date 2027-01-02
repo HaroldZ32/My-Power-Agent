@@ -41,7 +41,7 @@ impl App {
 
     pub(super) fn reviewed_text_request(&self, displayed: &str) -> Result<Value> {
         self.text_request()
-            .filter(|req| req.to_string() == displayed)
+            .filter(|req| serde_json::from_str::<Value>(displayed).as_ref().ok() == Some(req))
             .ok_or_else(|| {
                 tr(
                     "Submission changed. Review it again.",

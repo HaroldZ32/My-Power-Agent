@@ -668,6 +668,55 @@ fn submitted_goal() -> App {
 }
 
 #[test]
+fn text_acceptance_footer_clicks_use_the_visible_dialog() {
+    use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    for (width, note) in [(88u16, false), (88, true), (48, false), (48, true)] {
+        let mut app = room();
+        app.pointer.enabled = true;
+        app.data["board"]["project"] = json!("demo");
+        app.data["board"]["status"] = json!("active");
+        app.data["board"]["orders"] = json!([{
+            "id":"WO-text","state":"SUBMITTED","owner":"41","owner_verified":true,
+            "version":5,"result":mint_random_hex(8).unwrap(),"outcome":mint_random_hex(8).unwrap(),
+            "text_acceptance":{"order_id":"WO-text","order_version":5,"review_id":mint_random_hex(16).unwrap()}
+        }]);
+        app.switch(Tab::Tasks);
+        app.selected = app.rows.iter().position(|r| r.id == "WO-text").unwrap();
+        key(&mut app, Enter);
+        key(&mut app, Enter);
+        let mut term = Terminal::new(TestBackend::new(width, 28)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let cells = &term.backend().buffer().content;
+        let yes = cells.iter().rposition(|c| c.symbol() == "Y").unwrap();
+        let pos = if note {
+            yes + cells[yes..].iter().position(|c| c.symbol() == "E").unwrap()
+        } else {
+            yes
+        };
+        let event = |kind| MouseEvent {
+            kind,
+            column: pos as u16 % width,
+            row: pos as u16 / width,
+            modifiers: KeyModifiers::empty(),
+        };
+        assert!(app
+            .mouse(event(MouseEventKind::Down(MouseButton::Left)))
+            .is_none());
+        let clicked = app.mouse(event(MouseEventKind::Up(MouseButton::Left)));
+        if note {
+            assert!(clicked.is_none());
+            assert!(matches!(app.dialog, Some(Dialog::Write(Op::Accept, _))));
+        } else {
+            let Some((Op::AcceptText, shown)) = clicked else {
+                panic!("confirmation missing at {width}")
+            };
+            assert_eq!(app.reviewed_text_request(&shown).unwrap()["id"], "WO-text");
+            assert!(app.reviewed_text_request("null").is_err());
+        }
+    }
+}
+
+#[test]
 fn text_acceptance_requires_a_fresh_explicit_confirmation_and_checks_the_receipt() {
     for tab in [Tab::Conversation, Tab::Tasks] {
         let mut app = room();
