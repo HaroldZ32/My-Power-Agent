@@ -114,7 +114,7 @@ fn retry_delay(db: &Connection, now: i64) -> Result<Option<i64>> {
     Ok(Some(at.saturating_sub(now)))
 }
 
-pub(super) fn checkpoint(db: &Connection, run: &str, text: &str) -> Result<()> {
+pub(super) fn assistant_checkpoint(db: &Connection, run: &str, text: &str) -> Result<()> {
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() {
         return invalid("missing_work_checkpoint");
@@ -122,7 +122,7 @@ pub(super) fn checkpoint(db: &Connection, run: &str, text: &str) -> Result<()> {
     dispatch::observe(
         db,
         run,
-        Observation::Progress(&format!("work:{}", sha256_hex(&normalized))),
+        Observation::Progress(&format!("assistant:{}", sha256_hex(&normalized))),
     )
 }
 
@@ -180,6 +180,16 @@ pub(super) fn observe(db: &Connection, run: &str, signal: AttemptUpdate) -> Resu
                     params![run,threshold,crate::secretary::STALL_AFTER.as_millis() as i64], |r|r.get(0))?;
             }
             dispatch::observe(&tx, run, Observation::Heartbeat)?;
+            if command {
+                // A command can exit before the next observation. Keep its
+                // sample even if no host metadata is available.
+                tx.execute(
+                    "INSERT INTO run_command_activity(run,observed_ms)
+                     SELECT run,heartbeat_ms FROM order_attempts WHERE run=?1
+                     ON CONFLICT(run) DO UPDATE SET observed_ms=excluded.observed_ms",
+                    [run],
+                )?;
+            }
             tx.execute("UPDATE order_attempts SET waiting_for=CASE WHEN ? THEN 'active_command' END
                 WHERE run=? AND (waiting_for IS NULL OR waiting_for='active_command')",params![command,run])?;
             response = tx

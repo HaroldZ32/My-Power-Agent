@@ -21,7 +21,7 @@ class Recoverable(RunTools):
             saved = payload(latest)
             assert saved["request_id"] == api.inject and saved["status"] == "recorded"
             api.posts += 1
-            assert api.posts < 48
+            assert api.posts < api.post_limit
             api.outage = saved, time.monotonic()
             api.inject = None
             body = b'{"error":{"message":"Service temporarily unavailable","type":"server_error"}}'
@@ -64,7 +64,7 @@ def configure(lab, api, attempt):
             reply = steps.send(None if len(turns) == 1 else payload(turns[-1]))
         except (IndexError, TypeError, OSError) as exc:
             raise AssertionError(type(exc).__name__) from None
-        if reply["action"] == "wait":
+        if isinstance(reply, tuple) or reply["action"] == "wait":
             return reply
         return "project_work", reply
 
@@ -72,8 +72,8 @@ def configure(lab, api, attempt):
 
 
 def sequence(lab, api, attempt):
-    # 26 fresh checkpoints, 3*(503 + replay + conflict + ticket), 6 finish
-    # steps, whoami and one terminal response = 46 provider POSTs (<48).
+    # 26 immutable reads and receipts, 3*(503 + replay + conflict + ticket),
+    # 6 finish steps, whoami and one terminal response = 72 provider POSTs.
     # Space checkpoints past the 120 s probe but inside the 300 s stall.
     long = api.duration > 3600
     times = [*range(0, 3600, 150), 3605, 3660] if long else [0, 1, 2, 3]
@@ -82,6 +82,8 @@ def sequence(lab, api, attempt):
     run = group = None
     for n, due in enumerate(times):
         assert not api.stop.wait(max(0, started + due - time.monotonic()))
+        sampled = yield "project_candidate", dict(action="file",path=f"sample-{n}.txt")
+        assert f"verified-sample-{n}." in str(sampled)
         progress = dict(action="progress", request_id=f"batch-{n}", text=f"batch-{n}")
         if due in boundaries:
             api.inject = progress["request_id"]
@@ -136,7 +138,7 @@ def sequence(lab, api, attempt):
 def verify(lab, api, run, root, notices):
     assert len(api.recoveries) == 3 and api.received.is_set() and notices == 1
     assert api.acknowledged == (26 if api.duration > 3600 else 4)
-    assert api.posts == api.acknowledged + 20
+    assert api.posts == 2 * api.acknowledged + 20
     assert api.sealed["run"] == run and api.sealed["order_id"] == root
     receipt = lab.work(action="run.receipt", ticket=api.sealed["ticket"])
     for key in ("ticket", "run", "order_id", "request_id", "created_ms"):

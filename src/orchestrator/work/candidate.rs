@@ -169,7 +169,7 @@ async fn render(
     job: &Value,
     view: &Value,
     r: &Value,
-) -> Result<Value, String> {
+) -> Result<(Value, Option<String>), String> {
     let page = Page::parse(r)?;
     let side = match r.get("side") {
         None => "candidate",
@@ -187,12 +187,13 @@ async fn render(
     };
     let action = r["action"].as_str().ok_or("invalid_candidate_action")?;
     if action == "evidence" && path.is_none() {
-        return Ok(json!({}));
+        return Ok((json!({}), None));
     }
     if action == "diff" && side != "candidate" {
         return Err("invalid_candidate_side".into());
     }
     let source = Index::open(cp, job, &view[side]).await?;
+    let mut checkpoint = None;
     let mut result = match action {
         "tree" => {
             let paths: Vec<_> = source
@@ -218,7 +219,13 @@ async fn render(
             let name = path
                 .filter(|s| source.files.contains_key(*s))
                 .ok_or("candidate_file_not_found")?;
-            lines::file(&source.read(name).await?, page)?
+            let data = lines::file(&source.read(name).await?, page)?;
+            // The opened immutable blob identifies the work. A new page,
+            // path alias or review timestamp cannot renew it a second time.
+            if data["items"].as_array().is_some_and(|v| !v.is_empty()) {
+                checkpoint = Some(format!("candidate:{}", source.files[name].1));
+            }
+            data
         }
         "diff" => {
             let base = Index::open(cp, job, &view["baseline"]).await?;
@@ -258,11 +265,31 @@ async fn render(
     };
     result["side"] = json!(side);
     result["path"] = json!(path);
-    Ok(result)
+    Ok((result, checkpoint))
 }
 
 impl ControlPlaneHandle {
     pub(super) async fn inspect_candidate(&self, job: &Value, r: &Value) -> Result<Value, String> {
+        // Reader authorization and revalidation may both inspect a file.
+        // Only a completed authorized answer advances that parent attempt.
+        Ok(self.open_candidate(job, r).await?.0)
+    }
+
+    pub(super) async fn read_candidate(&self, job: &Value, r: &Value) -> Result<Value, String> {
+        let (result, checkpoint) = self.open_candidate(job, r).await?;
+        if let Some(key) = checkpoint {
+            let run = job["run"].as_str().ok_or("missing_run")?;
+            self.observe_attempt(run, super::AttemptUpdate::Evidence(key))
+                .await?;
+        }
+        Ok(result)
+    }
+
+    async fn open_candidate(
+        &self,
+        job: &Value,
+        r: &Value,
+    ) -> Result<(Value, Option<String>), String> {
         if r.as_object().is_none_or(|m| {
             m.keys().any(|k| {
                 !matches!(
@@ -303,13 +330,13 @@ impl ControlPlaneHandle {
         if r.get("version").is_some_and(|v| v != &view["version"]) {
             return Err("stale_child_review".into());
         }
-        let data = render(self, job, &view, r).await?;
+        let (data, checkpoint) = render(self, job, &view, r).await?;
         let mut result = self
             .work(inspect(Some(view)))
             .await
             .map_err(|e| e.code().to_owned())?;
         result["data"] = data;
-        Ok(result)
+        Ok((result, checkpoint))
     }
 }
 

@@ -495,7 +495,11 @@ def verify_family(lab, root, history, baseline, endurance, elapsed):
     longest = max(b - a for a, b in zip([begin, *checkpoints], [*checkpoints, end]))
     assert not endurance or (seconds > 3600 and elapsed > 3600 and longest <= 110_000), (seconds, longest)
     counts = {key: api.posts for key, api in lab.apis.items()}
-    assert all(n < 64 for n in counts.values()) and not any(api.error for api in lab.apis.values())
+    # Each normal Run has whoami, two read/report pairs, preview, confirm
+    # and a final response. The Leader reads one more batch and seven child
+    # reviews. One author Run deliberately exits before preview and confirm.
+    assert counts == {"lead": 9 * 8 + 2 + 7, "author": 8 * 8 - 2}, counts
+    assert not any(api.error for api in lab.apis.values())
     print("V12", json.dumps(dict(mode="endurance" if endurance else "history-only",
           root=root, started_ms=begin, ended_ms=end, sql_seconds=seconds, monotonic_seconds=elapsed,
           history=len(archived), runs=len(rows), accepted=len(children), reworks=1, retries=1,
@@ -534,21 +538,22 @@ def historical(endurance):
                 return "project_work", dict(action="preview", result=result)
 
             review = not worker and child and child["state"] == "SUBMITTED"
-            if len(turns) == 1:
-                if worker:
-                    return "project_candidate", dict(action="file", path="README.md")
-                if review:
-                    return "project_candidate", dict(action="evidence", order_id=child["id"])
-            if worker:
-                assert "Isolated a" in str(turns[1])
+            if len(turns) == 1 and review:
+                return "project_candidate", dict(action="evidence", order_id=child["id"])
             if review:
                 assert child["result"] in str(turns[1])
-            n = len(turns) - (1 if worker or review else 0)
-            if n > 1:
+            step = len(turns) - int(bool(review))
+            n = (step + 1) // 2
+            if step > 1 and step % 2:
                 assert "recorded" in str(turns[-1])
             # 17 runs x 2 checkpoints plus the initial Leader's extra phase
             # gives 3675 real seconds. No changes to the product clock.
             if n <= (3 if child is None else 2):
+                path, observed = [("README.md","Isolated a"), ("answer.py","value = 0"),
+                                  ("check.py","import answer")][n-1]
+                if step % 2:
+                    return "project_candidate", dict(action="file",path=path)
+                assert observed in str(turns[-1])
                 if endurance and stop.wait(105):
                     raise AssertionError("V12 cancelled")
                 if worker:
@@ -591,7 +596,7 @@ def historical(endurance):
         # Each Run authenticates, inspects, records progress and seals a
         # preview. Keep the default limit for all other fixtures.
         for api in lab.apis.values():
-            api.post_limit = 64  # at most nine Runs, seven requests per Run
+            api.post_limit = 96  # up to nine Runs with verified file reads
         stack.callback(stop.set)
         project(lab, "a", [LEAD, AUTHOR])
         history, baseline = archive(lab)
