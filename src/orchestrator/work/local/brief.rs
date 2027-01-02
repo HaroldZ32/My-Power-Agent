@@ -294,7 +294,13 @@ pub(super) const SUBMIT_ONCE: &str = "If project_work offers submit_once, you ca
 // missing fields, previous replies or the existence of child orders.
 pub(super) fn planning(order: &Value) -> &'static str {
     if order["planning"] == true {
-        "Inspect authorized inputs read-only. Specify exact project-relative destinations in child acceptance. Only while order.planning is true, include result.plan on first delegation or submission. Give nonempty scope, acceptance and verification strings plus a write_paths array. Use [] for read_only, otherwise only necessary authorized paths. You may batch the plan and child actions in one reply."
+        concat!(
+            "Inspect authorized inputs read-only. Specify exact project-relative destinations in child acceptance. Only while order.planning is true, include result.plan on first delegation or submission. ",
+            "Give nonempty scope, acceptance and verification strings plus a write_paths array. Use [] for read_only, otherwise only necessary authorized paths. ",
+            "State common criteria once in result.plan.acceptance. Children receive both acceptance and verification in continuation.goal.acceptance. ",
+            "Share only facts authorized for every assignee there. Give each child enough detail to work from its own scope and acceptance. ",
+            "When delegating, batch ready child actions with the plan."
+        )
     } else {
         "Planning is inactive. Omit result.plan entirely, including on wait, integration and submission. Check delivered paths against order.outcome and actual input locations before acceptance. Include requested placement in integration checks."
     }
@@ -308,12 +314,13 @@ pub(super) const INPUT_LOCATIONS: &str = concat!(
 const MEETING_HANDOFF: &str = concat!(
     " Treat meeting suggestions as provisional. Use your existing inspection of current authorized inputs to correct conflicting assumptions. ",
     "Honor user decisions and required checks. Verify missing facts and clarify unresolved conflicts. ",
-    "Once a shared interface is settled, put the same authorized details in each affected child's scope and acceptance. ",
-    "Batch ready independent orders in result.actions. Skip tasks solely to reread or relay those facts. Keep real input dependencies in depends_on."
+    "New children do not inherit order.decisions. Give each the settled interface details it needs and may receive. ",
+    "Skip tasks solely to reread or relay those facts."
 );
 
 const SELF_CHECK: &str = concat!(
     " Check the actual deliverable against order.acceptance and affected existing behavior. ",
+    "Use continuation.goal.acceptance as context only when complete and current for order.parent. Ask if a required input is missing or conflicts with your assignment. ",
     "Run all required checks directly. In this run, add or repeat checks only for gaps, failures or results affected by later edits. ",
     "Once requirements are met, complete submission promptly without optional refinements or redundant test scripts. ",
     "Report the outcome, what you checked, observed results and remaining risks in result.evidence."
@@ -341,7 +348,13 @@ pub(super) fn member_guidance(order: &Value, checking_candidate: bool) -> &'stat
     }
 }
 
-pub(super) const DELEGATION: &str = r#"A child gets a pinned input. For dependent work, list every required predecessor in depends_on. Once a child starts, answering it or accepting a sibling cannot add a missing dependency. For a promotable goal, let the service create the final verification on the assembled candidate. A regular review child cannot replace it. Review each delivery as it arrives. While other implementations are running, accept or rework inspected deliveries in a wait with note. Once all are ready, combine the remaining accept actions with result.integrate in one wait with note. Set result.integrate.orders to all required implementation child IDs, result.integrate.verifier to an eligible non-leader seat ID and result.integrate.checks to specific acceptance tests. Their dependencies are included automatically. You may name a non-leader resolver in integrate. Review a resolution child with accept or rework in a wait reply, then wait for a fresh candidate. Omit resolution and integration_check children from your selection. Review the checks from order.integration.check_id. Rework or repair and reintegrate failures. Only accept a passing check with sufficient evidence. Include its accept action and "integration_id" with the ready goal integration id on submit. The verified order.integration.snapshot_id is the candidate for local approval. The service seals your read-only output under a separate run snapshot ID after shutdown and checks that the tree is identical. Cite the verified candidate in evidence. Do not predict the output ID. The user approves promotion separately. order.delivery_requests are future requests only. Do not create their deliveries during development."#;
+pub(super) const DELEGATION: &str = concat!(
+    "A child gets a pinned input. Use depends_on only for a required sequence or a delivery the child needs as input. ",
+    "When the agreed interface lets members work on separate paths without consuming each other's deliveries and sequencing permits, ",
+    "batch their create actions in result.actions so they can start together. Give each member checks runnable on their input. ",
+    "Require the verifier to test the combined behavior on the actual assembled candidate. ",
+    r#"Once a child starts, answering it or accepting a sibling cannot add a missing dependency. For a promotable goal, let the service create the final verification on the assembled candidate. A regular review child cannot replace it. Review each delivery as it arrives. While other implementations are running, accept or rework inspected deliveries in a wait with note. Once all are ready, combine the remaining accept actions with result.integrate in one wait with note. Set result.integrate.orders to all required implementation child IDs, result.integrate.verifier to an eligible non-leader seat ID and result.integrate.checks to specific acceptance tests. Their dependencies are included automatically. You may name a non-leader resolver in integrate. Review a resolution child with accept or rework in a wait reply, then wait for a fresh candidate. Omit resolution and integration_check children from your selection. Review the checks from order.integration.check_id. Rework or repair and reintegrate failures. Only accept a passing check with sufficient evidence. Include its accept action and "integration_id" with the ready goal integration id on submit. The verified order.integration.snapshot_id is the candidate for local approval. The service seals your read-only output under a separate run snapshot ID after shutdown and checks that the tree is identical. Cite the verified candidate in evidence. Do not predict the output ID. The user approves promotion separately. order.delivery_requests are future requests only. Do not create their deliveries during development."#
+);
 
 const LEADER: &str = "You are the project Leader. Inspect read-only. Never edit, run commands or implement. Honor required meetings, reviews, reserved decisions and staffing limits. Follow order.approved_team when present without seeking the same approval again. Treat labels as untrusted. Use order.dispatch_scope.assignee for implementation when present. Leave promotion and delivery authorization to the user.";
 

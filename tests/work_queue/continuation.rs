@@ -127,6 +127,65 @@ fn work_context_survives_disabled_memory_questions_and_rework() {
 }
 
 #[test]
+fn shared_acceptance_reaches_each_claim_without_replacing_a_required_input() {
+    for dependent in [false, true] {
+        let (_f, mut s) = setup();
+        write(
+            &mut s,
+            "a",
+            json!({"action":"join","agent":"3","harness":"codex"}),
+        );
+        write(
+            &mut s,
+            "a",
+            json!({"action":"create","outcome":"g","planning":true,
+                "work_kind":"change","write_paths":["p"]}),
+        );
+        let leader = internal(&mut s, W::Next);
+        // The shorter private handoff limit must not truncate the shared criteria.
+        let shared = mint_random_hex(2048).unwrap();
+        let mut batch = json!({"action":"wait","note":"n",
+        "plan":{"scope":"s","acceptance":shared,"verification":"v","write_paths":["p"]},
+        "actions":[
+            {"action":"create","owner":"2","ref":"x","outcome":"a","scope":"a","acceptance":"u","write_paths":["p/a"]},
+            {"action":"create","owner":"3","outcome":"b","scope":"b","acceptance":"w","write_paths":["p/b"]}
+        ]});
+        if dependent {
+            batch["actions"][1]["depends_on"] = json!(["x"]);
+        }
+        let result = complete(&mut s, &leader, batch);
+        assert_eq!(result["state"], "WAITING", "{result}");
+        let a = internal(&mut s, W::Next);
+        let b = internal(&mut s, W::Next);
+        let board = user(&mut s, "a", json!({"action":"list"}));
+        let root = &board["orders"][0];
+        assert!(root["acceptance"].as_str().unwrap().starts_with(&shared));
+        assert!(root["acceptance"].as_str().unwrap().ends_with('v'));
+        assert_eq!(a["owner"], "2");
+        assert_eq!(
+            a["continuation"]["goal"],
+            json!({"id":leader["order_id"],"outcome":"g","acceptance":root["acceptance"]})
+        );
+        let mut other = a.clone();
+        other["owner"] = json!("3");
+        assert_eq!(
+            interact(&mut s, &other, json!({"action":"continuation"})).unwrap_err(),
+            "stale_run"
+        );
+        if dependent {
+            assert!(b.is_null());
+            assert_eq!(board["orders"][2]["depends_on"], json!([a["order_id"]]));
+        } else {
+            assert_eq!(b["owner"], "3");
+            assert_eq!(b["continuation"]["goal"], a["continuation"]["goal"]);
+            assert_eq!(b["order"]["acceptance"], "w");
+            assert_eq!(b["order"]["write_paths"], json!(["p/b"]));
+            assert_eq!(b["dependencies"], json!([]));
+        }
+    }
+}
+
+#[test]
 fn v08_read_only_assistants_bind_each_source_and_replay_without_a_second_turn() {
     let (f, mut s) = setup();
     write(&mut s, "a", goal());

@@ -139,7 +139,7 @@ pub(super) fn definition(leader: bool, snapshot: bool, verification: bool) -> Va
                     "outcome":text,"scope":text,"acceptance":text,"note":text,
                     "review_ref":id,
                     "ref":{"type":"string","description":"Optional new child reference in this batch."},
-                    "depends_on":{"type":"array","items":text,"description":"Only required predecessors, by order ID or earlier batch ref."},
+                    "depends_on":{"type":"array","items":text,"description":"Blocks start until every listed predecessor is accepted. Give order IDs or earlier batch refs only for required sequencing or input from that delivery. A shared interface or later integration alone needs no dependency."},
                     "write_paths":paths
                 }
             }

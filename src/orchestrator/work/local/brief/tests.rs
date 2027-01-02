@@ -408,6 +408,7 @@ fn snapshot_brief_requires_bound_checks_and_revisions() {
 fn planning_instructions_require_an_explicit_live_grant() {
     let active = planning(&claim()["order"]);
     assert!(active.contains("include result.plan"));
+    assert!(active.contains("result.plan.acceptance"));
     for field in [
         "project_candidate",
         "meeting.open",
@@ -420,6 +421,7 @@ fn planning_instructions_require_an_explicit_live_grant() {
     assert!(snapshot(&claim()).unwrap().contains(active));
     let inactive = planning(&json!({}));
     assert!(inactive.contains("Omit result.plan"));
+    assert!(!inactive.contains("result.plan.acceptance"));
     assert!(inactive.contains("order.outcome"));
     for mut job in [review(), submit()] {
         job["order"].as_object_mut().unwrap().remove("planning");
@@ -445,6 +447,7 @@ fn planning_instructions_require_an_explicit_live_grant() {
 #[test]
 fn member_checks_follow_the_current_assignment_across_briefings() {
     assert!(SELF_CHECK.contains("order.acceptance"));
+    assert!(SELF_CHECK.contains("continuation.goal.acceptance"));
     assert!(SELF_CHECK.contains("result.evidence"));
     for (field, value) in [
         ("feedback", json!([{"version":2}])),
@@ -526,6 +529,8 @@ fn parallel_review_keeps_full_guidance_for_all_inputs() {
     for term in [
         "depends_on",
         "pinned input",
+        "result.actions",
+        "assembled candidate",
         "result.integrate.orders",
         "result.integrate.verifier",
         "result.integrate.checks",
