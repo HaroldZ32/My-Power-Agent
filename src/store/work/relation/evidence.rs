@@ -137,6 +137,13 @@ pub(in crate::store::work) fn request(
     let action = field(r, "action")?;
     let mut args = vec!["action", "expected_instance", "version", "request_id"];
     match action {
+        "relation.adoption.status" => {
+            only(r, &["action", "expected_instance", "id"])?;
+            if migration_pending(db, &p.name)? {
+                return Err(unavailable());
+            }
+            return binding::status(db, scope, field(r, "id")?);
+        }
         "relation.adoption.check" => {
             only(
                 r,
@@ -231,6 +238,7 @@ fn publication_actions_do_not_authorize_a_seated_leader() {
         "relation.sources",
         "relation.adoption.preview",
         "relation.adoption.bind",
+        "relation.adoption.status",
         "relation.adoption.check",
         "relation.adoption.cancel",
         "relation.version.publish",

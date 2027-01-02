@@ -10,12 +10,14 @@ const DATA: u8 = 1;
 const SCOPE: u8 = 2;
 const ASSIGNMENT: u8 = 4;
 const ARRANGEMENT: u8 = 8;
+const ADOPTION: u8 = 16;
 
 pub struct HomeViews {
     instance: String,
     generation: u64,
     seq: u64,
     changed: Arc<AtomicU8>,
+    adoption_rows: Arc<std::sync::Mutex<BTreeSet<i64>>>,
 }
 
 impl Store {
@@ -28,16 +30,27 @@ impl Store {
             generation: 0,
             seq: 0,
             changed: Arc::default(),
+            adoption_rows: Arc::default(),
         };
         let changed = views.changed.clone();
+        let adoption_rows = views.adoption_rows.clone();
         self.db.update_hook(Some(
-            move |op: Action, schema: &str, table: &str, _: i64| {
+            move |op: Action, schema: &str, table: &str, row: i64| {
                 if schema != "main" {
                     return;
                 }
                 // A new chat session alone does not invalidate a first send.
                 // Replacement/revocation first deletes the old session.
                 let flag = match table {
+                    // Link deletion and knowledge retirement both invalidate
+                    // references in triggers. Don't query from a SQLite hook.
+                    "publication_adoptions" if op == Action::SQLITE_UPDATE => {
+                        adoption_rows
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(row);
+                        ADOPTION
+                    }
                     "arrangement_revisions" | "arrangement_members" => ARRANGEMENT,
                     "assignment_outbox"
                     | "assignment_plans"
@@ -82,6 +95,25 @@ impl Store {
 }
 
 impl HomeViews {
+    /// Resolve only changed rows on the serial writer after the transaction.
+    /// A rolled-back invalidation has no committed reason and cannot signal.
+    pub fn take_adoption_wakes(&self, store: &Store) -> Result<Vec<(String, String)>> {
+        if self.changed.load(Ordering::Relaxed) & ADOPTION == 0 {
+            return Ok(Vec::new());
+        }
+        self.changed.fetch_and(!ADOPTION, Ordering::Relaxed);
+        let rows =
+            std::mem::take(&mut *self.adoption_rows.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut changed = store.db.prepare(
+            "SELECT consumer,id FROM publication_adoptions
+             WHERE rowid IN (SELECT value FROM json_each(?)) AND invalid IS NOT NULL",
+        )?;
+        let ids = changed.query_map([json!(rows).to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn take_assignment_wake(&self) -> bool {
         self.changed.fetch_and(!ASSIGNMENT, Ordering::Relaxed) & ASSIGNMENT != 0
     }
@@ -135,7 +167,8 @@ impl HomeViews {
     /// A single authority change invalidates all contact-specific cursors
     /// belonging to this home, including cached summaries of other peers.
     pub fn finish(&mut self, document: Option<&mut Value>) -> Option<Value> {
-        let mut flags = self.changed.swap(0, Ordering::Relaxed) & !ASSIGNMENT;
+        let mut flags =
+            self.changed.fetch_and(ADOPTION, Ordering::Relaxed) & !(ASSIGNMENT | ADOPTION);
         // The local save is the sole proposal writer. Its document exists
         // only after commit. SQLite can also invoke the hook before rollback.
         if document.is_none() {

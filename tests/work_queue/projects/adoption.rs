@@ -1,4 +1,6 @@
 use super::*;
+#[path = "adoption/revocation.rs"]
+mod revocation;
 
 fn seed(s: &mut Store, title: &str) -> Value {
     write(
