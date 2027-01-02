@@ -459,7 +459,8 @@ pub(in crate::store::work) fn defer(b: &Board, root: &Order, p: &ProjectRecord) 
         && root.integration.as_ref().is_some_and(|g| {
             b.orders.iter().any(|o| {
                 o.id == g["check_id"]
-                    && (o.reconciliation.is_some()
+                    && (o.run.is_some()
+                        || o.reconciliation.is_some()
                         || (enabled()
                             && matches!(o.state.as_str(), "READY" | "RUNNING")
                             && b.dispatch.order(b, o)
@@ -481,9 +482,23 @@ pub(in crate::store::work) fn admit(
         i
     };
     if !pending(&b.orders[target]) {
-        if provisional_check(order) && resolution::superseded(b, order)? {
-            resolution::retire(b)?;
-            return Ok(false);
+        // A superseded check may still have had a live Run or an unknown
+        // receipt at detach. After recovery it need never be READY again.
+        // Revisit it when its root comes up, before exposing a new review.
+        let root = &b.orders[target];
+        if p.snapshot_id.is_some() && root.parent.is_none() {
+            for check in &b.orders {
+                if check.parent.as_ref() == Some(&root.id)
+                    && provisional_check(check)
+                    && check.run.is_none()
+                    && check.reconciliation.is_none()
+                    && !matches!(check.state.as_str(), "ACCEPTED" | "CANCELLED")
+                    && resolution::superseded(b, check)?
+                {
+                    resolution::retire(b)?;
+                    return Ok(false);
+                }
+            }
         }
         return Ok(true);
     }
@@ -542,19 +557,55 @@ pub(in crate::store::work) fn review(
     Ok(())
 }
 
+fn forget(db: &Connection, root: &Order) -> Result<()> {
+    if present(db)? {
+        db.execute("DELETE FROM temp.single_reviews WHERE target=?", [&root.id])?;
+    }
+    Ok(())
+}
+
+// Both preflight and Finish run in a rollback scope. Drop the speculative
+// base before *any* non-submitting action can create or rebase a child. A
+// check may be accepted only together with the actual source on submit.
+pub(in crate::store::work) fn discard_before_actions(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &mut Board,
+    i: usize,
+    reply: &Value,
+) -> Result<bool> {
+    let root = &b.orders[i];
+    if !pending(root) || reply["action"] == "submit" {
+        return Ok(false);
+    }
+    let check = &root.integration.as_ref().unwrap()["check_id"];
+    if check.is_string()
+        && reply["actions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|a| &a["id"] == check)
+    {
+        return conflict("stale_child_review");
+    }
+    let uid = knowledge::uid(db, &p.name)?;
+    detach(db, &uid, &mut b.orders[i])?;
+    resolution::retire(b)?;
+    forget(db, &b.orders[i])?;
+    Ok(true)
+}
+
 pub(in crate::store::work) fn settle(
     db: &Connection,
     p: &ProjectRecord,
     b: &mut Board,
     i: usize,
     reply: &Value,
+    discarded: bool,
 ) -> Result<()> {
     let root = &b.orders[i];
-    if !pending(root) {
-        return Ok(());
-    }
-    let uid = knowledge::uid(db, &p.name)?;
-    if reply["action"] == "submit" {
+    if pending(root) && reply["action"] == "submit" {
+        let uid = knowledge::uid(db, &p.name)?;
         let group = root.integration.as_ref().unwrap();
         let row = inspect(db, &uid, field(group, "id")?)?;
         let expected = &row["plan"]["members"][0];
@@ -571,9 +622,8 @@ pub(in crate::store::work) fn settle(
             v.remove(KIND);
         }
         b.orders[i].integration.as_mut().unwrap()["kind"] = json!("goal");
-    } else {
-        detach(db, &uid, &mut b.orders[i])?;
-        resolution::retire(b)?;
+        forget(db, &b.orders[i])?;
+    } else if discarded {
         // This hint is consumed once. A bare yield or a returned check
         // cannot leave the root waiting on a retired child forever.
         let root = &b.orders[i];
@@ -589,12 +639,6 @@ pub(in crate::store::work) fn settle(
         {
             b.orders[i].pending = true;
         }
-    }
-    if present(db)? {
-        db.execute(
-            "DELETE FROM temp.single_reviews WHERE target=?",
-            [&b.orders[i].id],
-        )?;
     }
     Ok(())
 }
@@ -665,13 +709,49 @@ fn single_review_discard_preserves_the_real_delivery_and_any_unknown_receipt() -
         if waiting {
             reply["options"] = json!([]);
         }
-        settle(db, &p, &mut b, 0, &reply)?;
+        let discarded = discard_before_actions(db, &p, &mut b, 0, &reply)?;
+        assert!(discarded);
+        settle(db, &p, &mut b, 0, &reply, discarded)?;
         b.apply(&p, "8381", &reply)?;
         assert_eq!(b.orders[0].state, if waiting { "WAITING" } else { "READY" });
         assert_eq!(b.orders[0].reportable_question().is_some(), waiting);
         assert_eq!(b.orders[1].state, "SUBMITTED");
         assert_eq!(b.orders[2].state, "CANCELLED");
     }
+    let mut pending_run = board.clone();
+    pending_run.orders[2].run = Some(mint_random_hex(16)?);
+    pending_run.orders[2].state = "RUNNING".into();
+    assert!(defer(&pending_run, &pending_run.orders[0], &p));
+
+    let mut reviewing = board.clone();
+    reviewing.orders[0].state = "RUNNING".into();
+    reviewing.orders[2].state = "SUBMITTED".into();
+    let accept = json!({"action":"accept","id":check,"note":"n","review_ref":mint_random_hex(16)?});
+    for actions in [
+        json!([accept]),
+        json!([{"action":"accept","id":reviewing.orders[1].id},accept]),
+    ] {
+        let r = json!({"action":"wait","id":root,"note":"n","actions":actions});
+        assert!(discard_before_actions(db, &p, &mut reviewing, 0, &r).is_err());
+        assert!(pending(&reviewing.orders[0]));
+        assert_eq!(reviewing.orders[2].state, "SUBMITTED");
+    }
+    let create = json!({"action":"create","parent":root,"owner":"8382",
+        "outcome":"x","scope":"s2","acceptance":"a"});
+    let replacement = json!({"action":"wait","id":root,"note":"n","actions":[create]});
+    assert!(discard_before_actions(
+        db,
+        &p,
+        &mut reviewing,
+        0,
+        &replacement
+    )?);
+    assert!(reviewing.orders[0].snapshot_base.is_none());
+    assert_eq!(reviewing.orders[2].state, "CANCELLED");
+    let repair = reviewing.create("8381", &create)?;
+    assert!(reviewing.orders[reviewing.index(&repair)?]
+        .snapshot_base
+        .is_none());
     board.orders[2].state = "WAITING".into();
     board.orders[2].reconciliation = Some(mint_random_hex(16)?);
     assert!(defer(&board, &board.orders[0], &p));
@@ -679,5 +759,14 @@ fn single_review_discard_preserves_the_real_delivery_and_any_unknown_receipt() -
     resolution::retire(&mut board)?;
     assert_eq!(board.orders[2].state, "WAITING");
     assert!(board.orders[2].reconciliation.is_some());
+    for state in ["SUBMITTED", "FAILED"] {
+        let mut recovered = board.clone();
+        recovered.orders[2].state = state.into();
+        recovered.orders[2].reconciliation = None;
+        assert!(!admit(db, &p, &mut recovered, 0)?);
+        assert_eq!(recovered.orders[2].state, "CANCELLED");
+        assert_eq!(recovered.orders[1].state, "SUBMITTED");
+        assert!(admit(db, &p, &mut recovered, 0)?);
+    }
     Ok(())
 }

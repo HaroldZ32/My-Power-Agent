@@ -2597,7 +2597,9 @@ impl Store {
             return Ok(ControlOutcome::plain(next));
         };
         let gate = admission::Gate::load(&tx, &p.name, &b)?;
-        if !gate.order(&b, &b.orders[idx]) {
+        if !gate.order(&b, &b.orders[idx])
+            || composition::single_review::defer(&b, &b.orders[idx], &p)
+        {
             return Ok(ControlOutcome::plain(Value::Null));
         }
         if !composition::single_review::admit(&tx, &p, &mut b, idx)? {
@@ -3393,6 +3395,8 @@ impl Board {
         if meetings::preserve_held_reply(&mut self.orders[index], actor, run, reply)? {
             return Ok(None);
         }
+        let discarded =
+            composition::single_review::discard_before_actions(db, p, self, index, reply)?;
         let prior_len = self.orders.len();
         self.plan(db, p, actor, id, reply)?;
         if reply["action"] == "scope.request" {
@@ -3583,7 +3587,7 @@ impl Board {
             // one turn to resolve any failed work and decide on submission.
             self.orders[index].pending = true;
         }
-        composition::single_review::settle(db, p, self, index, reply)?;
+        composition::single_review::settle(db, p, self, index, reply, discarded)?;
         let mut r = reply.clone();
         if r["options"].is_null()
             && reply["actions"].as_array().is_some_and(|actions| {

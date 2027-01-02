@@ -73,6 +73,9 @@ const TRIAL: &str = r#"    enabled = os.environ["TRIAL"] != "off"
                     observation=call("project_candidate",action="file",path="src/result",order_id=c["id"],version=c["version"])
                     a["review_ref"]=observation["review_ref"]
                 assert actions[0]["review_ref"]!=actions[1]["review_ref"]
+                for batch in ([actions[1]],actions):
+                    premature=dict(action="wait",note=job["id"],actions=batch)
+                    assert work(action="preview",result=premature)["error"]=="stale_child_review"
                 forged=dict(submit,actions=[dict(actions[0],review_ref=actions[1]["review_ref"]),actions[1]])
                 assert work(action="preview",result=forged)["error"]=="stale_child_review"
                 preview=work(action="preview",result=submit)
