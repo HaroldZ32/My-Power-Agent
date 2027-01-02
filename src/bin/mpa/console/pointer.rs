@@ -47,7 +47,7 @@ pub(super) struct Focus {
     peer: String,
     decision: Option<(String, u64)>,
     tray: Option<(String, usize)>,
-    dialog: bool,
+    dialog: Option<std::mem::Discriminant<Dialog>>,
     menu: bool,
     editing: bool,
 }
@@ -172,7 +172,7 @@ impl App {
                     p.request["revision"].as_u64().unwrap_or_default(),
                 )
             }),
-            dialog: self.dialog.is_some(),
+            dialog: self.dialog.as_ref().map(std::mem::discriminant),
             menu: self.composer.menu.is_some(),
             editing: self.editing(),
         }

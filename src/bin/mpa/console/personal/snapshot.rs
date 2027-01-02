@@ -13,6 +13,7 @@ impl App {
     }
 
     fn reset_personal(&mut self, reload: bool, keep_position: bool) {
+        self.suspend_handoff(reload);
         let thread = &mut self.personal;
         thread.revision += 1;
         thread.cursor = Cursor::blocked(None);

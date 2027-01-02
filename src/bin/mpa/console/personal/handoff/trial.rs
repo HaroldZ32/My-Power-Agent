@@ -4,7 +4,12 @@ use super::*;
 
 impl Review {
     pub(super) fn display_body(&self) -> String {
-        if self.trial_root.is_some() {
+        if let Some(path) = &self.trial_path {
+            format!("{}\n{path:?}\n{}\n\n{}",
+            tr("Trial folder · still awaiting review", "本机试用目录 · 仍待验收"),
+            tr("Inspect files before running anything. Edits here do not change the submission.",
+               "运行前请先检查文件。修改副本不会改变提交。"), self.body)
+        } else if self.trial_root.is_some() {
             format!(
                 "{}\n{}",
                 tr(
@@ -43,17 +48,19 @@ impl Review {
             .as_str()
             .filter(|s| std::path::Path::new(s).is_absolute() && !s.contains(char::is_control))
             .ok_or(STALE)?;
-        if receipt["id"] != self.request["snapshot_id"]
+        let dir = std::path::Path::new(path);
+        if self.trial_path.is_some()
+            || dir.file_name().is_none()
+            || dir
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+            || view::visible(path) != path
+            || receipt["id"] != self.request["snapshot_id"]
             || receipt["root"] != self.trial_root.as_deref().ok_or(STALE)?
         {
             return Err(STALE.into());
         }
-        self.trial_root = None;
-        self.body =
-            format!("{}\n{path:?}\n{}\n\n{}",
-            tr("Trial folder · still awaiting review", "本机试用目录 · 仍待验收"),
-            tr("Inspect files before running anything. Edits here do not change the submission.",
-               "运行前请先检查文件。修改副本不会改变提交。"), self.body);
+        self.trial_path = Some(path.into());
         Ok(())
     }
 }
@@ -63,7 +70,7 @@ impl App {
         self.personal
             .handoff
             .as_ref()
-            .is_some_and(|r| r.trial_root.is_some())
+            .is_some_and(|r| r.trial_root.is_some() && r.trial_path.is_none())
     }
 
     pub(in crate::console::personal) async fn try_handoff(
@@ -76,12 +83,14 @@ impl App {
             || !self.personal_home()
             || !self.personal.secretary()
             || !self.personal.cursor.related_ready()
+            || review.trial_path.is_some()
             || review.display_body() != shown
         {
             return Err(STALE.into());
         }
         let project = &review.project;
         review.check_candidate(&client.work(project, json!({"action":"list"})).await?)?;
+        self.check_review_session(client).await?;
         let r = &review.request;
         let view = client
             .snapshots(json!({
@@ -90,9 +99,7 @@ impl App {
             }))
             .await?;
         review.check_candidate(&client.work(project, json!({"action":"list"})).await?)?;
-        if !self.personal.cursor.related_ready() {
-            return Err(STALE.into());
-        }
+        self.check_review_session(client).await?;
         review.apply_trial(&view)?;
         self.show_review(Operation::AcceptReady, review);
         Ok(())
@@ -100,7 +107,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -121,7 +128,7 @@ mod tests {
         nonce().unwrap()
     }
 
-    fn pending() -> (Review, Value) {
+    pub(in crate::console::personal::handoff) fn pending() -> (Review, Value) {
         let (id, check, leader, verifier, run, checks, evidence, snapshot, root) = (
             opaque(),
             opaque(),
@@ -156,6 +163,7 @@ mod tests {
                 request,
                 local: None,
                 trial_root: Some(root),
+                trial_path: None,
             },
             b,
         )
@@ -189,11 +197,17 @@ mod tests {
             bad[key] = json!(opaque());
             assert!(r.apply_trial(&bad).is_err());
         }
+        for path in ["/", "/tmp/../other", "/tmp/\nname", "/tmp/\u{202E}name"] {
+            let mut bad = receipt.clone();
+            bad["path"] = json!(path);
+            assert!(r.apply_trial(&bad).is_err());
+        }
         let original = r.request.clone();
         r.apply_trial(&receipt).unwrap();
         assert!(r.display_body().contains(text(&receipt["path"])));
         assert_eq!(r.request, original);
-        assert!(r.trial_root.is_none());
+        assert!(r.trial_path.is_some());
+        assert!(r.apply_trial(&receipt).is_err());
     }
 
     #[test]

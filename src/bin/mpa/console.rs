@@ -289,6 +289,7 @@ enum Dialog {
     Meeting(conversation::MeetingForm),
     Action(conversation::ActionForm),
     Confirm(Op, String),
+    RecheckingHandoff(Box<personal::handoff::Position>),
     Notice(String),
     Receipt(String),
     Briefing(String),
@@ -777,13 +778,14 @@ impl App {
                         return Some(next);
                     }
                 }
+                (Dialog::Confirm(Op::Personal(personal::Operation::AcceptReady), _), Char(_))
+                    if key.kind != KeyEventKind::Press => {}
                 (
                     Dialog::Confirm(Op::Personal(personal::Operation::AcceptReady), value),
                     Char('t' | 'T'),
-                ) if key.kind == KeyEventKind::Press
-                    && !key
-                        .modifiers
-                        .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+                ) if !key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
                     && self.trial_offer() =>
                 {
                     return Some((
@@ -1300,26 +1302,47 @@ async fn wait_for_action(
 fn discard_prepaint_input(
     app: &mut App,
     pending: &mut std::collections::VecDeque<(pointer::Focus, Event)>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
+    let cancelled = drain_prepaint_input(app, pending, || {
+        terminal_input_pending()?.then(event::read).transpose()
+    })?;
+    if cancelled {
+        app.finish_handoff_recheck(None, true);
+    }
+    Ok(cancelled)
+}
+
+fn drain_prepaint_input(
+    app: &mut App,
+    pending: &mut std::collections::VecDeque<(pointer::Focus, Event)>,
+    mut read: impl FnMut() -> io::Result<Option<Event>>,
+) -> io::Result<bool> {
     app.pointer.reset();
+    let mut cancelled = false;
     // Clear both queues. Even if the old focus returns after a refresh,
     // a key entered before it completed did not acknowledge the new view.
     loop {
+        // Focus changes twice between the old confirmation and its new
+        // authorized page. Esc can only veto restoration in this drain.
         let event = if let Some((_, event)) = pending.pop_front() {
             event
-        } else if terminal_input_pending()? {
-            event::read()?
+        } else if let Some(event) = read()? {
+            event
         } else {
             break;
         };
-        if matches!(event,Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code==KeyCode::Char('c'))
-        {
+        let Event::Key(k) = event else { continue };
+        if k.kind == KeyEventKind::Release {
+            continue;
+        }
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
             app.quit = true;
             pending.clear();
-            break;
+            return Ok(true);
         }
+        cancelled |= k.code == KeyCode::Esc;
     }
-    Ok(())
+    Ok(cancelled)
 }
 
 async fn session(
@@ -1360,6 +1383,7 @@ async fn session(
         app.personal.ready = reviews.borrow_and_update().clone();
         let before_resume = app.focus();
         app.expire_personal_view();
+        let recheck = app.recheck_handoff().await;
         app.resume_tray().await;
         // A lease can lapse during the reads. Retire the whole view and
         // start its authorized refresh before waiting for another event.
@@ -1367,8 +1391,9 @@ async fn session(
         if let Err(error) = app.pump_outbox(jobs) {
             app.notice = error;
         }
-        if before_resume != app.focus() {
-            discard_prepaint_input(app, &mut pending)?;
+        if recheck.is_some() || before_resume != app.focus() {
+            let cancelled = discard_prepaint_input(app, &mut pending)?;
+            app.finish_handoff_recheck(recheck, cancelled);
         }
         if app.quit {
             break;
@@ -1378,6 +1403,14 @@ async fn session(
         app.tray_drawn().await;
         listener.drawn(app).await;
         let next = match pending.pop_front() {
+            Some((_, Event::Key(k)))
+                if k.code == KeyCode::Esc
+                    && k.kind != KeyEventKind::Release
+                    && matches!(app.dialog, Some(Dialog::RecheckingHandoff(_))) =>
+            {
+                app.finish_handoff_recheck(None, true);
+                continue;
+            }
             Some((focus, event)) if focus == app.focus() || matches!(event, Event::Resize(..)) => {
                 Input::Terminal(event)
             }
