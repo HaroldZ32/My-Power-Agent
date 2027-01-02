@@ -61,6 +61,38 @@ fn submit() -> Value {
 }
 
 #[test]
+fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
+    for job in [claim(), review()] {
+        let guidance = leader_guidance(&job["order"]);
+        assert!(guidance.contains(PREFERRED_REVIEW));
+        assert!(snapshot(&job).unwrap().contains(&guidance));
+    }
+    for job in [member_claim(delivery()), member_claim(verification())] {
+        assert!(!snapshot(&job).unwrap().contains(PREFERRED_REVIEW));
+    }
+
+    let mut job = claim();
+    job["board"]["seats"]["other"] = json!({});
+    assert!(snapshot(&job).is_none());
+    let preferred = leader_guidance(&job["order"]);
+    assert!(preferred.contains(PREFERRED_REVIEW));
+    job["order"]["require_independent"] = json!(false);
+    job["order"]["acceptance"] = json!(crate::store::mint_random_hex(10).unwrap());
+    assert_eq!(leader_guidance(&job["order"]), preferred);
+
+    job["order"]["require_independent"] = json!(true);
+    let required = leader_guidance(&job["order"]);
+    assert!(required.contains(REQUIRED_REVIEW));
+    assert!(!required.contains(PREFERRED_REVIEW));
+    job["board"]["seats"]
+        .as_object_mut()
+        .unwrap()
+        .remove("other");
+    assert!(snapshot(&job).is_none());
+    assert_eq!(leader_guidance(&job["order"]), required);
+}
+
+#[test]
 fn snapshot_brief_follows_the_bound_stage_and_ignores_prose() {
     for (mut job, expected, fields) in [
         (claim(), Phase::Plan, ["result.plan", "result.actions"]),

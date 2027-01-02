@@ -2,6 +2,19 @@
 //! authenticated claim selects a phase. The store still decides every effect.
 use serde_json::Value;
 
+const PREFERRED_REVIEW: &str = "Honor explicit independence requirements. Otherwise prefer an eligible non-author without making this a plan or staffing prerequisite. Only when independence is optional and all eligible members contributed, have them cross-check each other's changes where feasible and choose one to run all required tests on a clean read-only copy of the actual candidate. Omit independent for contributors and never report their checks as independent.";
+
+const REQUIRED_REVIEW: &str = "order.require_independent is binding. Reserve an eligible non-leader who contributed to none of the inputs or conflict resolutions. Self-checks and cross-checks cannot replace independent verification.";
+
+pub(super) fn leader_guidance(order: &Value) -> String {
+    let review = if order["require_independent"] == true {
+        REQUIRED_REVIEW
+    } else {
+        PREFERRED_REVIEW
+    };
+    format!("{} {review}", planning(order))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
     Plan,
@@ -195,7 +208,7 @@ const REVIEW: &str = "Inspect the actual child delivery with project_candidate u
 
 pub(super) fn snapshot(job: &Value) -> Option<String> {
     let stage = phase(job)?;
-    let plan = planning(&job["order"]);
+    let plan = leader_guidance(&job["order"]);
     let role = match stage {
         Phase::Plan => format!("{LEADER} {plan} Inspect the current board. When one eligible non-leader can deliver, assign implementation and self-check together. Preserve required separation of duties. Combine the plan with result.actions in one wait with note. Each create needs action, owner seat ID, outcome, scope, acceptance and write_paths within the plan. The service assigns the final check when you request integration after review. Avoid duplicate work. Omit continue unless another planning batch is needed."),
         Phase::Implement => "Implement this member order and self-check against its acceptance criteria. Only edit paths authorized by both snapshot.write_paths and order.write_paths. Stop before exceeding the grant. Use scope.request with reason and write_paths for necessary new access. Submit evidence of the actual result, checks and remaining risks. A later check uses a separate read-only candidate.".into(),

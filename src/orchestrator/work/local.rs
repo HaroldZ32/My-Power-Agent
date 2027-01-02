@@ -564,7 +564,7 @@ impl ControlPlaneHandle {
         };
         let role = if leader {
             let rework = rework_guidance(&job["order"]);
-            let planning = brief::planning(&job["order"]);
+            let planning = brief::leader_guidance(&job["order"]);
             format!(
                 r#"{role}{rework} {planning} Preserve all user constraints and completed work. Use continue:true only for another batch after wait creates work or supplies an authorized plan. Read later board pages via project_work read with after=next_after. On a child with pending scope_request, check the exact request. Only within order.write_paths and when requires_user is false may you resolve it in actions via {{"action":"scope.decide","id":"child order","scope_id":"exact id","approve":true,"note":"reason"}}. Otherwise wait for the human. Child create actions must specify write_paths within this goal. Omission is read-only."#
             )
@@ -579,7 +579,7 @@ impl ControlPlaneHandle {
                 ""
             };
             let candidate = if leader && snapshot && job["order"]["read_only"] != true {
-                " This assignment requires verified goal integration for file delivery, even for one file. Accepting a child leaves your own tree unchanged. The author may check their own work unless independent review is required."
+                " This assignment requires verified goal integration for file delivery, even for one file. Accepting a child leaves your own tree unchanged."
             } else {
                 ""
             };
