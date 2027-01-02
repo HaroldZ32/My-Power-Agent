@@ -933,6 +933,8 @@ fn tools_for_env(
             let fields = if role == "manager_issue" {
                 json!({"choice":{"type":"string","enum":["wait","repair"]},
                     "issue_id":{"type":"string","description":"Required only for repair. Select a supplied issue."}})
+            } else if std::env::var("MPA_CHAT_SCOPE").as_deref() == Ok("manager.move_once.v1") {
+                json!({"choice":{"type":"string","enum":["wait","move","move_once","staff"]}})
             } else {
                 json!({"choice":{"type":"string","enum":["wait","move","staff"]}})
             };

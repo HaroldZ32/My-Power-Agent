@@ -1996,6 +1996,28 @@ struct Schedule<'a> {
     git_input: Option<Value>,
 }
 
+fn queue_ready(
+    db: &Connection,
+    uid: &str,
+    p: &ProjectRecord,
+    b: &Board,
+    o: &Order,
+) -> Result<bool> {
+    if o.state != "READY"
+        || !b.dispatch.order(b, o)
+        || !liveness::due(db, uid, &o.id)?
+        || b.dispatch_blocker(o, p).is_some()
+    {
+        return Ok(false);
+    }
+    Ok(!db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=?1 AND ended_ms IS NULL)
+            OR EXISTS(SELECT 1 FROM order_attempts WHERE owner=?1 AND ended_ms IS NULL)
+            OR EXISTS(SELECT 1 FROM personal_turns WHERE status='generating' AND body->>'$.to.id'=?1)
+            OR EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?1)",
+        [&o.owner], |r|r.get::<_,bool>(0))?)
+}
+
 impl Store {
     pub(super) fn work_request(
         &mut self,
@@ -2494,23 +2516,7 @@ impl Store {
                     meeting = Some((p.clone(), board.clone(), task));
                 }
                 for (idx, o) in board.orders.iter().enumerate() {
-                    if o.state != "READY"
-                        || !gate.order(&board, o)
-                        || !liveness::due(&tx, &uid, &o.id)?
-                    {
-                        continue;
-                    }
-                    if board.dispatch_blocker(o, &p).is_some() {
-                        continue;
-                    }
-                    if tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=?1 AND ended_ms IS NULL)
-                        OR EXISTS(SELECT 1 FROM order_attempts WHERE owner=?1 AND ended_ms IS NULL)
-                        OR EXISTS(SELECT 1 FROM personal_turns WHERE status='generating' AND body->>'$.to.id'=?1)
-                        OR EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?1)",
-                        [&o.owner],
-                        |r| r.get::<_, bool>(0),
-                    )? {
+                    if !queue_ready(&tx, &uid, &p, &board, o)? {
                         continue;
                     }
                     let last = tx.query_row(
@@ -2550,6 +2556,17 @@ impl Store {
             tx.commit()?;
             return Ok(ControlOutcome::plain(next));
         };
+        // Preserve the project and meeting arbitration above. A manager
+        // preference can replace just this project's head for one claim.
+        let (shift, retired) = if self.move_once {
+            director::coordination::once::take(&tx, &p, &b, idx)?
+        } else {
+            (None, false)
+        };
+        let idx = shift.as_ref().map_or(idx, |s| s.index);
+        if let (Some(frame), Some(s)) = (&mut sample, &shift) {
+            frame.move_once(&tx, &s.uid, &p, &b, &b.orders[idx], best);
+        }
         let gate = admission::Gate::load(&tx, &p.name, &b)?;
         if !gate.order(&b, &b.orders[idx]) {
             return Ok(ControlOutcome::plain(Value::Null));
@@ -2609,6 +2626,11 @@ impl Store {
                 .and_then(|s| s.git_input)
                 .filter(|v| v["target"] == target)
             else {
+                // A transient disqualification must survive probing the
+                // original head. Keep an eligible alternative for its probe.
+                if retired {
+                    tx.commit()?;
+                }
                 return Ok(ControlOutcome::plain(json!({"probe_git":target})));
             };
             Some(observed["input"].clone())
@@ -2698,6 +2720,13 @@ impl Store {
         admission::begin(&tx, &p, o, &run)?;
         if let Some(reason) = retries::reserve(&tx, &p, o, &result)? {
             tx.execute_batch("ROLLBACK TO prepare_attempt; RELEASE prepare_attempt;")?;
+            if let Some(s) = shift {
+                // An unavailable alternate is not an instruction to pause
+                // its order. Fall back to the ordinary queue on the next turn.
+                s.retire(&tx, reason)?;
+                tx.commit()?;
+                return Ok(ControlOutcome::plain(json!({"stale":true,"reason":reason})));
+            }
             let mut board = Board::load(&tx, &p)?;
             let i = board.index(&o.id)?;
             let paused = &mut board.orders[i];
@@ -2725,6 +2754,13 @@ impl Store {
             &json!({"run":run,"version":b.version,"snapshot":result["snapshot"]}),
         )?;
         b.save(&tx, &p.name)?;
+        if let Some(s) = shift {
+            if !s.applied(&tx, &run, b.version)? {
+                // Eligibility expired while preparing this claim. Roll
+                // back all pins and give the scheduler a fresh turn.
+                return Ok(ControlOutcome::plain(json!({"stale":true})));
+            }
+        }
         tx.commit()?;
         if let (Some(history), Some(sample)) = (&mut self.schedule_replay, sample) {
             history.record(sample, &p.name, &b.orders[idx].id, &run);

@@ -260,6 +260,9 @@ pub(super) fn recommend(
         return Ok(stale(changes));
     }
     let plan = proposal(m, &state)?;
+    if checked["reply"]["choice"] == "move_once" {
+        return once::stage(tx, row, plan, out);
+    }
     // A manager asking for information has not finished confirming the facts.
     if m["policy"]["level"] == 2 && !body["contact"].is_object() {
         let mut applied = move_order(tx, m, &plan, true)?;

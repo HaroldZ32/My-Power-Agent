@@ -47,6 +47,10 @@ impl Recommendation {
             (_, "wait", None) | (Review::Conflict, "staff", None) => {}
             (Review::Conflict, "move", None)
                 if context["conflict"]["options"]["move"]["candidate"].is_object() => {}
+            (Review::Conflict, "move_once", None)
+                if context["level"] == 2
+                    && context["conflict"]["options"]["move_once"]["protocol"] == 1
+                    && context["conflict"]["options"]["move"]["candidate"].is_object() => {}
             (Review::Issue, "repair", Some(Value::String(id))) => {
                 let issue = context["issues"]
                     .as_array()?
@@ -242,6 +246,7 @@ mod tests {
         let issue = scope(Review::Issue);
         let mut facts = json!({"issues":[{"id":"I-1","round":2,"serial":7}]});
         let shift = json!({"op":"manager_submit","choice":"move"});
+        let once = json!({"op":"manager_submit","choice":"move_once"});
         let repair = json!({"op":"manager_submit","choice":"repair","issue_id":"I-1"});
         assert!(conflict.submit(&facts, &shift).is_none());
         facts["conflict"]["options"]["move"]["candidate"] = json!({"owner":"1"});
@@ -256,6 +261,15 @@ mod tests {
             assert!(issue.submit(&facts, &request).is_none());
         }
         assert!(conflict.submit(&facts, &repair).is_none());
+        assert!(conflict.submit(&facts, &once).is_none());
+        let next = scope(Review::Conflict);
+        facts["conflict"]["options"]["move_once"] = json!({"protocol":1});
+        facts["level"] = json!(1);
+        assert!(next.submit(&facts, &once).is_none());
+        facts["level"] = json!(2);
+        assert!(issue.submit(&facts, &once).is_none());
+        assert!(next.submit(&facts, &once).is_some());
+        assert!(next.submit(&facts, &shift).is_none());
         assert!(issue.submit(&facts, &shift).is_none());
         assert!(conflict.submit(&facts, &shift).is_some());
         assert!(issue.submit(&facts, &repair).is_some());

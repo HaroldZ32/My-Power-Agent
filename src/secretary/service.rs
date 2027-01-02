@@ -801,6 +801,8 @@ impl ControlPlaneHandle {
     ) -> Result<(Value, Value), ControlError> {
         let status = self.secretary_store(json!({"action":"status"})).await?;
         let instructions = match review {
+            Review::Conflict if context["conflict"]["options"]["move_once"]["protocol"] == 1 =>
+                "Use manager_submit once. Choose wait to serialize, staff for a separate staffing review, move to change queue order, or move_once to prefer the listed alternative for this project's next ordinary claim only. Both moves are limited to the supplied candidate and preserve project priority. Scheduler facts do not establish willingness.",
             Review::Conflict => "Use manager_submit once for this conflict. Choose wait to serialize, move only for the listed alternative owner, or staff to recommend a separate staffing review. Scheduler facts do not establish willingness.",
             Review::Issue => "Use manager_submit once to recommend repair of one listed incoming issue, or wait. Only the listed issue ID may be selected.",
         };
@@ -985,7 +987,13 @@ impl ControlPlaneHandle {
                 ),
                 (
                     "MPA_CHAT_SCOPE".into(),
-                    if context["staffing_resume"].is_object() {
+                    if recommendation
+                        .as_ref()
+                        .is_some_and(|r| matches!(r.review, Review::Conflict))
+                        && context["context"]["conflict"]["options"]["move_once"]["protocol"] == 1
+                    {
+                        "manager.move_once.v1"
+                    } else if context["staffing_resume"].is_object() {
                         "staffing_resume"
                     } else if (role == ServiceRole::Manager
                         && context["manager_queue"]["tickets"].is_array())

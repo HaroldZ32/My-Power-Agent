@@ -589,7 +589,7 @@ impl Store {
             }
         }
         if action.starts_with("coordination.") {
-            let result = coordination::handle(&tx, &m, req, generated.as_ref())?;
+            let result = coordination::handle(&tx, &m, req, generated.as_ref(), self.move_once)?;
             tx.commit()?;
             return Ok(result);
         }

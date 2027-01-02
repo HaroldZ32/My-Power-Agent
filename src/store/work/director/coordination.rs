@@ -4,6 +4,7 @@ use super::*;
 use rusqlite::Transaction;
 
 mod actions;
+pub(in crate::store::work) mod once;
 pub(in crate::store::work) mod owner;
 mod scan;
 
@@ -97,10 +98,10 @@ fn public(body: &Value) -> Value {
 }
 
 fn receipt(db: &Connection, problem: &str) -> Result<Value> {
-    Ok(load(db, problem)?
-        .as_ref()
-        .map(public)
-        .unwrap_or(Value::Null))
+    match load(db, problem)? {
+        Some(body) => once::receipt(db, problem, public(&body)),
+        None => Ok(Value::Null),
+    }
 }
 
 fn conflict_error<T>() -> Result<T> {
@@ -135,6 +136,7 @@ pub(super) fn handle(
     m: &Value,
     r: &Value,
     generated: Option<&Value>,
+    move_once: bool,
 ) -> Result<ControlOutcome> {
     if matches!(
         r["action"].as_str(),
@@ -154,8 +156,9 @@ pub(super) fn handle(
         let Some(body) = load(tx, problem)? else {
             return not_found("unknown_manager_proposal");
         };
-        let mut receipt = public(&body);
-        if receipt["status"] == "pending"
+        let mut receipt = once::receipt(tx, problem, public(&body))?;
+        if (receipt["status"] == "pending"
+            || (receipt["status"] == "suggestion" && receipt["choice"] == "move_once"))
             && (snapshot["status"] != "active" || snapshot["epoch"] != body["epoch"])
         {
             receipt =
@@ -188,7 +191,7 @@ pub(super) fn handle(
         }
         let at = now_ms();
         let ticket = mint_random_hex(16)?;
-        let input = context(&snapshot, row);
+        let input = once::offer(tx, move_once, &snapshot, row)?;
         let mut body = json!({"epoch":m["epoch"],"ticket":ticket,"source":input,
             "result":{"status":"reviewing","next":"user_or_leader"}});
         actions::reserve(tx, m, row, gen, &mut body)?;
@@ -217,10 +220,14 @@ pub(super) fn handle(
         || gen["error"].is_string()
     {
         json!({"status":"unavailable","reason":gen["error"].as_str().unwrap_or("timeout"),"next":"user_or_leader"})
-    } else if body["source"] != context(&snapshot, &current) {
+    } else if body["source"] != once::offer(tx, move_once, &snapshot, &current)? {
         json!({"status":"stale","next":"user_or_leader"})
-    } else if !matches!(choice, Some("wait" | "staff" | "move"))
+    } else if !matches!(choice, Some("wait" | "staff" | "move" | "move_once"))
         || (choice == Some("move") && !row["options"]["move"]["candidate"].is_object())
+        || (choice == Some("move_once")
+            && (body["source"]["conflict"]["options"]["move_once"]["protocol"] != 1
+                || reply["ask"] == true
+                || m["policy"]["level"] != 2))
     {
         json!({"status":"unavailable","reason":"invalid_choice","next":"user_or_leader"})
     } else {
@@ -230,7 +237,7 @@ pub(super) fn handle(
         if reply["ask"] == true && m["policy"]["level"] != 0 {
             body["contact"] = json!({"status":"unknown"});
         }
-        if choice == Some("move") && m["policy"]["level"] != 0 {
+        if matches!(choice, Some("move" | "move_once")) && m["policy"]["level"] != 0 {
             actions::recommend(tx, m, row, gen, &mut body, &mut outcome)?
         } else {
             json!({"status":if m["policy"]["level"]==0 {"observation"}else{"suggestion"},
