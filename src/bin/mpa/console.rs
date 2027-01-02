@@ -21,6 +21,7 @@ mod requests;
 mod scope;
 mod snapshot;
 mod staffing;
+mod task_draft;
 mod view;
 mod work;
 use conversation::{Action, Room};
@@ -1416,6 +1417,7 @@ async fn session(
         {
             continue;
         }
+        let mut task_draft = None;
         let action = match next {
             Input::Redraw => None,
             Input::Personal(event) if event["text"].is_string() => {
@@ -1426,7 +1428,14 @@ async fn session(
                 app.personal_change(&event);
                 None
             }
-            Input::View(event, frozen) => app.view_changed(&event, frozen),
+            Input::View(event, frozen) => {
+                let draft = task_draft::Draft::capture(app, &event);
+                let update = app.view_changed(&event, frozen);
+                if matches!(update, Some((Op::Refresh, _))) && app.dialog.is_none() {
+                    task_draft = draft;
+                }
+                update
+            }
             Input::Update if app.staffing.is_some() => {
                 app.staffing.as_mut().and_then(staffing::Panel::recheck)
             }
@@ -1585,6 +1594,12 @@ async fn session(
             }
             // A page can disappear and fall back to the same item. Even
             // then a queued key must not act on a page not yet painted.
+            if let Some(draft) = task_draft {
+                if !failed {
+                    draft.resume(app);
+                }
+                discard_prepaint_input(app, &mut pending)?;
+            }
             let tray = had_tray || app.personal.tray.is_some();
             if op == Op::Personal(personal::Operation::Tray)
                 || failed && tray
