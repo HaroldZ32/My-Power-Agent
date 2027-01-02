@@ -182,3 +182,57 @@ fn retry_reservations_hold_unknown_costs_and_settle_once() {
     assert_eq!(attempt("d", 1, 2).check(&tx, Some(10)).unwrap(), None);
     assert_eq!(extras(&tx), 3);
 }
+
+#[test]
+fn retry_unsent_waiting_and_reassignment_preserve_the_same_method_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("box");
+    let db = open(&path);
+    let original = attempt("child", 1, 1);
+    assert_eq!(unsent(&db, &original), None);
+    let tx = db.unchecked_transaction().unwrap();
+    let run = mint_random_hex(16).unwrap();
+    start(&tx, "child", &run);
+    assert_eq!(original.reserve(&tx, &run, None).unwrap(), None);
+    settle(&tx, &run, Outcome::Unsent).unwrap();
+    crate::store::dispatch::end(&tx, &run, "waiting").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(unsent(&db, &original), Some("retry_method_exhausted"));
+    assert_eq!(unsent(&db, &attempt("child", 1, 2)), None);
+    drop(db);
+    let db = open(&path);
+    assert_eq!(extras(&db), 2);
+}
+
+#[test]
+fn retry_handover_commit_keeps_input_across_assignee_and_branch_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("mailbox.sqlite3"));
+    let id = mint_random_hex(8).unwrap();
+    let commit = mint_random_hex(20).unwrap();
+    let mut order: Order = decode(
+        json!({"id":id,"issuer":"1","owner":"2","owner_verified":true,
+        "parent":"root","outcome":id,"scope":id,"acceptance":id,"depends_on":[],
+        "hold":false,"approval":false,"state":"READY","note":"","commit":commit,
+        "snapshot_blockers":[],"version":7,"verification_blocked":false})
+        .to_string(),
+    )
+    .unwrap();
+    let key = |o: &Order| {
+        Attempt::from_job(
+            &db,
+            o,
+            "test",
+            &json!({"git_input":{"tree":mint_random_hex(20).unwrap()}}),
+        )
+        .unwrap()
+        .input
+    };
+    let first = key(&order);
+    order.handover = Some(json!({"commit":order.commit.take()}));
+    order.owner = "3".into();
+    order.version += 1;
+    assert_eq!(first, key(&order));
+    order.input_baseline = Some(mint_random_hex(16).unwrap());
+    assert_ne!(first, key(&order));
+}
