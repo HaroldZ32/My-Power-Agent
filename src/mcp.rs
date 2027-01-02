@@ -2187,6 +2187,13 @@ mod tests {
                         let changes = &edit["inputSchema"]["properties"]["changes"]["properties"];
                         assert_eq!(changes["project_name"]["type"], "string");
                         assert!(changes.get("project_ref").is_none());
+                        let limits = &fields["constraints"]["properties"]["restrictions"];
+                        assert!(fields["goal"]["description"].is_string());
+                        assert!(limits["description"].is_string());
+                        for item in [&fields["items"]["items"]["properties"], changes] {
+                            assert_eq!(item["goal"], fields["goal"]);
+                            assert_eq!(&item["constraints"]["properties"]["restrictions"], limits);
+                        }
                         assert_eq!(
                             delivery,
                             &edit["inputSchema"]["properties"]["changes"]["properties"]

@@ -132,6 +132,8 @@ fn text_delivery_keeps_copyable_results_separate_from_internal_checks() {
     assert!(text_delivery(&job["order"]).is_empty());
     job["order"]["read_only"] = json!(true);
     let ordinary = text_delivery(&job["order"]);
+    assert!(ordinary.contains("order.outcome"));
+    assert!(ordinary.contains("result.plan.acceptance"));
     assert!(ordinary.contains("result.evidence"));
     assert!(ordinary.contains("result.plan.verification"));
     assert!(ordinary.contains("result.handoff"));
@@ -403,6 +405,26 @@ fn planning_instructions_require_an_explicit_live_grant() {
         assert!(!prompt.contains(inactive));
         assert!(!prompt.contains(INPUT_LOCATIONS));
         assert_eq!(prompt.contains(VERIFY_LOCATIONS), verifying);
+    }
+}
+
+#[test]
+fn meeting_handoff_follows_archived_decisions_and_ignores_prose() {
+    for mut job in [claim(), review()] {
+        let ordinary = leader_guidance(&job["order"]);
+        assert!(!ordinary.contains(MEETING_HANDOFF));
+        job["order"]["decisions"] = json!([]);
+        assert_eq!(leader_guidance(&job["order"]), ordinary);
+
+        // Archiving clears meeting_first. A decision still needs the full briefing.
+        job["order"]["decisions"] = json!([{"meeting_id":"m","minutes":1,"decided_by":"lead"}]);
+        assert!(snapshot(&job).is_none());
+        let guidance = leader_guidance(&job["order"]);
+        assert_eq!(guidance.matches(MEETING_HANDOFF).count(), 1);
+        for field in ["conclusion", "conditions"] {
+            job["order"]["decisions"][0][field] = json!(crate::store::mint_random_hex(10).unwrap());
+        }
+        assert_eq!(leader_guidance(&job["order"]), guidance);
     }
 }
 

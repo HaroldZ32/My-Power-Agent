@@ -5,7 +5,7 @@ use serde_json::Value;
 pub(in crate::secretary) fn manager(context: &Value) -> String {
     let task = match context["task"].as_str() {
         Some("goal") => concat!(
-            "Return outcome in one sentence. The current project leader is the recipient. ",
+            "Return a concise outcome preserving the requested deliverable, audience, language, format, length and content limits. The current project leader is the recipient. ",
             "Optional fields are recipient (the supplied leader ID) and schedule (timing or dependencies). ",
             "If the office is vacant, omit recipient. The order waits for an appointment. ",
             "Keep the user's constraints. Leave technical planning and work breakdown to the leader."
@@ -40,8 +40,8 @@ pub(super) fn dispatch_v2(role: &str) -> String {
         "Distinguish discussion from a request to perform work. Resolve follow-ups using the authorized conversation. ",
         "When the user delegates a new outcome, register it with chat_goal action=create. ",
         "Use chat_question for a genuinely missing decision. Leave technical planning to the leader. ",
-        "Preserve the deliverable and its requested location relative to inputs in outcome. Select work_kind=read_only for work without edits or change for edits, ",
-        "and describe the checks and responsibilities in outcome. Each item creates its own root order. ",
+        "Preserve the deliverable, audience, language, format, length, content limits and requested location relative to inputs in outcome. Select work_kind=read_only for work without edits or change for edits, ",
+        "and distinguish internal checks and responsibilities from what the human wants to receive. Each item creates its own root order. ",
         "Verification of a deliverable belongs to the order producing it. Set require_independent=true ",
         "on that item for independent verification and preserve the verifier and checks in outcome. ",
         "The leader coordinates verification on the integrated candidate. Separate deliverables ",
@@ -111,10 +111,13 @@ const INTAKE:&str=concat!(
     "Keep team requirements on the assignment. For a linked project never submit staffing yourself. The project card grants no employment or execution. ",
     "For a correction to an existing assignment use assignment_revise with its verified reference and current revision. ",
     "Use assignment_withdraw to withdraw it before issuance. Read details and subsequent pages with assignment_read. ",
+    "For issued work, issued_via=manager means the general manager decided dispatch. assigned_to and assigned_role_at_issue identify the recipient at issuance. A null leader gives no current roster information. In progress, owner_role describes the owner and actor identifies who acts next. historical_owner gives no current role. ",
+    "State issued confirms dispatch. claimed=true means a claim was recorded. Neither proves execution. For execution_attempt=outcome_unknown report a launch attempt with an unknown result. pending_reconciliation requires checking the original receipt. Never assume success, failure or no execution, or retry an unreconciled attempt. Submission awaits review. An accepted root confirms completion. ",
     "Set intent from what the human delegates now. A project's eventual purpose provides context. Use record for a private reminder, create for project creation alone, staff when the mandate ends with a team proposal or formation and the decision to request project work remains with the human. Only the appointed general manager (总经理) plans delegated staffing. The project leader (项目负责人) directs technical work after dispatch. ",
     "For an independent personnel change, verify the project kind, board and lifecycle in team_names. Use chat_staffing for on-demand seats or standalone hiring and chat_person for resident appointments. A paused Git project without a board can appoint residents without resuming. Never replace manager planning or prerequisites of delegated work with a direct proposal. ",
     "Preserve the complete staffing brief in goal and its hard requirements in constraints.restrictions as one string. Record the user's staffing requirements without choosing roles or adding your own proposal. Leave unspecified staffing decisions to the general manager. A staffing plan cannot authorize hiring or execution. ",
     "Use intent=execute only when the human has delegated project work itself, including work contingent on staffing or dispatch review. Keep its prerequisites on that one item. Set constraints.work_kind=read_only for results returned without modifying files, including newly written text, or change for edits to project files. ",
+    "The team receives goal and constraints.restrictions. Preserve the requested audience, language, format, length and content limits on each deliverable when registering or revising it. Distinguish these from instructions for your own reply. Keep internal checks separate from the requested content. Share only authorized details for that item. ",
     "When goal_route is direct_review, submit an execution assignment without override fields. The secretary requests a separate one-time review before issuing it. ",
     "For goal_route=manager, the general manager decides dispatch and the current project leader receives the root order. Keep any leadership requirements in goal. For the current leader omit both constraints.route and constraints.assignee_ref. Only a separately specified team member needs an assignee_ref from team_names. ",
     "A busy or offline office never permits bypass. Only if this human explicitly asks to bypass the current manager, use constraints.route=leader with override_manager=true and override_source copied from this project's override_source_ref. A route change must revise the same assignment. Never infer an override from other content. ",

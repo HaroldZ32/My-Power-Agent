@@ -338,14 +338,7 @@ pub(in crate::store::work) fn handoffs(
     audience: &str,
     turns: &mut [Value],
 ) -> Result<()> {
-    // Use the committed order's route, never today's office holder or
-    // a manager attempt retired before an approved direct dispatch.
-    let mut q=db.prepare("SELECT a.id,a.item,
-        CASE WHEN json_type(o.constraints_json,'$.manager')='text'
-                    AND o.constraints_json->>'direct_approval' IS NULL THEN 'manager'
-             WHEN o.constraints_json->>'manager' IS NULL
-                    AND o.constraints_json->>'reviewed'=1
-                    AND json_type(o.constraints_json,'$.direct_approval.id')='text' THEN 'secretary_direct' END
+    let mut q=db.prepare("SELECT a.id,a.item
         FROM assignments a
         LEFT JOIN assignment_plans p ON p.assignment_id=a.id AND p.revision=a.revision AND p.purpose='manager_plan'
         LEFT JOIN assignment_attempts t ON t.attempt_id=p.attempt_id AND t.receipt->>'accepted'=1
@@ -379,7 +372,7 @@ pub(in crate::store::work) fn handoffs(
                                 && current.ceiling["appointment_consent_format"].is_string())
                 }) {
                     receipts.push(json!({"item":row.get::<_,i64>(1)?,"assignment_ref":current.id,"project":current.project,
-                        "operation_id":current.operation,"route":row.get::<_,Option<String>>(2)?,
+                        "operation_id":current.operation,"route":summary["issued_via"],
                         "revision":current.revision,"order_id":current.order,"claimed":summary["claimed"],
                         "progress":summary["progress"],"local_status":execution.local(db,&current,order)?}));
                 } else if summary["handoff"]["accepted"] == true {

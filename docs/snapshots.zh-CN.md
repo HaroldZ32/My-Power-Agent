@@ -82,6 +82,8 @@ demo_work '{"action":"list"}' | jq '{orders,active_runs}'
 
 此项默认关闭，和 DSH 的单次提交开关相互独立。启动守护进程前设置 `MPA_SINGLE_REVIEW=on` 可试用。仅有负责人和一名成员、只涉及一个项目的普通快照交办，若没有独立复核或事先审查要求，负责人可在首次收到 `order.single_review_available=true` 时选择。首次 `wait` 的 `result.actions` 只创建一张实现子单，同层的 `result.single_review` 提供 `verifier`（同一成员 ID）和 `checks`（具体实测要求）。未选择时按原流程先审查实现，再申请组合。
 
+`single_review.checks` 可写成一段文字或有序的非空文本列表。每项都要有实际内容且不能含 NUL。生成核验单时按原顺序逐项换行，含分隔换行在内最多 4,096 个 UTF-8 字节。原回执保留原格式。无效的预订沿用常规复核。记录里的 `requested` 只表示负责人提出了符合格式的请求，实际采用须查提交和两份审查回执。
+
 理想情况下共四轮。负责人派工，成员实现并自检，同一成员在新目录实测已封存的只读候选，最后负责人一起审查。核验记录保留 `independent=false`。此时两张子单均为 `SUBMITTED`，`integration.kind=single_review` 的候选还不能用于发布或联调。负责人用 `project_candidate` 分别打开两份交付，检查文件和实测证据。通过后同一批 `submit` 需带两条独立的 `accept`、各自的 `review_ref` 和本次 `integration_id`。正式版本仍由用户单独签收。
 
 清除开关或改为 `off` 后重启即可关闭。尚未完成的预订随连接结束而丢弃。任职、授权、基线或交付变化时重新按普通流程审查。已有回执和待核查的运行继续保留。

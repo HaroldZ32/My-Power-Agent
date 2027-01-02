@@ -156,6 +156,29 @@ fn binding(b: &Board, root: &Order, child: &Order) -> String {
     )
 }
 
+// Keep the confirmed request and the Run result verbatim. Derive the same
+// bounded text when reserving, building and rechecking the frozen candidate.
+fn review_checks(intent: &Value) -> Option<String> {
+    let Some(items) = intent["checks"].as_array() else {
+        return field(intent, "checks").ok().map(str::to_owned);
+    };
+    let mut text = String::new();
+    for item in items {
+        let line = item.as_str()?;
+        if line.trim().is_empty() || line.contains('\0') {
+            return None;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        if text.len() + line.len() > 4096 {
+            return None;
+        }
+        text.push_str(line);
+    }
+    (!text.is_empty()).then_some(text)
+}
+
 pub(in crate::store::work) fn reserve(
     db: &Connection,
     p: &ProjectRecord,
@@ -201,7 +224,7 @@ pub(in crate::store::work) fn reserve(
         || child.snapshot_base.is_some()
         || intent.as_object().is_none_or(|m| m.len() != 2)
         || intent["verifier"] != child.owner
-        || field(intent, "checks").is_err()
+        || review_checks(intent).is_none()
     {
         return Ok(());
     }
@@ -313,9 +336,13 @@ fn projection(
             b.appointments.get(&root.owner),b.owner_identity(root),p.name],
         |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?.map(stored_json).transpose()?,stored_json(r.get(3)?)?)))
         .optional()?;
-    let Some((id, bound, frozen, intent)) = reservation else {
+    let Some((id, bound, frozen, mut intent)) = reservation else {
         return Ok(None);
     };
+    let Some(checks) = review_checks(&intent) else {
+        return Ok(None);
+    };
+    intent["checks"] = Value::String(checks);
     let Some(source) = b.orders.iter().find(|o| o.id == id) else {
         return Ok(None);
     };
@@ -689,6 +716,31 @@ pub(in crate::store::work) fn settle(
         }
     }
     Ok(())
+}
+
+#[test]
+fn single_review_checks_keep_order_and_the_original_field_budget() {
+    let checks = |v: Value| review_checks(&json!({"checks":v}));
+    let line = "界".repeat(1364);
+    let exact = format!("{line}\n界");
+    assert_eq!(checks(json!(exact)), Some(exact.clone()));
+    assert_eq!(checks(json!([line, "界"])), Some(exact));
+    assert_eq!(
+        checks(json!([" b ", "a", "a"])).as_deref(),
+        Some(" b \na\na")
+    );
+    for invalid in [
+        json!([]),
+        json!([""]),
+        json!(["ok", " \n"]),
+        json!(["a\0b"]),
+        json!([1]),
+        json!([["a"]]),
+        json!([null]),
+        json!([line, "界!"]),
+    ] {
+        assert_eq!(checks(invalid), None);
+    }
 }
 
 #[cfg(test)]
