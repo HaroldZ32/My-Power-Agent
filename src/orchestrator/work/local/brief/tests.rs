@@ -129,6 +129,8 @@ fn text_delivery_keeps_copyable_results_separate_from_internal_checks() {
     assert!(text_delivery(&job["order"]).is_empty());
     job["order"]["read_only"] = json!(true);
     let ordinary = text_delivery(&job["order"]);
+    assert!(ordinary.contains("order.outcome"));
+    assert!(ordinary.contains("result.plan.acceptance"));
     assert!(ordinary.contains("result.evidence"));
     assert!(ordinary.contains("result.plan.verification"));
     assert!(ordinary.contains("result.handoff"));

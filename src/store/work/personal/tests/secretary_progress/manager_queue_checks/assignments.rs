@@ -108,6 +108,35 @@ fn view(s: &mut Store, rec: &Value) -> Value {
 }
 
 #[test]
+fn assignment_deliverable_reaches_manager_and_leader_with_only_its_registered_limits() {
+    let (mut s, t) = lab(true, false);
+    let goal = mint_random_hex(12).unwrap();
+    let limits = mint_random_hex(16).unwrap();
+    let expected = format!("{goal}\n{limits}");
+    let uid = knowledge::uid(&s.db, "delta").unwrap();
+    let mut request = dispatch_v2::tool(
+        &t,
+        &json!({"item":1,"goal":goal,"project_ref":uid,"intent":"execute",
+        "constraints":{"work_kind":"read_only","restrictions":limits,"review":"policy"}}),
+    );
+    request["tool"] = json!("assignment_create");
+    let receipt = s.secretary(&request).unwrap().value;
+    assert!(advance(&mut s));
+    let pending = phase(&mut s, "pending", &Value::Null).unwrap();
+    let inspected = phase(&mut s, "inspect", &pending[0]).unwrap();
+    assert_eq!(inspected["context"]["item"]["outcome"], expected);
+    let job = &inspected["ticket"];
+    assert_eq!(job["operation_id"], receipt["operation_id"]);
+    phase(&mut s, "send", job).unwrap();
+    tool(&mut s, job, "manager_submit", &submit(job)).unwrap();
+    let issued = phase(&mut s, "finish", job).unwrap();
+    let work = s.next_work(None).unwrap().value;
+    assert_eq!(work["order_id"], issued["update"]["goal"]);
+    assert_eq!(work["order"]["outcome"], expected);
+    assert_eq!(work["order"]["read_only"], true);
+}
+
+#[test]
 fn assignment_claim_receipt_on_the_original_turn_does_not_grant_project_reads() {
     let (mut s, t) = lab(true, false);
     let rec = create(&mut s, &t, 1, false);
