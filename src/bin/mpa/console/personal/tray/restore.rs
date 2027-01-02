@@ -180,7 +180,7 @@ impl Position {
 }
 
 impl App {
-    async fn reopen_tray(&self, pos: Position) -> Result<Tray> {
+    async fn reopen_tray(&mut self, pos: Position) -> Result<Tray> {
         let client = options()?.connect_client().await?;
         let mut tray = Tray {
             lane: pos.lane,
@@ -199,13 +199,14 @@ impl App {
                 .iter()
                 .position(|name| d["lane"] == *name)
                 .ok_or(STALE)?;
-            tray.detail = d.clone(); // selection anchor only, cleared by tray_list
+            tray.detail = d.clone(); // selection anchor only, cleared by load_list
             if tray.lane == pos.lane {
                 tray.after.clone_from(&pos.after);
             }
         }
-        if self.tray_list(&client, &mut tray, "reload").await.is_err() {
-            self.tray_list(&client, &mut tray, "first").await?;
+        let mut read = async |req| self.tray_read(&client, req).await;
+        if tray.load_list("reload", &mut read).await.is_err() {
+            tray.load_list("first", read).await?;
         }
         if let Some(d) = detail.filter(|_| pos.expanded) {
             tray.detail = d;
@@ -224,23 +225,38 @@ impl App {
     }
 
     pub(in crate::console) async fn resume_tray(&mut self) {
-        if !self.personal.tray.as_ref().is_some_and(Tray::refreshing)
-            || !self.personal.cursor.related_ready()
-        {
-            return;
-        }
-        let Some(pos) = self.personal.tray.take().and_then(|t| t.paused) else {
+        self.resume_tray_with(Self::reopen_tray).await;
+    }
+
+    async fn resume_tray_with(
+        &mut self,
+        reopen: impl AsyncFnOnce(&mut Self, Position) -> Result<Tray>,
+    ) {
+        let Some(pos) = self.personal.tray.as_ref().and_then(|t| t.paused.as_ref()) else {
             return;
         };
+        if !self.personal.cursor.related_ready() {
+            return;
+        }
         if !self.personal_home()
             || !self.capability("personal.matters.v1")
             || !pos.audience(&self.personal)
         {
+            self.personal.tray = None;
             return;
         }
-        match tokio::time::timeout(Duration::from_secs(2), self.reopen_tray(pos)).await {
-            Ok(Ok(t)) if self.personal.cursor.related_ready() => self.personal.tray = Some(t),
-            _ => self.notice = tr("Reopen assignments with F7", "请用 F7 重新查看交办").into(),
+        // Leave the mask and local draft in place until all reads finish.
+        let pos = pos.clone();
+        let restored = tokio::time::timeout(Duration::from_secs(2), reopen(self, pos)).await;
+        if !self.personal.cursor.related_ready() {
+            return;
+        }
+        match restored {
+            Ok(Ok(t)) => self.personal.tray = Some(t),
+            _ => {
+                self.personal.tray = None;
+                self.notice = tr("Reopen assignments with F7", "请用 F7 重新查看交办").into();
+            }
         }
     }
 }
@@ -284,6 +300,71 @@ mod tests {
         t.peer["address"]["identity"] = json!(id);
         t.session = json!(opaque());
         assert!(!pos.audience(&t));
+    }
+
+    #[tokio::test]
+    async fn tray_resume_keeps_the_mask_and_draft_across_expiry_or_epoch_rotation() {
+        for rotated in [false, true] {
+            let mut app = App {
+                tab: Tab::Conversation,
+                ..Default::default()
+            };
+            app.room.status = json!({"capabilities":["personal.matters.v1"]});
+            let id = opaque();
+            let session = opaque();
+            let mut page = json!({"view_epoch":opaque(),"snapshot_seq":1,"session":session,
+                "peer":{"address":{"role":"secretary","identity":id}},
+                "items":[{"seq":1,"request_id":opaque()}]});
+            assert!(app.install_page(&page, false));
+            assert!(!app.personal.turns.is_empty());
+            let draft = opaque();
+            let mut note = Editor::default();
+            note.insert(&draft);
+            app.personal.tray = Tray {
+                detail: json!({"assignment_ref":opaque(),"revision":1,"operation_id":opaque()}),
+                note: Some(note),
+                confirm: Some(json!({"run":opaque()})),
+                ..Default::default()
+            }
+            .suspend(&id, &page["session"]);
+            let epoch = opaque();
+            app.resume_tray_with(async |app, _| {
+                if rotated {
+                    let changed = json!({"view_epoch":epoch,"snapshot_seq":1});
+                    assert!(app.accept_tray_page(changed).is_err());
+                    return Err(STALE.into());
+                }
+                app.personal.cursor.deadline = Some(1);
+                Ok(Tray {
+                    result: Some(opaque()),
+                    ..Default::default()
+                })
+            })
+            .await;
+            app.expire_personal_view();
+            assert!(app.personal.turns.is_empty() && app.notice.is_empty());
+            let hidden = app.personal.tray.as_ref().unwrap();
+            assert!(hidden.detail.is_null() && hidden.confirm.is_none() && hidden.result.is_none());
+            let pos = hidden.paused.as_ref().unwrap();
+            assert_eq!(pos.note.as_ref().unwrap().text, draft);
+            assert!(pos.query.is_some());
+            assert!(!app.personal.cursor.related_ready());
+
+            page["view_epoch"] = json!(epoch);
+            page["snapshot_seq"] = json!(2);
+            if rotated {
+                page["session"] = json!(opaque());
+            }
+            assert!(app.install_page(&page, false));
+            app.resume_tray_with(async |_, pos| {
+                assert!(!rotated);
+                assert_eq!(pos.note.unwrap().text, draft);
+                Ok(Tray::default())
+            })
+            .await;
+            assert_eq!(app.personal.tray.is_none(), rotated);
+            assert!(!app.personal.tray.as_ref().is_some_and(Tray::refreshing));
+        }
     }
 
     #[test]

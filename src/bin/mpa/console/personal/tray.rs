@@ -380,7 +380,10 @@ impl App {
         let Some(tray) = &mut self.personal.tray else {
             return;
         };
-        if !std::mem::take(&mut tray.painted) || tray.notice()["displayed_ms"].is_number() {
+        if !std::mem::take(&mut tray.painted)
+            || !self.personal.cursor.related_ready()
+            || tray.notice()["displayed_ms"].is_number()
+        {
             return;
         }
         let Ok(req) = tray.ack_request("displayed") else {
@@ -397,68 +400,23 @@ impl App {
         }
     }
 
-    async fn tray_read(&self, client: &AdminClient, req: Value) -> Result<Value> {
-        let page = client.secretary(req).await?;
+    fn accept_tray_page(&mut self, page: Value) -> Result<Value> {
         if !self.personal.cursor.allows_related(&page) {
+            // A board write can rotate the epoch before its event arrives.
+            // A related response can fence the view, never authorize it.
+            if crate::console::snapshot::stamp(&page).is_some() {
+                self.personal_change(&page);
+            }
             return Err(STALE.into());
         }
         Ok(page)
     }
 
-    async fn tray_list(&self, client: &AdminClient, tray: &mut Tray, command: &str) -> Result<()> {
-        let mut anchor = tray.chosen()["assignment_ref"].clone();
-        match command {
-            "next" => {
-                tray.after
-                    .push(tray.page["cursor"].as_str().ok_or(STALE)?.to_owned());
-                anchor = Value::Null;
-            }
-            "previous" => {
-                tray.after.pop();
-                anchor = Value::Null;
-            }
-            "next_lane" | "previous_lane" => {
-                Tray::move_index(&mut tray.lane, LANES.len(), command == "next_lane");
-                tray.after.clear();
-                anchor = Value::Null;
-            }
-            "open" | "first" => {
-                tray.after.clear();
-            }
-            _ => {}
+    async fn tray_read(&mut self, client: &AdminClient, req: Value) -> Result<Value> {
+        if !self.personal.cursor.related_ready() {
+            return Err(STALE.into());
         }
-        let mut req = json!({"action":"personal.matters","lane":LANES[tray.lane]});
-        if let Some(id) = tray.after.last() {
-            req["after"] = json!(id);
-        }
-        let mut page = self.tray_read(client, req).await?;
-        if !tray.after.is_empty() && items(&page["items"]).is_empty() {
-            tray.after.clear();
-            page = self
-                .tray_read(
-                    client,
-                    json!({"action":"personal.matters","lane":LANES[tray.lane]}),
-                )
-                .await?;
-        }
-        if command == "open" && items(&page["items"]).is_empty() {
-            if let Some(i) = [2, 1, 3]
-                .into_iter()
-                .find(|&i| page["counts"][LANES[i]].as_u64().unwrap_or(0) > 0)
-            {
-                tray.lane = i;
-                page = self
-                    .tray_read(client, json!({"action":"personal.matters","lane":LANES[i]}))
-                    .await?;
-            }
-        }
-        tray.index = items(&page["items"])
-            .iter()
-            .position(|r| r["assignment_ref"] == anchor)
-            .unwrap_or(0);
-        tray.page = page;
-        tray.reset_detail();
-        Ok(())
+        self.accept_tray_page(client.secretary(req).await?)
     }
 
     pub(super) async fn tray_action(&mut self, client: &AdminClient, command: &str) -> Result<()> {
@@ -472,7 +430,8 @@ impl App {
         };
         match command {
             "open" | "reload" | "first" | "next" | "previous" | "next_lane" | "previous_lane" => {
-                self.tray_list(client, &mut tray, command).await?;
+                tray.load_list(command, async |req| self.tray_read(client, req).await)
+                    .await?;
             }
             "read" => {
                 if !tray.notice()["displayed_ms"].is_number() {
@@ -486,23 +445,8 @@ impl App {
                 self.personal.outbox.invalidate();
             }
             "detail" | "history" | "more_notices" => {
-                let mut req = tray.detail_query()?;
-                if command == "history" {
-                    req["before"] = tray.detail["history"]["before"].clone()
-                }
-                if command == "more_notices" {
-                    req["notice_after"] = tray.detail["notices"]["cursor"].clone()
-                }
-                let mut detail = self.tray_read(client, req).await?;
-                // A cursor can expire as notices are withdrawn. Return to
-                // a freshly authorized page, never resurrect cached notices.
-                if command == "more_notices"
-                    && items(&detail["notices"]["items"]).is_empty()
-                    && tray.matches(&detail)
-                {
-                    detail = self.tray_read(client, tray.detail_query()?).await?;
-                }
-                tray.install_detail(detail, command);
+                tray.load_detail(command, async |req| self.tray_read(client, req).await)
+                    .await?;
             }
             "go" | "pending" | "preview" | "confirm" | "result" => {
                 let fresh = self.tray_read(client, tray.detail_query()?).await?;
@@ -523,6 +467,81 @@ impl App {
 }
 
 impl Tray {
+    async fn load_list(
+        &mut self,
+        command: &str,
+        mut read: impl AsyncFnMut(Value) -> Result<Value>,
+    ) -> Result<()> {
+        let mut anchor = self.chosen()["assignment_ref"].clone();
+        match command {
+            "next" => {
+                self.after
+                    .push(self.page["cursor"].as_str().ok_or(STALE)?.to_owned());
+                anchor = Value::Null;
+            }
+            "previous" => {
+                self.after.pop();
+                anchor = Value::Null;
+            }
+            "next_lane" | "previous_lane" => {
+                Tray::move_index(&mut self.lane, LANES.len(), command == "next_lane");
+                self.after.clear();
+                anchor = Value::Null;
+            }
+            "open" | "first" => {
+                self.after.clear();
+            }
+            _ => {}
+        }
+        let mut req = json!({"action":"personal.matters","lane":LANES[self.lane]});
+        if let Some(id) = self.after.last() {
+            req["after"] = json!(id);
+        }
+        let mut page = read(req).await?;
+        if !self.after.is_empty() && items(&page["items"]).is_empty() {
+            self.after.clear();
+            page = read(json!({"action":"personal.matters","lane":LANES[self.lane]})).await?;
+        }
+        if command == "open" && items(&page["items"]).is_empty() {
+            if let Some(i) = [2, 1, 3]
+                .into_iter()
+                .find(|&i| page["counts"][LANES[i]].as_u64().unwrap_or(0) > 0)
+            {
+                self.lane = i;
+                page = read(json!({"action":"personal.matters","lane":LANES[i]})).await?;
+            }
+        }
+        self.index = items(&page["items"])
+            .iter()
+            .position(|r| r["assignment_ref"] == anchor)
+            .unwrap_or(0);
+        self.page = page;
+        self.reset_detail();
+        Ok(())
+    }
+
+    async fn load_detail(
+        &mut self,
+        command: &str,
+        mut read: impl AsyncFnMut(Value) -> Result<Value>,
+    ) -> Result<()> {
+        let mut req = self.detail_query()?;
+        if command == "history" {
+            req["before"] = self.detail["history"]["before"].clone()
+        }
+        if command == "more_notices" {
+            req["notice_after"] = self.detail["notices"]["cursor"].clone()
+        }
+        let mut detail = read(req).await?;
+        // A cursor can expire as notices are withdrawn. Return to
+        // a freshly authorized page, never resurrect cached notices.
+        if command == "more_notices" && items(&detail["notices"]["items"]).is_empty() {
+            detail = read(self.detail_query()?).await?;
+        }
+        self.install_detail(detail, command);
+        Ok(())
+    }
+
     pub fn has_result(&self) -> bool {
         self.detail["target"].is_object()
             && matches!(
