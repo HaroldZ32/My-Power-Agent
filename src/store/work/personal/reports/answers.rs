@@ -7,27 +7,32 @@ const STALE: &str = "stale_child_question";
 
 #[cfg(test)]
 thread_local! {
-    static TEST_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 // Exercise the complete synchronous mailbox protocol without changing the
 // daemon's environment or the opt-in seen by concurrent tests.
 #[cfg(test)]
-pub(in crate::store::work) fn with_receipts(test: impl FnOnce()) {
-    struct Reset(bool);
+pub(in crate::store::work) fn test_receipts(enabled: bool) -> impl Drop {
+    struct Reset(Option<bool>);
     impl Drop for Reset {
         fn drop(&mut self) {
             TEST_ENABLED.set(self.0);
         }
     }
-    let _reset = Reset(TEST_ENABLED.replace(true));
+    Reset(TEST_ENABLED.replace(Some(enabled)))
+}
+
+#[cfg(test)]
+pub(in crate::store::work) fn with_receipts(test: impl FnOnce()) {
+    let _reset = test_receipts(true);
     test();
 }
 
 pub(in crate::store::work) fn enabled() -> bool {
     #[cfg(test)]
-    if TEST_ENABLED.get() {
-        return true;
+    if let Some(enabled) = TEST_ENABLED.get() {
+        return enabled;
     }
     std::env::var("MPA_QUESTION_RECEIPTS").as_deref() == Ok("on")
 }

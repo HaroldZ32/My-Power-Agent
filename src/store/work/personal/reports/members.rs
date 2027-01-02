@@ -285,8 +285,11 @@ fn retire_open(db: &Connection, project: &str, b: &mut Board) -> Result<bool> {
         .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
     let mut refresh = false;
     let mut wakes = BTreeSet::new();
+    // A member referral has no other route when local replies are disabled.
+    // Return the question before delivery can retire the event on its own.
+    let enabled = answers::enabled();
     for e in events {
-        let denied = audience::access(db, &e.uid, &p, &e.fact.root, b)?.is_none();
+        let denied = !enabled || audience::access(db, &e.uid, &p, &e.fact.root, b)?.is_none();
         if denied || target(b, &e.fact).is_none() {
             refresh |= e.key.is_some();
             let status = if denied { "withheld" } else { "superseded" };

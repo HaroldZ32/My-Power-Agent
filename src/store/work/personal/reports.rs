@@ -340,6 +340,7 @@ impl Event {
         }
         if !matches!(self.state.as_str(), "pending" | "visible" | "acked")
             || matches!(root.state.as_str(), "ACCEPTED" | "CANCELLED")
+            || member && !answers::enabled()
         {
             return Ok(None);
         }

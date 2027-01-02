@@ -1,7 +1,12 @@
 use super::*;
+use reports::answers::test_receipts;
 use reports::members::{apply, offer};
 
 fn waiting_team(s: &mut Store) {
+    waiting_children(s, 4);
+}
+
+fn waiting_children(s: &mut Store, children: usize) {
     let root = dispatch(s, 1).remove(0);
     let note = mint_random_hex(8).unwrap();
     let opts = json!({"options":[mint_random_hex(8).unwrap(),mint_random_hex(8).unwrap()],
@@ -10,7 +15,7 @@ fn waiting_team(s: &mut Store) {
         b.orders[0].meeting_first = false;
         b.orders[0].state = "WAITING".into();
         b.orders[0].note = mint_random_hex(8).unwrap();
-        for i in 0..4 {
+        for i in 0..children {
             create(b, Some(&root), &mint_random_hex(8).unwrap());
             let child = b.orders.last_mut().unwrap();
             if i < 3 {
@@ -112,6 +117,7 @@ fn cards(s: &mut Store) -> Vec<Value> {
 
 #[test]
 fn member_question_only_the_observing_leader_can_refer_an_explicit_question() {
+    let _guard = test_receipts(true);
     let mut s = store();
     waiting_team(&mut s);
     let b = board(&s.db);
@@ -286,6 +292,117 @@ fn complete_referral(s: &mut Store, withdraw: bool, recover: bool) {
 }
 
 #[test]
+fn member_question_disable_after_restart_returns_each_delivery_stage_once() {
+    let _on = test_receipts(true);
+    for (ticks, state) in ["pending", "visible", "acked"].into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("channel.sqlite3");
+        let open = || Store::open(&path, 16, Default::default()).unwrap();
+        let mut s = open();
+        s.secretary(&json!({"action":"profile","role":"secretary",
+            "profile":{"harness":"pi","model":"fixture/bench"},"version":0}))
+            .unwrap();
+        waiting_children(&mut s, 1);
+        complete_referral(&mut s, false, false);
+        for _ in 0..ticks {
+            consume(&mut s, true).unwrap();
+        }
+        assert_eq!(count(&s.db, state), 1);
+        let before = board(&s.db);
+        let prior = reports(&s).pop().map(|mut row| {
+            reports::display_with_review(&s.db, &mut row, true).unwrap();
+            assert_eq!(row["order_receipt"]["status"], "current");
+            json!({"action":"personal.answer_order","order_report":row["request_id"],
+                "review":row["order_receipt"]["answer_review"],"choices":[1]})
+        });
+        assert_eq!(prior.is_some(), ticks > 0);
+        drop(s);
+
+        {
+            let _off = test_receipts(false);
+            let mut s = open();
+            if let Some(req) = &prior {
+                assert!(s.secretary(req).is_err());
+                let mut row = reports(&s).pop().unwrap();
+                reports::display_with_review(&s.db, &mut row, true).unwrap();
+                assert_eq!(row["order_receipt"], json!({"status":"unavailable"}));
+            }
+            let out = s
+                .secretary(&json!({"action":"tick","reports":true}))
+                .unwrap();
+            assert!(out
+                .events
+                .iter()
+                .any(|e| e.kind == "work_changed" && e.project_name == "delta"));
+            assert_eq!(count(&s.db, "withheld"), 1);
+            let after = board(&s.db);
+            assert_eq!(after.orders[0].state, "READY");
+            assert_eq!(after.orders[0].version, before.orders[0].version + 1);
+            assert_eq!(json!(after.orders[1]), json!(before.orders[1]));
+            assert_eq!(reports(&s).len(), usize::from(ticks > 0));
+            consume(&mut s, true).unwrap();
+            assert_eq!(board(&s.db).version, after.version);
+        }
+        let mut s = open();
+        consume(&mut s, true).unwrap();
+        assert_eq!(count(&s.db, "withheld"), 1);
+        assert_eq!(reports(&s).len(), usize::from(ticks > 0));
+        if let Some(req) = &prior {
+            assert!(s.secretary(req).is_err());
+        }
+        let next = s.work_control(WorkCommand::Next).unwrap().value;
+        assert_eq!(next["order_id"], before.orders[0].id);
+        assert_eq!(next["member_questions"][0]["raised"], false);
+        assert_eq!(
+            next["member_questions"][0]["question_id"],
+            json!(before.orders[1].question_id)
+        );
+    }
+}
+
+#[test]
+fn member_question_answer_resumes_the_member_then_wakes_the_leader() {
+    let _guard = test_receipts(true);
+    let mut s = store();
+    waiting_children(&mut s, 1);
+    complete_referral(&mut s, false, false);
+    let request = cards(&mut s).remove(0);
+    let saved = s.secretary(&request).unwrap().value;
+    assert_eq!(saved["status"], "answered");
+    let answered = board(&s.db);
+    assert_eq!(answered.orders[0].state, "WAITING");
+    assert_eq!(answered.orders[1].state, "READY");
+    {
+        let _off = test_receipts(false);
+        consume(&mut s, true).unwrap();
+        assert_eq!(s.secretary(&request).unwrap().value, saved);
+        assert_eq!(board(&s.db).version, answered.version);
+    }
+    let job = s.work_control(WorkCommand::Next).unwrap().value;
+    assert_eq!(job["owner"], "8382");
+    assert_eq!(job["order_id"], saved["id"]);
+    let q = &job["continuation"]["questions"][0];
+    assert_eq!(q["id"], request["review"]["question_id"]);
+    assert_eq!(q["answered_by"], "0");
+    assert_eq!(q["answer"], answered.orders[1].note);
+    assert_eq!(board(&s.db).orders[0].state, "WAITING");
+    let run = field(&job, "run").unwrap().to_owned();
+    s.work_control(WorkCommand::Stage {
+        run: run.clone(),
+        result: json!({"action":"submit","evidence":mint_random_hex(8).unwrap()}),
+    })
+    .unwrap();
+    let out = s.work_control(WorkCommand::Finish { run }).unwrap().value;
+    assert_eq!(out["state"], "SUBMITTED", "{out}");
+    let completed = board(&s.db);
+    assert_eq!(completed.orders[1].state, "SUBMITTED");
+    assert_eq!(completed.orders[0].state, "READY");
+    let next = s.work_control(WorkCommand::Next).unwrap().value;
+    assert_eq!(next["owner"], "8381");
+    assert_eq!(next["order_id"], answered.orders[0].id);
+}
+
+#[test]
 fn member_question_withdrawal_settles_the_actual_run_and_its_receipt() {
     reports::answers::with_receipts(|| {
         for recover in [false, true] {
@@ -305,6 +422,7 @@ fn member_question_withdrawal_settles_the_actual_run_and_its_receipt() {
 
 #[test]
 fn member_question_withdrawal_reappointment_and_revocation_reject_late_answers() {
+    let _guard = test_receipts(true);
     let mut s = store();
     waiting_team(&mut s);
     refer(&mut s, "raise_question", &[1], true, false).unwrap();
@@ -345,6 +463,7 @@ fn member_question_withdrawal_reappointment_and_revocation_reject_late_answers()
 
 #[test]
 fn member_question_requires_both_live_identities_at_answer_time() {
+    let _guard = test_receipts(true);
     for who in ["8381", "8382"] {
         let mut s = store();
         waiting_team(&mut s);
@@ -367,6 +486,7 @@ fn member_question_requires_both_live_identities_at_answer_time() {
 
 #[test]
 fn member_question_revocation_returns_pending_visible_and_acked_questions_once() {
+    let _guard = test_receipts(true);
     for ticks in 0..=2 {
         let mut s = store();
         waiting_team(&mut s);
