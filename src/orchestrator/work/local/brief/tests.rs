@@ -176,6 +176,8 @@ fn read_only_leader_preserves_participation_without_deciding_it_from_prose() {
         "result.actions",
         "write_paths:[]",
         "project_candidate action evidence",
+        "review_ref",
+        "requested sequence",
         "report the gap",
     ] {
         assert!(guidance.contains(field), "{field}");
@@ -216,6 +218,7 @@ fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
     assert!(preferred.contains(PREFERRED_REVIEW));
     assert!(preferred.contains(STAFFING));
     assert!(preferred.contains("false or absent"));
+    assert!(preferred.contains("no extra reviewer"));
     job["order"]["require_independent"] = json!(false);
     job["order"]["acceptance"] = json!(crate::store::mint_random_hex(10).unwrap());
     assert_eq!(leader_guidance(&job["order"]), preferred);
@@ -223,6 +226,8 @@ fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
     job["order"]["require_independent"] = json!(true);
     let required = leader_guidance(&job["order"]);
     assert!(required.contains(REQUIRED_REVIEW));
+    assert!(required.contains("eligible non-leader"));
+    assert!(required.contains("explain the missing capability and wait"));
     assert!(required.contains(STAFFING));
     assert!(required.contains("If forbidden or previously declined"));
     assert_eq!(required.matches("staffing.request").count(), 1);

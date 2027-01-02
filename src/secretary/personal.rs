@@ -638,6 +638,8 @@ impl ControlPlaneHandle {
             }
         }
         if let Some(Value::String(guidance)) = input.get_mut("planning_guidance") {
+            guidance.push(' ');
+            guidance.push_str(crate::store::action::Create::VERIFICATION_GUIDANCE);
             guidance.push_str(prompts::DELIVERY);
         }
         self.service_turn(role, &status, input, None).await
