@@ -263,7 +263,10 @@ pub(in crate::store::work) fn handoff_receipt(
         if limits["create"]["review"] == "before_dispatch" {
             return Ok(None);
         }
-        lines.push(format!("{} · {}", item["item"], r.id));
+        let Some(name) = r.project.as_deref() else {
+            return Ok(None);
+        };
+        lines.push(format!("{} · {} · {}", item["item"], name, r.id));
     }
     let status = "已登记，待总经理决定 · Registered, awaiting manager decision";
     Ok((!lines.is_empty()).then(|| format!("{status}\n{}", lines.join("\n"))))

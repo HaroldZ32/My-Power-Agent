@@ -267,20 +267,25 @@ impl Input<'_> {
     }
 
     fn project(&self, db: &Connection, delta: &Value, r: &mut Record) -> Result<()> {
+        // A name is a typed directory key, never extracted from a goal or message.
+        // Resolve against this turn first. A live lookup by name alone could bind
+        // the delegation to a replacement created after the human sent the turn.
+        let target = delta.get("project_name");
+        let reference = delta.get("project_ref");
         if delta.get("new_project").is_some() {
-            if delta.get("project_ref").is_some() || (r.uid.is_some() && r.creation.is_none()) {
+            if target.is_some() || reference.is_some() || (r.uid.is_some() && r.creation.is_none())
+            {
                 return conflict("assignment_project_bound");
             }
             let name = field(delta, "new_project")?;
             validate_project_name(name)?;
             r.project = Some(name.to_owned());
         }
-        if let Some(uid) = delta.get("project_ref") {
-            let id = uid.as_str().ok_or_else(reject)?;
-            if r.uid.as_deref().is_some_and(|old| old != id) || r.creation.is_some() {
-                return conflict("assignment_project_bound");
+        if target.is_some() || reference.is_some() {
+            if target.is_some_and(|v| !v.is_string()) || reference.is_some_and(|v| !v.is_string()) {
+                return Err(reject());
             }
-            let frozen = ["project_refs", "goal_refs"]
+            let mut entries = ["project_refs", "goal_refs"]
                 .into_iter()
                 .flat_map(|key| self.turn[key].as_array().into_iter().flatten())
                 .filter(|p| {
@@ -289,8 +294,20 @@ impl Input<'_> {
                             && dispatch_capable(&r.authority["capability"])
                             && self.turn["business_reads"] == true
                 })
-                .find(|p| p["project_ref"] == id)
+                .filter(|p| match target {
+                    Some(name) => p["project"] == *name,
+                    None => Some(&p["project_ref"]) == reference,
+                });
+            let frozen = entries
+                .next()
                 .ok_or_else(|| Error::Conflict("assignment_project_unavailable".into()))?;
+            if entries.next().is_some() || reference.is_some_and(|v| *v != frozen["project_ref"]) {
+                return conflict("assignment_project_unavailable");
+            }
+            let id = field(frozen, "project_ref")?;
+            if r.uid.as_deref().is_some_and(|old| old != id) || r.creation.is_some() {
+                return conflict("assignment_project_bound");
+            }
             let name = field(frozen, "project")?;
             if !self
                 .live
@@ -343,6 +360,7 @@ impl Input<'_> {
             &[
                 "item",
                 "project_ref",
+                "project_name",
                 "new_project",
                 "goal",
                 "intent",
@@ -442,6 +460,7 @@ impl Input<'_> {
                 delta,
                 &[
                     "project_ref",
+                    "project_name",
                     "new_project",
                     "goal",
                     "intent",
@@ -500,9 +519,10 @@ impl Input<'_> {
             .filter(|i| *i > 0)
             .ok_or_else(|| Error::Request("invalid_assignment_item".into()))?;
         let digest = sha256_hex(&args.to_string());
-        if let Some((id, op, revision, old, answer, intent)) = db
+        if let Some((id, op, revision, old, answer, intent, target)) = db
             .query_row(
-                "SELECT a.id,a.operation_id,r.revision,r.digest,r.authority->>'$.answer.resume',r.intent FROM assignment_revisions r
+                "SELECT a.id,a.operation_id,r.revision,r.digest,r.authority->>'$.answer.resume',r.intent,
+                    CASE WHEN r.project_uid=a.bound_uid THEN r.project END FROM assignment_revisions r
              JOIN assignments a ON a.id=r.assignment_id WHERE r.turn=? AND r.kind=? AND r.item=?",
                 params![key, kind, item],
                 |row| {
@@ -511,6 +531,7 @@ impl Input<'_> {
                         row.get::<_, String>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, String>(3)?,row.get::<_,Option<String>>(4)?,row.get::<_,String>(5)?,
+                        row.get::<_,Option<String>>(6)?,
                     ))
                 },
             )
@@ -524,7 +545,7 @@ impl Input<'_> {
             if !stored.visible(db, field(&self.turn["to"], "identity")?)? {
                 return not_found("assignment_not_found");
             }
-            let mut reply = receipt(&stored, &op, revision, item, kind, json!(intent));
+            let mut reply = receipt(&stored, &op, revision, item, kind, json!(intent), target.as_deref());
             if revision == stored.revision && !stored.reviews.is_empty() {
                 if let Some(review) = issuance::pending_review(db, &stored)? {
                     reply["review"] = review;
@@ -606,7 +627,16 @@ impl Input<'_> {
         if !outbox::register(db, &r.id)? {
             return conflict("assignment_registration_failed");
         }
-        let mut reply = receipt(&r, &r.operation, r.revision, item, kind, json!(r.intent));
+        let target = r.uid.as_ref().and(r.project.as_deref());
+        let mut reply = receipt(
+            &r,
+            &r.operation,
+            r.revision,
+            item,
+            kind,
+            json!(r.intent),
+            target,
+        );
         if disclosed {
             // An unavailable route or a failed card write rolls the entire
             // tool call back, including every earlier item in this batch.
@@ -616,13 +646,25 @@ impl Input<'_> {
     }
 }
 
-fn receipt(r: &Record, op: &str, revision: i64, item: i64, kind: &str, intent: Value) -> Value {
+fn receipt(
+    r: &Record,
+    op: &str,
+    revision: i64,
+    item: i64,
+    kind: &str,
+    intent: Value,
+    target: Option<&str>,
+) -> Value {
     let state = match kind {
         "withdraw" => "withdrawn",
         "revise" => "revised",
         _ => "registered",
     };
     let mut reply = json!({"state":state,"assignment_ref":r.id,"operation_id":op,"revision":revision,"item":item});
+    // A replay of a previous revision must not borrow a later revision's target.
+    if let Some(name) = target.filter(|_| kind != "withdraw" && r.creation.is_none()) {
+        reply["project_name"] = json!(name);
+    }
     // The planning role describes this revision's policy, never a current seat or acceptance.
     if kind != "withdraw" {
         if intent == "staff" {

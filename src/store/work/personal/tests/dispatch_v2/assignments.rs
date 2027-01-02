@@ -775,6 +775,32 @@ fn assignment_field_errors_allow_the_same_item_to_be_corrected_without_reserving
 }
 
 #[test]
+fn assignment_target_revision_never_backfills_the_unbound_receipt() {
+    let (mut s, t, spec) = setup();
+    let mut first = create(&t, &spec, 1);
+    first["args"].as_object_mut().unwrap().remove("project_ref");
+    let initial = s.secretary(&first).unwrap().value;
+    assert_eq!(initial["blocked"], "project_required");
+    assert!(initial.get("project_name").is_none());
+    let revision = invoke(
+        &t,
+        "assignment_revise",
+        &json!({
+            "item":1, "assignment_ref":initial["assignment_ref"],"expected_revision":1,
+            "changes":{"project_name":"delta"}
+        }),
+    );
+    let revised = s.secretary(&revision).unwrap().value;
+    assert_eq!(revised["project_name"], "delta");
+    assert_eq!(revised["revision"], 2);
+    assert_eq!(revised["operation_id"], initial["operation_id"]);
+    let replay = s.secretary(&first).unwrap().value;
+    assert_eq!(replay["revision"], 1);
+    assert!(replay.get("project_name").is_none());
+    assert_eq!(count(&s.db, "assignment_revisions"), 2);
+}
+
+#[test]
 fn assignment_receipt_requires_a_project_for_delegation_and_resumes_the_same_item() {
     for intent in ["record", "staff", "execute", "create"] {
         let (mut s, t, spec) = setup();

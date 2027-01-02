@@ -98,6 +98,22 @@ pub(super) fn order_control_fields(action: &Value) -> Option<Vec<&'static str>> 
     Some(fields)
 }
 
+// Legacy store requests can still contain an authenticated UID. At the
+// model boundary choose by name only, including nested batch and edit fields.
+pub(super) fn opaque_assignment_target(req: &Value) -> bool {
+    let opaque = |item: &Value| item.get("project_ref").is_some();
+    match req["op"].as_str() {
+        Some("assignment_create") => {
+            opaque(req)
+                || req["items"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(opaque))
+        }
+        Some("assignment_revise") => opaque(&req["changes"]),
+        _ => false,
+    }
+}
+
 // Validation failures are structured. Never echo submitted fields or alter
 // a goal, grant or assignment to repair a request on the model's behalf.
 pub(super) fn intake_hint(tool: &str, code: &str) -> Option<&'static str> {
@@ -108,6 +124,7 @@ pub(super) fn intake_hint(tool: &str, code: &str) -> Option<&'static str> {
         return None;
     }
     Some(match code {
+        "assignment_project_name_required" if tool != "assignment_withdraw" => "No changes were made. For each existing project use project_name, the exact name from its project_refs entry. Omit project_ref. Keep the same items and goals. Ask only if the intended project is unclear.",
         "assignment_route_requires_override" if tool=="assignment_create" => "No item was registered by this call. route selects dispatch authority. For manager dispatch to the project leader, omit constraints.route and keep leadership requirements in goal. If the human explicitly requested bypass, preserve that request and report missing authority. Never infer bypass from the recipient.",
         "invalid_assignment_assignee_ref" if tool=="assignment_create" => "No item was registered by this call. The current leader receives the root order without constraints.assignee_ref. For another specified member, use only their verified assignee_ref from this project's team_names. If unavailable, report the blocker. Never drop a requested member.",
         "assignment_work_kind_required" if tool=="assignment_create" => "No item was registered by this call. For each execution item supply constraints.work_kind as read_only for work without file edits or change for file modifications. Preserve the requested scope, route and item numbers.",
@@ -122,7 +139,7 @@ pub(super) fn intake_hint(tool: &str, code: &str) -> Option<&'static str> {
         "invalid_assignment_batch" if tool == "assignment_create" => "Supply 1 to 16 complete items, each with item, intent and goal. Use only the top-level fields advertised for this batch.",
         "invalid_arrangement" if tool == "assignment_create" => "No item was registered by this call. An arrangement selects distinct execution items from this batch by their item numbers. Include a required anchor. Use only selected items for joint checks and their verifier. Do not drop a joint requirement.",
         "assignment_source_sealed" if tool == "assignment_create" => "This coordinated intake cannot be expanded or relabeled. Use the original receipts. Never resend that work or silently split a joint request.",
-        "invalid_assignment_fields" if tool=="assignment_create" => "Give each new goal item, intent and goal. Use project_ref for an existing project, new_project only for a new one. Optional fields are constraints, paused and source_indices. Keep planning details in goal and constraints.restrictions. Do not change scope or retry unchanged.",
+        "invalid_assignment_fields" if tool=="assignment_create" => "Give each new goal item, intent and goal. Use project_name for an existing project, new_project only for a new one. Optional fields are constraints, paused and source_indices. Keep planning details in goal and constraints.restrictions. Do not change scope or retry unchanged.",
         "invalid_assignment_fields" if tool=="assignment_revise" => "Use item, assignment_ref, expected_revision and changes. Provide only changed fields inside changes. Preserve all other requirements.",
         "invalid_assignment_fields" => "Withdrawal takes only item, assignment_ref and expected_revision.",
         _ => return None,
@@ -132,6 +149,33 @@ pub(super) fn intake_hint(tool: &str, code: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assignment_target_rejects_opaque_references_only_on_model_writes() {
+        let uid = json!({"project_ref":"a"});
+        let named = json!({"project_name":"one"});
+        for request in [
+            json!({"op":"assignment_create","project_ref":"a"}),
+            json!({"op":"assignment_create","items":[named,uid]}),
+            json!({"op":"assignment_revise","changes":uid}),
+            json!({"op":"assignment_revise","changes":{"project_name":"one","project_ref":"a"}}),
+        ] {
+            assert!(opaque_assignment_target(&request));
+            assert!(intake_hint(
+                request["op"].as_str().unwrap(),
+                "assignment_project_name_required"
+            )
+            .is_some());
+        }
+        for request in [
+            json!({"op":"assignment_create","items":[named,{"new_project":"two"}]}),
+            json!({"op":"assignment_revise","changes":named}),
+            json!({"op":"assignment_read","project_ref":"a"}),
+            json!({"op":"chat_lookup","project_ref":"a"}),
+        ] {
+            assert!(!opaque_assignment_target(&request));
+        }
+    }
 
     #[test]
     fn reviewed_order_recovery_only_lists_the_selected_control_fields() {
