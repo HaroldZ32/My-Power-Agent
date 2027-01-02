@@ -134,6 +134,12 @@ fn assignment_execution_tracks_member_review_rework_and_final_acceptance() {
     .unwrap();
     let rework = current(&s);
     assert_eq!(rework["phase"], "rework", "{rework}");
+    s.db.execute("UPDATE projects SET status='paused' WHERE name='delta'", [])
+        .unwrap();
+    assert_eq!(current(&s)["phase"], "blocked");
+    s.db.execute("UPDATE projects SET status='active' WHERE name='delta'", [])
+        .unwrap();
+    assert_eq!(current(&s), rework);
     let uid = knowledge::uid(&s.db, "delta").unwrap();
     s.db.execute(
         "INSERT INTO project_pauses VALUES(?,'0',?,?)",

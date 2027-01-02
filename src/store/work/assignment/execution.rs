@@ -153,7 +153,7 @@ fn phase(
 ) -> Result<(Phase, bool)> {
     use Phase::*;
     let mut active = None;
-    let mut blocked = board.dispatch.paused();
+    let mut blocked = false;
     let mut decision = false;
     let mut reconcile = false;
     for order in board
@@ -222,12 +222,11 @@ fn phase(
         "SUBMITTED" => Submitted,
         _ if active == Some(Running) => Running,
         _ if active == Some(Claimed) => Claimed,
+        _ if p.status != "active" || board.dispatch.paused() => Blocked,
         // A leader can be ready to handle failed or obstructed children.
         // Only the leader's own dispatch fence can prevent that work.
         "READY"
-            if p.status == "active"
-                && !board.dispatch.paused()
-                && board.dispatch_blocker(root, p).is_none()
+            if board.dispatch_blocker(root, p).is_none()
                 && matches!(board.dispatch.reason(root), None | Some("queued")) =>
         {
             if root.feedback.is_empty() {
@@ -236,10 +235,10 @@ fn phase(
                 Rework
             }
         }
-        _ if blocked || p.status == "paused" => Blocked,
+        "READY" => Blocked,
+        _ if blocked => Blocked,
         "WAITING" => Waiting,
-        "READY" if !root.feedback.is_empty() => Rework,
-        "READY" | "DRAFT" => Queued,
+        "DRAFT" => Queued,
         _ => Unverified,
     };
     Ok((phase, reconcile))

@@ -69,6 +69,8 @@ pub(in crate::store::work::assignment) fn alerts_for(
 ) -> Result<Vec<Value>> {
     let mut stmt=db.prepare("SELECT o.assignment_id,o.target,o.dedup,s.item FROM assignment_outbox o
         JOIN assignments s ON s.id=o.assignment_id AND s.withdrawn_ms IS NULL
+        JOIN assignment_revisions v ON v.assignment_id=s.id AND v.revision=s.revision
+        JOIN chat_sessions c ON c.identity=s.audience AND c.session=v.authority->>'session'
         WHERE o.kind='notify' AND o.state='done' AND s.audience=?1 AND o.target->>'$.notify.audience'=?1
           AND (?3 IS NULL OR s.id=?3) AND o.receipt->>'inbox'=1 AND o.receipt->>'resolved_ms' IS NULL
           AND (o.target->>'$.notify.event'='manager_attention' OR
