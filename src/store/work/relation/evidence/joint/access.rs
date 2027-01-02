@@ -201,6 +201,9 @@ pub(in crate::store::work) fn approve(
     let mut preview = json!(effect);
     preview["state"] = json!("preview");
     preview["purpose"] = json!(purpose);
+    if personal::manager_queue::verification::enabled() {
+        preview["manager_recommended"] = json!(c.manager_selection.is_some());
+    }
     preview["format"] = json!(projection::FORMAT);
     preview["environment"] = json!(c.environment);
     preview["providers"] = Value::Array(providers);
