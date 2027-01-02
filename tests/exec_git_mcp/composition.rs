@@ -178,6 +178,11 @@ fn snapshot_composition_freezes_selected_versions_across_restart() {
 fn snapshot_composition_rejects_unaccepted_selection_and_spoofed_citation() {
     for (script, note, state) in [
         (
+            SELECT_ONE.replace("integrate=dict(", "integration=dict("),
+            "misplaced_integration_field",
+            "SUBMITTED",
+        ),
+        (
             SELECT_ONE.replace("wait(accept)", "wait()"),
             "integration_requires_acceptance",
             "SUBMITTED",
@@ -407,9 +412,19 @@ fn snapshot_leader_previews_integration_before_the_review_run_is_captured() {
     if not job.get("integration"):
         integrate=dict(orders=[items[0]["id"]])
         if VERIFY:integrate.update(verifier="63",independent=True,checks="read data")
+        misplaced=dict(action="wait",note="pending",integration=integrate)
+        bad=call("project_work",action="preview",result=misplaced)
+        assert bad["error"]=="misplaced_integration_field" and "result.integrate" in bad["next"],bad
+        valid=call("project_work",action="preview",result=dict(wait(*reviews),integrate=integrate))
+        assert valid["status"]=="preflight",valid
+        bad=call("project_work",action="confirm",result=misplaced,review_id=valid["review_id"],request_id="bad")
+        assert bad["error"]=="misplaced_integration_field",bad
+        assert items==children()
         return dict(wait(*reviews),integrate=integrate)
     assert job["integration"]["snapshot_id"]==snap["input"]
     result=dict(action="submit",actions=reviews,integration_id=job["integration"]["id"],evidence="verified")
+    bad=call("project_work",action="preview",result=dict(result,integration=job["integration"]))
+    assert bad["error"]=="misplaced_integration_field",bad
     bad=call("project_work",action="preview",result=dict(result,integration_id="stale"))
     assert bad["error"]=="integration_not_selected",bad
     preview=call("project_work",action="preview",result=result)

@@ -3272,6 +3272,17 @@ impl Board {
         if !self.dispatch.permits(&self.orders[index]) {
             return conflict("write_permission_changed");
         }
+        // order.integration is read-only. Silently dropping it from a leader's
+        // result could commit child reviews and turn the wait into a question.
+        // Reject the whole batch in both preflight and final completion.
+        if p.snapshot_id.is_some()
+            && self.leader(actor)
+            && self.orders[index].parent.is_none()
+            && matches!(reply["action"].as_str(), Some("wait" | "submit"))
+            && reply.get("integration").is_some()
+        {
+            return invalid("misplaced_integration_field");
+        }
         let continuing = flag(reply, "continue")?;
         if continuing
             && (!self.leader(actor)
