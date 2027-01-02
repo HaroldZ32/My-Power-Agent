@@ -22,6 +22,16 @@ pub(in crate::store) use requests::plans::project::{
     record_chat_plan_step, record_project_plan_step, verify_executing_chat_plan,
 };
 pub(super) use requests::plans::seats::manager as manager_seats;
+
+// Project exactly the draft that the approval path could still consume.
+// Never hand the personal request body to the home list.
+pub(super) fn current_manager_review(db: &Connection, id: &str) -> Result<bool> {
+    match requests::get(db, id).and_then(|card| manager_seats::check(db, &card)) {
+        Ok(()) => Ok(true),
+        Err(e @ Error::Storage(_)) => Err(e),
+        Err(_) => Ok(false),
+    }
+}
 pub(super) use requests::plans::{inquiry, message, perform};
 pub(super) use requests::platform;
 pub(super) use requests::v2::{
