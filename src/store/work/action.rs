@@ -126,6 +126,17 @@ pub struct Create {
 }
 
 impl Create {
+    pub const VERIFICATION_GUIDANCE: &str = concat!(
+        "Omit require_independent for the project leader's own review of a member's work. ",
+        "Set require_independent=true on the same item only when the human requires additional independent verification. ",
+        "This requires a non-leader who contributed to none of the inputs or conflict resolutions to verify the candidate snapshot or Git commit. ",
+        "Keep the requirement and report the gap if the verifier or candidate is unavailable."
+    );
+
+    pub(crate) fn require_independent_schema() -> Value {
+        json!({"type":"boolean","default":false,"description":Self::VERIFICATION_GUIDANCE})
+    }
+
     /// Do not echo even purported IDs here. The transaction may add references
     /// it has already resolved in the current audience.
     pub fn safe_args(&self) -> Value {

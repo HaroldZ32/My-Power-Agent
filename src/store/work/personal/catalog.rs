@@ -441,7 +441,7 @@ pub fn personal_chat_tools(
                     "acceptance":{"type":"string"},
                     "verification":{"type":"string"},
                     "write_paths":{"type":"array","items":{"type":"string"},"description":"For change include only paths specified by the human. Omit unknown paths."},
-                    "require_independent":{"type":"boolean"},
+                    "require_independent":crate::store::action::Create::require_independent_schema(),
                     "dispatch":{"type":"string","enum":["register","queue","execute","hold"]},
                     "note":{"type":"string"}
                 }),

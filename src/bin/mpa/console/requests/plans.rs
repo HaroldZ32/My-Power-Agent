@@ -393,17 +393,13 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
                 lines.push(format!("{} · {}", tr(en, zh), label(path)));
             }
         }
-        for (key, en, zh) in [
-            ("reserve_decision", "Reserve the decision", "由用户拍板"),
-            (
-                "require_independent",
-                "Independent verification",
-                "独立复验",
-            ),
-            ("no_reply", "No follow-up", "无需续答"),
+        for (key, description) in [
+            ("reserve_decision", tr("Reserve the decision", "由用户拍板")),
+            ("require_independent", goal::independent_review()),
+            ("no_reply", tr("No follow-up", "无需续答")),
         ] {
             if input[key] == true {
-                lines.push(tr(en, zh).into());
+                lines.push(description.into());
             }
         }
         return;
@@ -1134,6 +1130,20 @@ fn v2_direct_review_names_the_route_and_recipient() {
         tr("direct dispatch", "直接派单"),
     ] {
         assert!(panel.contains(field), "{panel}");
+    }
+}
+
+#[test]
+fn v2_direct_review_distinguishes_a_required_independent_verifier() {
+    for required in [Value::Null, Value::Bool(false), Value::Bool(true)] {
+        let card = serde_json::json!({"kind":"plan",
+            "effect":{"kind":"goal","action":"create","secretary_direct":true,
+                "leader":"8381","assignee":"8382","target":{"project":"delta","instance":"uid-1"},
+                "input":{"item":1,"work_kind":"read_only","require_independent":required}}});
+        assert_eq!(
+            review(&card).contains(goal::independent_review()),
+            required == true
+        );
     }
 }
 

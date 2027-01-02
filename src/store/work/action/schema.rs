@@ -55,22 +55,16 @@ fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
         "review":Review::schema(),"dispatch":Dispatch::schema(),"route":Route::schema(),
         "assignee_ref":reference(),"meeting_when":MeetingWhen::schema(),
         "reserve_decision":{"type":"boolean"},"delivery":Delivery::schema(),
-        "write_scope":scope,"require_independent":{"type":"boolean"},"no_reply":{"type":"boolean"}
+        "write_scope":scope,"require_independent":Create::require_independent_schema(),"no_reply":{"type":"boolean"}
     });
     properties["item"]["description"] = json!("Stable number within this action and source. Defaults to the array position or 1. Reuse on retry.");
     properties["after"]["description"] =
         json!("Prerequisite receipts from registered operations or items in this batch. Without a dependency, separate orders can run concurrently.");
-    properties["outcome"]["description"] = json!("Only the requested result for this item.");
+    properties["outcome"]["description"] = json!("Requested result for this item, including who must contribute, who must review, in what order and which checks are required.");
     properties["dispatch"]["default"] = json!(Dispatch::Execute);
     properties["route"]["default"] = json!(Route::Appointed);
     properties["route"]["description"] = json!("Use appointed by default. Select leader only when the human explicitly requests direct dispatch.");
     properties["review"]["default"] = json!(Review::Policy);
-    properties["require_independent"]["default"] = json!(false);
-    properties["require_independent"]["description"] = json!(concat!(
-        "Set true on the order producing a deliverable that needs independent verification. ",
-        "Verification of its integrated candidate is part of this order. ",
-        "Include the checks and any required verifier in the same outcome."
-    ));
     properties["delivery"]["default"] = json!(Delivery::Policy);
     properties["delivery"]["description"] = json!(concat!(
         "policy leaves future delivery subject to a separate authorization and grants none now. ",

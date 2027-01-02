@@ -1,5 +1,12 @@
 use super::*;
 
+pub(super) fn independent_review() -> &'static str {
+    tr(
+        "Independent verification required by a team member other than the leader or any contributor",
+        "需另由一名未参与产出的组员独立核验，负责人复核不能替代",
+    )
+}
+
 fn action(v: &Value) -> &'static str {
     match text(&v["action"]) {
         "create" => tr("Create goal", "创建目标"),
@@ -168,7 +175,7 @@ pub(super) fn review(e: &Value, lines: &mut Vec<String>) {
         )
     });
     if o["require_independent"] == true {
-        lines.push(tr("Independent verification required", "要求独立验证").into())
+        lines.push(independent_review().into())
     }
     if o["result"].is_string() {
         lines.push(format!(
