@@ -62,13 +62,19 @@ fn submit() -> Value {
 
 #[test]
 fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
-    for job in [claim(), review()] {
+    for job in [claim(), review(), submit()] {
         let guidance = leader_guidance(&job["order"]);
         assert!(guidance.contains(PREFERRED_REVIEW));
-        assert!(snapshot(&job).unwrap().contains(&guidance));
+        let short = snapshot(&job).unwrap();
+        assert!(short.contains(&guidance));
+        assert!(short.contains("staffing.request"));
+        assert!(short.contains("mandatory check"));
+        assert!(!short.contains("The author may verify unless"));
     }
     for job in [member_claim(delivery()), member_claim(verification())] {
-        assert!(!snapshot(&job).unwrap().contains(PREFERRED_REVIEW));
+        let short = snapshot(&job).unwrap();
+        assert!(!short.contains(PREFERRED_REVIEW));
+        assert!(!short.contains("staffing.request"));
     }
 
     let mut job = claim();
