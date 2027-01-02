@@ -247,7 +247,12 @@ pub(super) fn finish(db: &Connection, run: &str, _reply: &Value, order: &mut Ord
     };
     let mut settlement = retries::Outcome::Finished(None);
     let state = match order.state.as_str() {
-        "CANCELLED" => "cancelled",
+        "CANCELLED" => {
+            // A cancellation never establishes that the host was not sent
+            // work. Keep the reservation just as an explicit cancel does.
+            settlement = retries::Outcome::Unknown;
+            "cancelled"
+        }
         "FAILED"
             if prior == "claimed"
                 && (cause.as_deref() == Some(AttemptFault::Startup.code())

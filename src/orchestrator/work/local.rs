@@ -381,6 +381,11 @@ impl ControlPlaneHandle {
                     json!({"action":"wait","note":format!("Missing accepted dependency commit {sha} in workspace. Restore the branch before resuming.")}),
                 );
             }
+            if let Some(input) = job.get("git_input") {
+                if input["head"] != json!(head) || input["base"] != json!(base) {
+                    return Err(self.attempt_failure(run, AttemptFault::Startup).await);
+                }
+            }
             let permission = &job["order"]["scope_request"];
             if permission["status"] == "approved"
                 && permission["resumed"] == job["run"]

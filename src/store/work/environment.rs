@@ -43,6 +43,9 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
         "profile_id":seat["profile_id"],"profile_revision":seat["revision"],
         "harness":seat["harness"],"requested_effort":seat["effort"],"requested_model":seat["model"].as_str().and_then(crate::orchestrator::environment::model)
     });
+    if let Some(input) = job.get("git_input") {
+        claim["git_input"] = input.clone();
+    }
     // Numeric IDs may be reassigned after a person is removed. Preserve
     // the identity observed at admission for attribution across renames.
     let identity: Option<String> = db
