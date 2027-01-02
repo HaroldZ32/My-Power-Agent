@@ -165,6 +165,34 @@ fn text_delivery_keeps_copyable_results_separate_from_internal_checks() {
 }
 
 #[test]
+fn read_only_leader_preserves_participation_without_deciding_it_from_prose() {
+    let mut job = claim();
+    job["order"]["read_only"] = json!(true);
+    let guidance = text_delivery(&job["order"]);
+    for field in [
+        "order.dispatch_scope.assignee",
+        "no member participation is required",
+        "result.action wait",
+        "result.actions",
+        "write_paths:[]",
+        "project_candidate action evidence",
+        "report the gap",
+    ] {
+        assert!(guidance.contains(field), "{field}");
+    }
+    for assignee in [Value::Null, json!("member")] {
+        job["order"]["dispatch_scope"]["assignee"] = assignee;
+        for field in ["outcome", "scope", "acceptance"] {
+            job["order"][field] = json!(crate::store::mint_random_hex(12).unwrap());
+        }
+        assert_eq!(text_delivery(&job["order"]), guidance);
+        assert!(snapshot(&job).is_none());
+    }
+    let child = member_claim(json!({"owner":"member","parent":"root","read_only":true}));
+    assert!(text_delivery(&child["order"]).is_empty());
+}
+
+#[test]
 fn verification_preference_is_shared_without_creating_a_staffing_requirement() {
     for job in [claim(), review(), submit()] {
         let guidance = leader_guidance(&job["order"]);

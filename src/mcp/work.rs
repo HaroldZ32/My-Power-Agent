@@ -131,11 +131,11 @@ pub(super) fn definition(leader: bool, snapshot: bool, verification: bool) -> Va
             "required":["scope","acceptance","verification","write_paths"],
             "properties":{"scope":text,"acceptance":text,"verification":text,"write_paths":paths}
         });
-        fields["actions"] = json!({"type":"array","description":"Optional ordered batch. create requires owner, outcome, scope and acceptance. accept and rework refer to an inspected child by id, with note and its review_ref.",
+        fields["actions"] = json!({"type":"array","description":"For member contributions, use wait with create entries specifying owner, outcome, scope and acceptance. Use write_paths:[] for read-only work. accept and rework refer to an inspected child by id, with note and its review_ref.",
             "items":{"type":"object","additionalProperties":true,"required":["action"],
                 "properties":{
                     "action":{"type":"string","description":"Child or project action inside this result."},
-                    "id":id,"owner":{"type":"string","description":"Eligible member seat ID from this project."},
+                    "id":id,"owner":{"type":"string","description":"Eligible project member seat ID. Honor the requested participants and order.dispatch_scope.assignee for the contributor."},
                     "outcome":text,"scope":text,"acceptance":text,"note":text,
                     "review_ref":id,
                     "ref":{"type":"string","description":"Optional new child reference in this batch."},
@@ -346,6 +346,16 @@ mod tests {
                 for field in ["owner", "outcome", "scope", "acceptance"] {
                     assert_eq!(child[field]["type"], "string");
                 }
+                assert!(child["owner"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("order.dispatch_scope.assignee"));
+                assert_eq!(child["write_paths"]["type"], "array");
+                assert!(child["write_paths"].get("minItems").is_none());
+                assert!(result["actions"]["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("write_paths:[]"));
                 assert_eq!(child["depends_on"]["type"], "array");
                 assert_eq!(child["review_ref"]["type"], "string");
                 assert_eq!(
