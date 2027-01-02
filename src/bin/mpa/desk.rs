@@ -284,12 +284,14 @@ pub(super) async fn dispatch(line: &str) -> Result<()> {
 }
 
 pub(super) async fn run(args: &[&str]) -> Result<()> {
-    let legacy = args == ["--legacy"];
-    if !args.is_empty() && !legacy {
-        return dispatch(&args.join(" ")).await;
-    }
+    let launch = match args {
+        [] => console::Launch::Conversation,
+        ["--legacy"] => console::Launch::Legacy,
+        ["--quiet-assignments"] => console::Launch::QuietAssignments,
+        _ => return dispatch(&args.join(" ")).await,
+    };
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        return console::run(legacy).await;
+        return console::run(launch).await;
     }
     menu::run().await
 }

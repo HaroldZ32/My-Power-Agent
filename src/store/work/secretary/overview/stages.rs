@@ -94,10 +94,10 @@ impl Project<'_> {
     // Decisions are an overlay. A parent waiting on its children, a meeting,
     // or a staffing request is not another independent user decision.
     fn classify<'a>(&'a self, o: &'a Order, progress: &'a Progress<'_>) -> Stage<'a> {
-        let mut blockers = if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED" | "SUBMITTED") {
-            vec![]
-        } else {
-            self.board.blockers_for_status(o, self.status)
+        let mut blockers = match o.state.as_str() {
+            "SUBMITTED" if self.board.input_blocked(o) => vec![relation::required::BLOCKED.into()],
+            "ACCEPTED" | "CANCELLED" | "SUBMITTED" => vec![],
+            _ => self.board.blockers_for_status(o, self.status),
         };
         let (phase, mut next) = self.activity.phase(self.board, o, &mut blockers);
         let child_wait = progress
@@ -208,7 +208,18 @@ impl Project<'_> {
                 }
             }
         }
+        if matches!(phase, "queued" | "failed" | "user_review")
+            && blockers.iter().any(|v| v == relation::required::BLOCKED)
+        {
+            actor = "user";
+            next = if phase == "user_review" {
+                "rework_required_input"
+            } else {
+                relation::required::BLOCKED
+            };
+        }
         let decision = phase == "user_review"
+            || next == relation::required::BLOCKED
             || next == "add_member"
             || (o.approval && phase == "queued")
             || (phase == "waiting" && actor == "user" && matches!(next, "answer" | "scope_review"));

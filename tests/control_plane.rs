@@ -2149,6 +2149,20 @@ async fn publication_preview_is_closed_by_default_even_on_the_local_socket() {
             .unwrap_err();
         assert!(error.contains("version_evidence_disabled"), "{error}");
     }
+    for action in ["relation.input.review", "relation.input.set"] {
+        let error = unix
+            .work("unavailable", json!({"action":action}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("required_input_disabled"), "{error}");
+    }
+    for action in ["relation.input.get", "relation.input.release"] {
+        let error = unix
+            .work("unavailable", json!({"action":action}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("project_not_found"), "{error}");
+    }
 }
 
 const VERSION_EVIDENCE_ACTIONS: [&str; 6] = [
@@ -2229,6 +2243,18 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
     let queue = http.work_queue("proj-rest").await.unwrap();
     assert_eq!(queue.project_name, "proj-rest");
     assert_eq!(queue.revision, 0);
+    for action in [
+        "relation.input.review",
+        "relation.input.set",
+        "relation.input.get",
+        "relation.input.release",
+    ] {
+        let error = http
+            .work("proj-rest", json!({"action":action}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("required_input_local_only"), "{error}");
+    }
     for action in ["relation.joint.preview", "relation.joint.compare"] {
         assert!(http
             .work("proj-rest", json!({"action":action}))

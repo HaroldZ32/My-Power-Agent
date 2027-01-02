@@ -75,6 +75,7 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
         63,
         64,
         65,
+        66,
         CURRENT_WRITER,
     ] {
         let f = Fixture::new();

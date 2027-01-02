@@ -351,6 +351,7 @@ impl Service {
                 self.bindings.to_string()
             ],
         )?;
+        relation::required::policy_changed(tx, &previous.policy, &self.policy)?;
         if previous.policy.allow != self.policy.allow
             || json!(previous.policy.manager) != json!(self.policy.manager)
         {

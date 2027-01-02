@@ -821,7 +821,7 @@ impl App {
                     );
                 }
             }
-            for alert in &self.personal.assignment_alerts {
+            for alert in self.home_alerts() {
                 let project = alert["project"]
                     .as_str()
                     .unwrap_or_else(|| tr("Original request", "原交办"));

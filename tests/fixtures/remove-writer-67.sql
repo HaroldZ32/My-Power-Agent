@@ -1,0 +1,2 @@
+DROP TRIGGER invalidate_replaced_export;
+DROP TRIGGER invalidate_removed_export;

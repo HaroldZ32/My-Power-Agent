@@ -247,6 +247,16 @@ pub(super) fn observe(db: &Connection, run: &str, signal: AttemptUpdate) -> Resu
     })
 }
 
+pub(super) fn preserve_sent(db: &Connection, run: &str) -> Result<()> {
+    db.execute(
+        "UPDATE order_attempts SET waiting_for='delivery_unknown_verify_receipt'
+        WHERE run=? AND ended_ms IS NULL AND state IN ('sent','running')
+          AND (waiting_for IS NULL OR waiting_for='active_command')",
+        [run],
+    )?;
+    Ok(())
+}
+
 pub(super) fn finish(db: &Connection, run: &str, _reply: &Value, order: &mut Order) -> Result<()> {
     let Some((prior, cause)) = db
         .query_row(
