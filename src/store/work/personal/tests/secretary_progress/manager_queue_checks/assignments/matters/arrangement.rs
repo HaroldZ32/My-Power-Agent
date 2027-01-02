@@ -119,6 +119,7 @@ fn assignment_arrangement_checks_project_access_across_turns() {
     )
     .unwrap();
     unavailable(&mut s, &a, &spec);
+    unavailable(&mut s, &b, &pair(&b, &a));
     s.db.execute(
         "UPDATE projects SET status='active' WHERE name='epsilon'",
         [],
@@ -133,6 +134,15 @@ fn assignment_arrangement_checks_project_access_across_turns() {
     unavailable(&mut s, &a, &spec);
     assert!(detail(&mut s, &a).is_ok());
     assert!(detail(&mut s, &b).is_err());
+    for revision in [1, 2] {
+        let mut hidden = b.clone();
+        hidden["revision"] = json!(revision);
+        let err = read(&mut s, &hidden, &pair(&hidden, &a)).unwrap_err();
+        assert!(
+            matches!(err, Error::NotFound(ref code) if code == "matter_not_found"),
+            "{err}"
+        );
+    }
 }
 
 #[test]
@@ -232,6 +242,7 @@ fn assignment_arrangement_requires_a_bound_project_and_the_original_mapping() {
     let unbound = s.secretary(&req).unwrap().value;
     assert!(detail(&mut s, &unbound).is_ok());
     unavailable(&mut s, &a, &pair(&a, &unbound));
+    unavailable(&mut s, &unbound, &pair(&unbound, &a));
     let spec = pair(&a, &b);
     read(&mut s, &a, &spec).unwrap();
     assert_eq!(
@@ -245,6 +256,56 @@ fn assignment_arrangement_requires_a_bound_project_and_the_original_mapping() {
     assert!(detail(&mut s, &b).is_ok());
     unavailable(&mut s, &a, &spec);
     unavailable(&mut s, &b, &pair(&b, &a));
+    let mut stale = b.clone();
+    stale["revision"] = json!(2);
+    let err = read(&mut s, &stale, &pair(&stale, &a)).unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref code) if code == "stale_matter"),
+        "{err}"
+    );
+}
+
+#[test]
+fn assignment_arrangement_keeps_unknown_manager_send_when_paused_before_notice() {
+    let (mut s, t) = lab(true, false);
+    let sent = create(&mut s, &t, 1, false);
+    assert!(advance(&mut s));
+    let job = ticket(&mut s);
+    let later = next(&mut s, &t);
+    phase(&mut s, "finish", &job).unwrap();
+    let untouched = create(&mut s, &later, 1, false);
+    // Leave the manager attention notification in the outbox.
+    s.db.execute("UPDATE projects SET status='paused' WHERE name='delta'", [])
+        .unwrap();
+    assert_eq!(
+        count(
+            &s,
+            "SELECT count(*) FROM dispatch_attempts WHERE action='manager' AND state='unknown'"
+        ),
+        1
+    );
+    assert_eq!(count(&s, "SELECT count(*) FROM assignment_outbox WHERE target->>'$.notify.event'='manager_attention' AND state='pending'"), 1);
+    let plain = detail(&mut s, &sent).unwrap();
+    assert!(plain["alert"].is_null() && plain["execution"].is_null());
+    for (anchor, other) in [(&sent, &untouched), (&untouched, &sent)] {
+        let response = read(&mut s, anchor, &pair(anchor, other)).unwrap();
+        let members = response["arrangement_preview"]["members"]
+            .as_array()
+            .unwrap();
+        assert_eq!(members.len(), 2);
+        for row in members {
+            assert_eq!(row["state"], "blocked", "{row}");
+            assert_eq!(row["reason"], "paused", "{row}");
+            assert_eq!(
+                row["needs_reconciliation"],
+                row["assignment_ref"] == sent["assignment_ref"],
+                "{row}"
+            );
+        }
+    }
+    assert_eq!(detail(&mut s, &sent).unwrap(), plain);
+    assert_eq!(orders(&s), 0);
+    verify(&s);
 }
 
 #[test]

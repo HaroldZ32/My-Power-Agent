@@ -73,34 +73,41 @@ fn lane(state: &str, pending: bool, unknown: bool) -> &'static str {
     }
 }
 
+// Only the public item leaves this module. Preview checks use the same
+// record and facts as the authorized projection, even if a pause masks
+// reconciliation in the displayed reason.
+struct Matter {
+    item: Value,
+    record: Record,
+    unknown: bool,
+}
+
+fn live_project(db: &Connection, r: &Record) -> Result<bool> {
+    Ok(db
+        .prepare(
+            "SELECT 1 FROM project_instances i JOIN projects p ON p.name=i.project
+            WHERE i.project=? AND i.uid=? AND p.status IN ('active','paused')",
+        )?
+        .exists(params![r.project, r.uid])?)
+}
+
 fn project_row(
     db: &Connection,
     audience: &str,
     row: &rusqlite::Row<'_>,
     cache: &mut execution::Page,
     alerts: &BTreeMap<String, Value>,
-    for_preview: bool,
-) -> Result<Option<Value>> {
+) -> Result<Option<Matter>> {
     let r = facts::load(db, &row.get::<_, String>(0)?)?;
     if !r.visible(db, audience)? {
         return Ok(None);
     }
     // A goal-only receipt may remain in private history even after a
-    // project ends. Both issued work and a preview require a live destination.
-    if (for_preview || r.order.is_some())
-        && !db
-            .prepare(
-                "SELECT 1 FROM project_instances i JOIN projects p ON p.name=i.project
-            WHERE i.project=? AND i.uid=? AND p.status IN ('active','paused')",
-            )?
-            .exists(params![r.project, r.uid])?
-    {
+    // project ends. Only present issued work with a live destination.
+    if r.order.is_some() && !live_project(db, &r)? {
         return Ok(None);
     }
-    if for_preview {
-        arrangement::check_binding(db, &r)?;
-    }
-    let (base, next) = project_with_step(db, &r, Projection::Matter)?;
+    let (base, next, unknown_effect) = project_with_step(db, &r, Projection::Matter)?;
     if base["authorized"] != true {
         return Ok(None);
     }
@@ -206,7 +213,11 @@ fn project_row(
     if alert.is_object() {
         item["options"] = alert["options"].clone()
     }
-    Ok(Some(item))
+    Ok(Some(Matter {
+        item,
+        record: r,
+        unknown: unknown_effect,
+    }))
 }
 
 // The personal header limits alerts to eight. A paged list needs the newest
@@ -244,7 +255,7 @@ fn list(db: &Connection, audience: &str, req: &Value) -> Result<Value> {
     let mut q = db.prepare(&format!("{SELECT} ORDER BY a.seq DESC"))?;
     let mut rows = q.query([audience])?;
     while let Some(row) = rows.next()? {
-        let Some(item) = project_row(db, audience, row, &mut cache, &alerts, false)? else {
+        let Some(Matter { item, .. }) = project_row(db, audience, row, &mut cache, &alerts)? else {
             continue;
         };
         let group = field(&item, "lane")?;
@@ -318,20 +329,14 @@ fn history(db: &Connection, item: &Value, before: Option<i64>) -> Result<Value> 
     Ok(json!({"revisions":revisions,"before":cursor,"recent_events":milestones}))
 }
 
-fn one(
-    db: &Connection,
-    audience: &str,
-    id: &str,
-    cache: &mut execution::Page,
-    for_preview: bool,
-) -> Result<Value> {
+fn one(db: &Connection, audience: &str, id: &str, cache: &mut execution::Page) -> Result<Matter> {
     let mut q = db.prepare(&format!("{SELECT} AND a.id=?2"))?;
     let mut rows = q.query(params![audience, id])?;
     let Some(row) = rows.next()? else {
         return not_found("matter_not_found");
     };
     let alerts = alert_index(db, audience, Some(id))?;
-    project_row(db, audience, row, cache, &alerts, for_preview)?
+    project_row(db, audience, row, cache, &alerts)?
         .ok_or_else(|| Error::NotFound("matter_not_found".into()))
 }
 
@@ -365,23 +370,26 @@ pub(in crate::store::work) fn request(
         .map(|spec| arrangement::Preview::parse(req, spec))
         .transpose()?;
     let mut cache = execution::Page::default();
-    let mut item = one(db, audience, id, &mut cache, preview.is_some())?;
-    if item["revision"] != req["revision"] || item["operation_id"] != req["operation_id"] {
+    let mut anchor = one(db, audience, id, &mut cache)?;
+    if anchor.item["revision"] != req["revision"]
+        || anchor.item["operation_id"] != req["operation_id"]
+    {
         return conflict("stale_matter");
     }
     let before = if !req["before"].is_null() {
         Some(
             req["before"]
                 .as_i64()
-                .filter(|n| *n > 1 && item["revision"].as_i64().is_some_and(|v| *n <= v))
+                .filter(|n| *n > 1 && anchor.item["revision"].as_i64().is_some_and(|v| *n <= v))
                 .ok_or_else(stale)?,
         )
     } else {
         None
     };
     if let Some(preview) = preview {
-        item["arrangement_preview"] = preview.resolve(db, audience, &item, &mut cache)?;
+        anchor.item["arrangement_preview"] = preview.resolve(db, audience, &anchor, &mut cache)?;
     }
+    let mut item = anchor.item;
     item["history"] = history(db, &item, before)?;
     let after = optional(req, "notice_after")?.unwrap_or_default();
     item["notices"] = inbox::scoped(db, audience, &after, false, Some(id))?;

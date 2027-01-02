@@ -31,8 +31,9 @@ fn unavailable(err: Error) -> Error {
 
 // Check the original protocol-3 source, slot and operation even before
 // issuance. A creation receipt also needs its current instance proof.
-pub(super) fn check_binding(db: &Connection, r: &Record) -> Result<()> {
-    if r.creation.is_some() && !r.bound_creation() {
+fn check_binding(db: &Connection, r: &Record) -> Result<()> {
+    if (r.order.is_none() && !live_project(db, r)?) || (r.creation.is_some() && !r.bound_creation())
+    {
         return conflict("arrangement_unavailable");
     }
     issuance::binding(db, r).map(drop).map_err(unavailable)
@@ -110,18 +111,21 @@ impl<'a> Preview<'a> {
         self,
         db: &Connection,
         audience: &str,
-        anchor: &Value,
+        anchor: &Matter,
         cache: &mut execution::Page,
     ) -> Result<Value> {
+        check_binding(db, &anchor.record)?;
         let mut members = Vec::with_capacity(self.members.len());
         for member in self.members {
             let other;
-            let row = if anchor["assignment_ref"] == member.id {
+            let matter = if anchor.record.id == member.id {
                 anchor
             } else {
-                other = one(db, audience, member.id, cache, true).map_err(unavailable)?;
+                other = one(db, audience, member.id, cache).map_err(unavailable)?;
+                check_binding(db, &other.record)?;
                 &other
             };
+            let row = &matter.item;
             if row["revision"] != member.revision || row["operation_id"] != member.operation {
                 return conflict("arrangement_unavailable");
             }
@@ -132,7 +136,8 @@ impl<'a> Preview<'a> {
                 "revision":row["revision"], "required":member.required,
                 "project":row["project"], "handler":row["handler"],
                 "state":row["state"], "reason":row["reason"],
-                "needs_reconciliation":row["execution"]["needs_reconciliation"] == true
+                "needs_reconciliation":matter.unknown
+                    || row["execution"]["needs_reconciliation"] == true
                     || row["state"] == "reconcile"
                     || matches!(row["reason"].as_str(), Some("reconcile" | "manager_reply_unknown"))
             }));
