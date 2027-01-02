@@ -2211,6 +2211,17 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
     assert_eq!(queue.project_name, "proj-rest");
     assert_eq!(queue.revision, 0);
     assert!(queue.orders.is_empty());
+    let reviewed_text = json!({"action":"accept","text_acceptance":{"order_id":"x"}});
+    assert!(http
+        .work("proj-rest", reviewed_text.clone())
+        .await
+        .unwrap_err()
+        .contains("text_acceptance_local_only"));
+    assert!(!unix
+        .work("proj-rest", reviewed_text)
+        .await
+        .unwrap_err()
+        .contains("text_acceptance_local_only"));
     for action in ["relation.sources", "relation.adoption.preview"] {
         assert!(http
             .work("proj-rest", json!({"action":action}))

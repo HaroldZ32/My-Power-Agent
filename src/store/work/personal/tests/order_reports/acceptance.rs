@@ -201,6 +201,48 @@ fn text_acceptance_rechecks_the_sealed_snapshot_and_refuses_files_or_artifacts()
     assert!(review["review_id"].is_string());
     let request = json!({"action":"accept","id":order["id"],"version":current["version"],
         "expected_instance":uid,"text_acceptance":review,"request_id":mint_random_hex(8).unwrap()});
+    // A plan may refer to a separate approved source. Its goal is the
+    // current order even when this run did not edit the snapshot.
+    let op = mint_random_hex(8).unwrap();
+    let source = mint_random_hex(8).unwrap();
+    s.db.execute(
+        "INSERT INTO secretary_requests(op,request_id,input,body,created_ms)
+        VALUES(?1,?1,'{}','{}',0)",
+        [&op],
+    )
+    .unwrap();
+    s.db.execute(
+        "INSERT INTO secretary_followups(op,uid,order_id,deliveries)
+        VALUES(?,?,?,'[]')",
+        params![op, uid, source],
+    )
+    .unwrap();
+    s.db.execute(
+        "INSERT INTO delivery_plans(uid,goal,order_id,revision,snapshot_id,requests,targets)
+        VALUES(?,?,?,1,?,'[]','[]')",
+        params![uid, order["id"].as_str(), source, output],
+    )
+    .unwrap();
+    assert!(inbox(&mut s)["orders"][0].get("text_acceptance").is_none());
+    assert!(s.work_request("delta", "0", &request).is_err());
+    s.db.execute(
+        "DELETE FROM delivery_plans WHERE uid=? AND goal=?",
+        params![uid, order["id"].as_str()],
+    )
+    .unwrap();
+    s.db.execute(
+        "UPDATE snapshot_runs SET seal=json_set(seal,'$.artifact',?) WHERE run=?",
+        params![output, run],
+    )
+    .unwrap();
+    assert!(inbox(&mut s)["orders"][0].get("text_acceptance").is_none());
+    assert!(s.work_request("delta", "0", &request).is_err());
+    s.db.execute(
+        "UPDATE snapshot_runs SET seal=json_remove(seal,'$.artifact') WHERE run=?",
+        [&run],
+    )
+    .unwrap();
+    assert_eq!(&inbox(&mut s)["orders"][0]["text_acceptance"], review);
     // A later run with no delta can still be based on an earlier edit.
     // An unchanged tree with a different ID remains valid.
     let changed = mint_random_hex(32).unwrap();
