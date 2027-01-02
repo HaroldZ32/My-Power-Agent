@@ -43,7 +43,7 @@ impl Store {
         let Some((project, pin)) = current else {
             return conflict("stale_run");
         };
-        if op == "direct" && joint_member::bound(&tx, run)? {
+        if joint_member::bound(&tx, run)? {
             return invalid("run_operation_denied");
         }
         if let Some(pin) = pin {

@@ -251,10 +251,14 @@ pub(super) fn handle(
     let o = &b.orders[b.index(&id)?];
     // Check the durable run binding before replay or any checkpoint work.
     // A stale client may still offer operations absent from discovery.
-    if matches!(
-        r["action"].as_str(),
-        Some("progress" | "checkpoint" | "assistant.reserve" | "assistant.finish")
-    ) && joint_member::bound(&tx, run)?
+    let joint = joint_member::bound(&tx, run)?;
+    // Questions arrive here as a wait with options, even without choices.
+    // Only a private pause and an observed submission can reach validation.
+    if joint
+        && (!matches!(
+            r["action"].as_str(),
+            Some("preview" | "confirm" | "read" | "receipt")
+        ) || r["result"].get("options").is_some())
     {
         return invalid("invalid_work_tool_action");
     }
@@ -433,7 +437,7 @@ pub(super) fn handle(
         receipt["status"] = json!("accepted");
         // History exposes receipts to later runs. Keep the caller's untrusted
         // idempotency key solely in the ledger for a sealed comparison.
-        if joint_member::bound(&tx, run)? {
+        if joint {
             receipt
                 .as_object_mut()
                 .expect("receipt object")

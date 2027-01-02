@@ -27,7 +27,7 @@ pub(super) fn offer_run_protocol(tools: &mut Vec<Value>, response: &Value) {
             tools.retain(|t| {
                 !matches!(
                     t["name"].as_str(),
-                    Some("direct" | "project_question" | "project_context")
+                    Some("direct" | "contacts" | "project_question" | "project_context")
                 )
             });
         }
@@ -227,6 +227,7 @@ mod tests {
             let mut tools = vec![
                 base,
                 json!({"name":"direct"}),
+                json!({"name":"contacts"}),
                 json!({"name":"project_question"}),
                 json!({"name":"project_context"}),
                 json!({"name":"project_snapshot"}),

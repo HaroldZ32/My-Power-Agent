@@ -429,7 +429,7 @@ impl ControlPlaneHandle {
         context["memory"] = json!(self.work_memory(job, None).await.unwrap_or_default());
         // The store's grant stays on this Run. The host gets instructions
         // only if it can actually use the corresponding tool.
-        let mut lease = joint::lease(&mut context, resumed);
+        let mut lease = joint::lease(&mut context);
         lease.member_submit_once = brief::member_submit_once(
             job,
             std::env::var("MPA_MEMBER_SUBMIT_ONCE").as_deref() == Ok("on"),
