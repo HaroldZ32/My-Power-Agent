@@ -474,7 +474,12 @@ pub(super) fn project(
             });
         }
     } else if decide::decide(f) == Step::ReserveManager {
-        out["state"] = json!("registered");
+        if let Some(reason) = command::input_blocker(db, r) {
+            out["state"] = json!("blocked");
+            out["blocked"] = json!(reason);
+        } else {
+            out["state"] = json!("registered");
+        }
     }
     Ok(())
 }

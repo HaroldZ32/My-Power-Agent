@@ -215,8 +215,13 @@ pub(super) fn project(db: &Connection, r: &Record, f: &Facts, out: &mut Value) -
                 };
         }
     } else if eligible(r, f) {
-        out["state"] = json!("registered");
-        out["blocked"] = json!("direct_decision_required");
+        if let Some(reason) = command::input_blocker(db, r) {
+            out["state"] = json!("blocked");
+            out["blocked"] = json!(reason);
+        } else {
+            out["state"] = json!("registered");
+            out["blocked"] = json!("direct_decision_required");
+        }
     }
     Ok(())
 }
