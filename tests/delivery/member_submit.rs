@@ -1,0 +1,170 @@
+//! Disposable ACP peer and the real snapshot, channel, MCP and work ledgers.
+use super::*;
+
+const TRIAL: &str = r#"    enabled = os.environ["TRIAL"] != "off"
+    independent = os.environ["TRIAL"] == "independent"
+    test = job.get("integration_check")
+    eligible = enabled and not info["is_leader"] and not (test and independent)
+    result = dict(action="submit", evidence=job["id"])
+    if test:
+        assert not snap["write_paths"] and snap["input"] == test["snapshot_id"]
+        assert test["independent"] == independent
+        assert not Path("src/result").stat().st_mode & 0o222
+        result["passed"] = Path("src/result").read_text() == job["acceptance"]
+        assert result["passed"]
+    elif not info["is_leader"]:
+        Path("src/result").write_text(job["outcome"])
+    request = dict(action="submit_once", request_id="once", result=result)
+    def work(**args):
+        return call("project_work", **args)
+    if eligible:
+        for bad in [dict(request,review_id="forged"), dict(request,result=dict(result,actions=[])),
+                    dict(request,result=dict(result,action="wait",note=job["id"]))]:
+            assert work(**bad)["error"] == "invalid_member_submission"
+        if not test:
+            Path("outside").touch()
+            assert "error" in work(**request)
+            Path("outside").unlink()
+    # A client environment alone can neither enable discovery nor authorize execution.
+    os.environ["MPA_MEMBER_SUBMIT_ONCE"]="on"
+    frames=[("initialize",dict(protocolVersion="2025-06-18")), ("tools/list",{}),
+            ("tools/call",dict(name="project_work",arguments=request))]
+    lines="".join(json.dumps(dict(jsonrpc="2.0",id=i,method=m,params=p))+"\n" for i,(m,p) in enumerate(frames))
+    proc=subprocess.run([os.environ["AGENT_CHANNEL_BIN"],"mcp"],input=lines,capture_output=True,text=True,timeout=12,check=True)
+    replies={r["id"]:r["result"] for r in map(json.loads,proc.stdout.splitlines())}
+    tool=next(t for t in replies[1]["tools"] if t["name"]=="project_work")
+    assert ("submit_once" in tool["inputSchema"]["properties"]["action"]["enum"]) == eligible
+    receipt=replies[2]["structuredContent"]
+    if not eligible:
+        assert receipt["error"]=="invalid_work_tool_action",receipt
+        if info["is_leader"]:
+            items=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+            if not items:
+                child=create(job["id"],write_paths=["src/result"])
+                child["outcome"]=job["outcome"]
+                reply=wait(child)
+                if job.get("planning"):
+                    reply["plan"]=dict(scope=job["id"],acceptance=job["id"],verification=job["id"],write_paths=child["write_paths"])
+                return reply
+            if items[-1]["state"]!="SUBMITTED":return wait()
+            review=dict(action="accept",id=items[-1]["id"],note=job["id"])
+            if not job.get("integration"):
+                return dict(wait(review),integrate=dict(orders=[items[0]["id"]],verifier="63" if independent else "62",
+                    independent=independent,checks=job["outcome"]))
+            return dict(result,actions=[review],integration_id=job["integration"]["id"])
+        preview=work(action="preview",result=result)
+        receipt=work(action="confirm",request_id="regular",review_id=preview["review_id"],result=result)
+    else:
+        assert receipt["submission_mode"]=="submit_once" and receipt["status"]=="accepted", receipt
+        if os.environ["TRIAL"]=="late": Path("src/result").write_text(job["id"])
+        assert work(**request)==receipt
+        assert work(**dict(request,result=dict(result,evidence="other")))["error"]=="request_id_conflict"
+        assert work(**dict(request,request_id="next"))["error"]=="run_submission_locked"
+    assert work(action="receipt",ticket=receipt["ticket"])==receipt
+    # Fail the test even if the durable confirmation supersedes a later peer error.
+    Path(os.environ["ACKS"],job["id"]).write_text(receipt["ticket"])
+    return dict(action="submit",evidence="superseded")
+
+for line in sys.stdin:
+    r=json.loads(line)
+    if "id" not in r:continue
+    method=r["method"]
+    answer={}
+    if method=="initialize": answer=dict(protocolVersion=1,agentInfo=dict(version="0.2.2-rc.5"))
+    if method=="session/new": answer=dict(sessionId="trial")
+    if method=="session/prompt":
+        try: reply=assignment()
+        except Exception: reply=dict(error=traceback.format_exc())
+        update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text=json.dumps(reply)))
+        emit(method="session/update",params=dict(sessionId="trial",update=update))
+        answer=dict(stopReason="end_turn")
+    emit(id=r["id"],result=answer)
+"#;
+
+#[tokio::test]
+async fn member_submit_once_preserves_snapshot_checks_and_the_single_receipt() {
+    for mode in ["on", "off", "independent", "late"] {
+        let p = TestProject::new();
+        let ws = &p.ws;
+        let path = create_stub_harness_bin_dir(&ws.root, &["dsh"]);
+        let bin = ws.root.join("stub-bin/dsh");
+        let (start, _) = HOST.split_once("    if info[\"is_leader\"]:").unwrap();
+        fs::write(&bin, format!("{start}{TRIAL}")).unwrap();
+        let home = ws.root.join("home");
+        let _daemon = DaemonGuard::spawn_with_env(
+            &ws.state_dir(),
+            &ws.memory_dir(),
+            &ws.data_dir(),
+            Some(&path),
+            &[
+                ("MPA_HOST_MODE", "on"),
+                ("MPA_FORCE_HEADLESS", "0"),
+                ("MPA_DSH_BIN", bin.to_str().unwrap()),
+                ("MPA_DSH_SOURCE_HOME", home.to_str().unwrap()),
+                ("HOME", home.to_str().unwrap()),
+                ("ACKS", home.to_str().unwrap()),
+                (
+                    "MPA_MEMBER_SUBMIT_ONCE",
+                    if mode == "off" { "off" } else { "on" },
+                ),
+                ("TRIAL", mode),
+                ("AGENT_CHANNEL_BIN", AGENT_CHANNEL_BIN),
+            ],
+        );
+        let opaque = || agent_channel::store::mint_random_hex(12).unwrap();
+        p.setup(&opaque());
+        p.write(json!({"action":"cancel","id":p.board()["orders"][0]["id"]}));
+        if mode == "independent" {
+            p.join("63");
+        }
+        for agent in p.board()["seats"].as_object().unwrap().keys() {
+            p.write(json!({"action":"join","agent":agent,"harness":"dsh"}));
+        }
+        let (local, mut dispatch) = enable_dispatch(&p).await;
+        dispatch["request_id"] = json!(opaque());
+        dispatch["operation"] = json!({"kind":"create","work_kind":"change","delivery":"local_only",
+            "write_scope":{"mode":"restricted","allow":["src"]},
+            "outcome":opaque(),"scope":opaque(),"acceptance":opaque(),"verification":opaque()});
+        let issued = local.conversation(dispatch).await.unwrap();
+        assert!(issued["order_id"].is_string(), "{issued}");
+        let board = p.until(|b| {
+            b["orders"][1]["state"] == "SUBMITTED"
+                || b["orders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["state"] == "FAILED")
+        });
+        assert_eq!(board["project_version"]["revision"], 1, "{mode}: {board}");
+        let root = &board["orders"][1];
+        assert_eq!(root["id"], issued["order_id"]);
+        for child in &board["orders"].as_array().unwrap()[2..] {
+            let ticket = fs::read_to_string(home.join(child["id"].as_str().unwrap())).unwrap();
+            let receipt = p.work(json!({"action":"run.receipt","ticket":ticket}));
+            assert_eq!(receipt["order_id"], child["id"]);
+            let single =
+                mode != "off" && !(mode == "independent" && child["integration_check"].is_object());
+            assert_eq!(receipt["submission_mode"] == "submit_once", single);
+            if mode == "late" {
+                assert_eq!(receipt["status"], "failed");
+                assert!(child["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("submission_changed_after_accept"));
+            } else {
+                assert_eq!(receipt["status"], "completed");
+                assert_eq!(child["result"], child["id"]);
+            }
+        }
+        if mode == "late" {
+            assert_eq!(board["orders"][2]["state"], "FAILED", "{board}");
+            assert!(root["integration"].is_null());
+        } else {
+            assert_eq!(root["state"], "SUBMITTED", "{mode}: {board}");
+            let v = p.work(approve(&board, 1));
+            assert_eq!(v["local_only"], true);
+            assert_eq!(v["verification"]["independent"], mode == "independent");
+            assert_eq!(v["verification"]["run"], board["orders"][3]["delivery_run"]);
+        }
+    }
+}

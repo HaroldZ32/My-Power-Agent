@@ -476,8 +476,10 @@ impl ControlPlaneHandle {
         }
         let _publishing = if r["op"] == "mpa_git_sync"
             || (matches!(r["op"].as_str(), Some("project_work" | "project_question"))
-                && matches!(r["action"].as_str(), Some("confirm" | "checkpoint")))
-        {
+                && matches!(
+                    r["action"].as_str(),
+                    Some("confirm" | "checkpoint" | "submit_once")
+                )) {
             Some(self.submission_lock.lock().await)
         } else {
             None
@@ -533,7 +535,12 @@ impl ControlPlaneHandle {
                     })
                     .await
                 {
-                    Ok(value) => value,
+                    Ok(mut value) => {
+                        if lease.member_submit_once {
+                            value["member_submit_once"] = json!(true);
+                        }
+                        value
+                    }
                     Err(e) => json!({"ok":false,"error":e.code()}),
                 }
             }
@@ -553,14 +560,16 @@ impl ControlPlaneHandle {
                 for field in ["op", "token", "agent_id"] {
                     request.as_object_mut()?.remove(field);
                 }
-                if !matches!(
-                    request["action"].as_str(),
-                    Some("read" | "receipt" | "preview" | "confirm" | "progress" | "checkpoint")
-                ) {
-                    return Some(json!({"ok":false,"error":"invalid_work_tool_action"}));
-                }
-                self.interact(job, &request)
-                    .await
+                let outcome = match request["action"].as_str() {
+                    Some("submit_once") if lease.member_submit_once => {
+                        self.member_submit_once(lease, &request).await
+                    }
+                    Some(
+                        "read" | "receipt" | "preview" | "confirm" | "progress" | "checkpoint",
+                    ) => self.interact(job, &request).await,
+                    _ => return Some(json!({"ok":false,"error":"invalid_work_tool_action"})),
+                };
+                outcome
                     .unwrap_or_else(|e| {
                         if e == "snapshot_delivery_required" {
                             json!({"ok":false,"error":e,
