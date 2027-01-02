@@ -405,6 +405,9 @@ fn bind(
         AND (u.request_id=s.request OR (u.body->>'parent_turn'=s.request AND u.body->>'root_question_id'=m.question_id))
       RETURNING source",params![limits.to_string(),field(limits,"project")?,uid,operation,spec.item,field(origin,"request_id")?],|r|r.get::<_,String>(0)).optional()?
       .ok_or_else(||Error::Conflict("unbound_dispatch_item".into()))?;
+    if !spec.after.is_empty() {
+        effective_waits::check_dispatch(tx, operation)?;
+    }
     if !dependencies::ready(tx, &source, &spec.after)? {
         return Ok(ControlOutcome::plain(
             json!({"operation_id":operation,"item":spec.item,"state":"blocked","reason":"waiting_for_dependency"}),
