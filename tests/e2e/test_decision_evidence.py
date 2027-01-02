@@ -111,12 +111,18 @@ class DecisionEvidence(unittest.TestCase):
         raw = decision()
         for record in (raw["suggestion"], {"status": "stale"}):
             self.assertEqual(check_claim(receipt=record), "not_applied")
+            self.assertEqual(check_claim(**dict(raw, receipt=record, grant=None)), "not_applied")
         self.assertEqual(check_claim(receipt=dict(raw["receipt"], status="suggestion")), "conflict")
         self.assertEqual(check_claim(**dict(raw, grant=None)), "missing_grant")
         self.assertEqual(check_claim(**dict(raw, usage=None)), "incomplete")
         raw["page"]["turns"][0]["heads"].reverse()
         self.assertEqual(check_claim(**raw), "conflict")
         raw = decision(cross=False)
+        self.assertEqual(check_claim(**dict(raw, grant=decision()["grant"])), "conflict")
+        for field in ("project", "instance"):
+            invalid = deepcopy(raw)
+            invalid["page"]["turns"][0]["heads"][0][field] = "other"
+            self.assertEqual(check_claim(**invalid), "conflict")
         raw["suggestion"]["candidate"]["before"] = raw["receipt"]["candidate"]["before"] = "other"
         self.assertEqual(check_claim(**raw), "conflict")
         raw = decision()

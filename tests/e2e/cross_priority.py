@@ -242,7 +242,11 @@ def exercise(lab, case, markers):
         assert boards[name]["orders"][0]["id"] == order
     problem, advice, plan = prepare(lab, case, boards)
     pending = permissions(lab)
-    assert len(pending) == 1 and len(replay(lab)) == 2
+    # The API lists previews and stale reviews too. Revocation here is
+    # followed by a fresh grant which must not revive the previous advice.
+    review, = pending
+    assert review["status"] == {"undelegated": "preview", "replaced": "stale"}.get(case, "active")
+    assert len(replay(lab)) == 2
     assert dbrows(lab, "SELECT count(*) FROM order_attempts WHERE owner=?", WORKER) == [(0,)]
     sequence = ["b", "a"] if case == "applied" else ["a", "b"]
     first, second = sequence
@@ -295,7 +299,8 @@ def exercise(lab, case, markers):
     samples = check_runs(lab, boards, markers, sequence, (turn, last))
     # Join the actual API responses while the disposable state still exists.
     # Keep manager, grant and metering records out of the loopback summary.
-    decision = check_claim(suggestion=advice, receipt=selected, grant=pending[0],
+    decision = check_claim(suggestion=advice, receipt=selected,
+                           grant=review if review["status"] == "active" else None,
                            page=page, usage=sample(lab.root, attempt_usage=True))
     assert decision == ("matched" if case == "applied" else "not_applied"), decision
     assert receipt(lab, problem) == selected
