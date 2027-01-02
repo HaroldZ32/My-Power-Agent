@@ -95,6 +95,20 @@ fn retry_git_probe_tracks_the_actual_checkout_and_rejects_unrelated_workspaces()
     assert_eq!(first, read(&paths, &target).unwrap());
     change(&agent);
     assert_ne!(first["tree"], read(&paths, &target).unwrap()["tree"]);
+    let member = json!({"project":"a","owner":"2","leader":false});
+    let member_dir = paths.agent_workspace_dir("a", "2").unwrap();
+    let member_branch = ManagedPaths::agent_branch_name("2");
+    git(&hub, &["branch", &member_branch]);
+    change(&hub);
+    let next = read(&paths, &member).unwrap();
+    assert_eq!(next["base"], first["head"]);
+    assert_ne!(next["base"], next["head"]);
+    crate::orchestrator::git::clone_agent_workspace(&hub, &member_dir, &member_branch).unwrap();
+    assert_eq!(next, read(&paths, &member).unwrap());
+    change(&member_dir);
+    let unpublished = read(&paths, &member).unwrap();
+    assert_eq!(unpublished["base"], first["head"]);
+    assert_ne!(unpublished["tree"], next["tree"]);
     git(
         &agent,
         &["remote", "set-url", "origin", root.path().to_str().unwrap()],

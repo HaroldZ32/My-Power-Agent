@@ -6,6 +6,7 @@ fn attempt(step: &'static str, input: u8, method: u8) -> Attempt<'static> {
         uid: "instance",
         root: "root",
         step,
+        original_requirement: None,
         input: fingerprint(json!(input)),
         method: fingerprint(json!(method)),
     }
@@ -202,6 +203,67 @@ fn retry_unsent_waiting_and_reassignment_preserve_the_same_method_stop() {
     drop(db);
     let db = open(&path);
     assert_eq!(extras(&db), 2);
+}
+
+#[test]
+fn retry_snapshot_distinguishes_both_merge_base_and_project_baseline_by_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir.path().join("mailbox.sqlite3"));
+    let id = mint_random_hex(8).unwrap();
+    let order: Order = decode(
+        json!({"id":id,"issuer":"1","owner":"2","owner_verified":true,
+        "parent":"root","outcome":id,"scope":id,"acceptance":id,"depends_on":[],
+        "hold":false,"approval":false,"state":"READY","note":"",
+        "snapshot_blockers":[],"version":7,"verification_blocked":false})
+        .to_string(),
+    )
+    .unwrap();
+    let insert = |root: &str| {
+        let snapshot = crate::snapshot::Snapshot {
+            id: mint_random_hex(12).unwrap(),
+            uid: "instance".into(),
+            root: root.into(),
+            format: crate::snapshot::FORMAT.into(),
+            parents: vec![],
+            purpose: "baseline".into(),
+            source: Default::default(),
+            created_ms: 10,
+        };
+        db.execute(
+            "INSERT INTO snapshot_operations VALUES(?1,'instance',?1,'{}',?2,'available',10)",
+            params![snapshot.id, serde_json::to_string(&snapshot).unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO snapshots(id,uid,format,root,parents,purpose,source,created_ms)
+             VALUES(?1,'instance',?2,?3,'[]','baseline',json(?4),10)",
+            params![
+                snapshot.id,
+                snapshot.format,
+                root,
+                serde_json::to_string(&snapshot.source).unwrap()
+            ],
+        )
+        .unwrap();
+        snapshot.id
+    };
+    let original = mint_random_hex(32).unwrap();
+    let a = insert(&original);
+    let copy = insert(&original);
+    let b = insert(&mint_random_hex(32).unwrap());
+    let key = |base: &str, baseline: &str| {
+        Attempt::from_job(
+            &db,
+            &order,
+            "instance",
+            &json!({"snapshot":{"input":a,"base":base,"baseline":baseline}}),
+        )
+        .unwrap()
+        .input
+    };
+    assert_eq!(key(&a, &a), key(&copy, &copy));
+    assert_ne!(key(&a, &a), key(&a, &b));
+    assert_ne!(key(&a, &a), key(&b, &a));
 }
 
 #[test]
