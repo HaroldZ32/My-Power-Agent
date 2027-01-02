@@ -53,6 +53,8 @@ pub(super) fn with_withdrawn_input() -> Fixture {
         UPDATE work_boards SET body=json_set(body,'$.required_inputs',json_object('WO-1',
             json_object('id','PA-x','receipt','req-x','step',lower(hex(zeroblob(32))),
             'proof',lower(hex(zeroblob(32))),'expires_ms',90))) WHERE project='app';
+        INSERT INTO run_environments(run,claim) VALUES('R-1',
+            json_object('instance','app-instance','required_input_pin',lower(hex(zeroblob(32)))));
         COMMIT;"#,
         )
         .unwrap();
@@ -69,6 +71,9 @@ fn writer_67_rejects_downgraded_or_partial_required_input_state_before_writing()
         "UPDATE work_boards SET body=json_set(body,'$.required_inputs.WO-1.receipt','previous')",
         "DELETE FROM work_log WHERE request_id='req-x'",
         "UPDATE publication_adoptions SET order_id='unrelated'",
+        "DELETE FROM run_environments WHERE run='R-1'",
+        "UPDATE run_environments SET claim=json_remove(claim,'$.required_input_pin')",
+        "UPDATE run_environments SET claim=json_set(claim,'$.required_input_pin','unrelated')",
     ] {
         let f = with_withdrawn_input();
         f.report("storage-check");

@@ -169,17 +169,27 @@ fn required_input_preserves_exact_projection_across_claim_and_an_unrelated_chang
         assert_ne!(extra["id"], req["order_id"]);
         let job = run(&mut s, WorkCommand::Next);
         assert_eq!(job["order_id"], req["order_id"]);
+        let id = field(&job, "run").unwrap().to_string();
+        let pin: String =
+            s.db.query_row(
+                "SELECT claim->>'required_input_pin' FROM run_environments WHERE run=?",
+                [&id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pin.len(), 64);
         for value in [
             job.clone(),
             board(&mut s),
             user(&mut s, A, json!({"action":"history"})),
         ] {
+            let serialized = value.to_string();
             for private in [&req["id"], &req["review_id"], &doc["entry"]["content"]] {
-                assert!(!value.to_string().contains(private.as_str().unwrap()));
+                assert!(!serialized.contains(private.as_str().unwrap()));
             }
+            assert!(!serialized.contains(&pin));
+            assert!(!serialized.contains("required_input_pin"));
         }
-        assert!(job.get("required_input_pin").is_none());
-        let id = field(&job, "run").unwrap().to_string();
         assert_eq!(run(&mut s, WorkCommand::Active { run: id.clone() }), true);
         assert_eq!(status(&mut s, &req)["state"], "active");
         let check = user(
@@ -419,6 +429,54 @@ fn required_input_withdrawal_locks_only_one_consumer_step() {
 }
 
 #[test]
+fn required_input_local_adoption_status_does_not_visit_upstream_tables() {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    test_clock::at(NOW, || {
+        let (mut s, _, _, req) = setup();
+        user(&mut s, A, req.clone());
+        let query = json!({"action":"relation.adoption.status",
+            "expected_instance":req["expected_instance"],"id":req["id"]});
+        s.db.flush_prepared_statement_cache();
+        s.db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name: "project_exports" | "project_links" | "project_knowledge",
+                ..
+            }
+            | AuthAction::Read {
+                table_name: "publication_adoptions",
+                column_name: "proof" | "step_digest" | "fields" | "provider" | "link",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+        assert_eq!(
+            s.work_request(A, "8711", &query).unwrap_err().code(),
+            "requires_work_project"
+        );
+        let mut stale = query.clone();
+        stale["expected_instance"] = json!(mint_random_hex(16).unwrap());
+        assert_eq!(
+            s.work_request(A, "0", &stale).unwrap_err().code(),
+            "stale_project_instance"
+        );
+        let mut forged = query.clone();
+        forged["provider"] = json!(B);
+        assert_eq!(s.work_request(A, "0", &forged).unwrap_err().code(), INVALID);
+        let result = run(
+            &mut s,
+            WorkCommand::User {
+                project: A.into(),
+                request: query.clone(),
+            },
+        );
+        assert_eq!(result["state"], "recorded");
+        assert_eq!(result["order_id"], req["order_id"]);
+        test_clock::advance(Duration::from_secs(11));
+        assert_eq!(user(&mut s, A, query)["reason"], "expired");
+    });
+}
+
+#[test]
 fn required_input_board_and_claim_verify_metadata_without_reading_published_fields() {
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
     test_clock::at(NOW, || {
@@ -429,10 +487,55 @@ fn required_input_board_and_claim_verify_metadata_without_reading_published_fiel
             AuthAction::Read {
                 table_name: "project_exports",
                 column_name: "body",
+            }
+            | AuthAction::Read {
+                table_name: "project_knowledge",
+                column_name: "doc",
             } => Authorization::Deny,
             _ => Authorization::Allow,
         }))
         .unwrap();
+        assert_eq!(status(&mut s, &req)["state"], "active");
+        // Claiming also reads the consumer's own project knowledge briefing.
+        // The approved upstream export must stay unread throughout the claim.
+        s.db.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read {
+                table_name: "project_exports",
+                column_name: "body",
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }))
+        .unwrap();
+        assert_eq!(run(&mut s, WorkCommand::Next)["order_id"], req["order_id"]);
+    });
+}
+
+#[test]
+fn required_input_restoring_step_text_requires_a_fresh_review() {
+    test_clock::at(NOW, || {
+        let (mut s, link, doc, req) = setup();
+        user(&mut s, A, req.clone());
+        let original = board(&mut s)["orders"][0].clone();
+        for acceptance in [
+            json!(mint_random_hex(8).unwrap()),
+            original["acceptance"].clone(),
+        ] {
+            let mut revise = decision(&req, "revise");
+            revise["acceptance"] = acceptance;
+            revise["outcome"] = original["outcome"].clone();
+            write(&mut s, A, revise);
+            assert_eq!(status(&mut s, &req)["state"], "requires_review");
+            assert!(run(&mut s, WorkCommand::Next).is_null());
+        }
+        let check = json!({"action":"relation.adoption.check","id":req["id"],
+            "expected_instance":req["expected_instance"]});
+        assert_eq!(
+            s.work_request(A, "0", &check).unwrap_err().code(),
+            "publication_unavailable"
+        );
+        let fresh = adopt(&mut s, &link, &doc, 0);
+        assert_ne!(fresh["id"], req["id"]);
+        user(&mut s, A, fresh);
         assert_eq!(status(&mut s, &req)["state"], "active");
         assert_eq!(run(&mut s, WorkCommand::Next)["order_id"], req["order_id"]);
     });

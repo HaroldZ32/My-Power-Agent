@@ -14,6 +14,8 @@ pub(in crate::store::work) struct Input {
     step: String,
     proof: String,
     expires_ms: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retired: bool,
     #[serde(skip)]
     verified: bool,
 }
@@ -52,7 +54,8 @@ fn proof(scope: &str, id: &str, saved: &Value, link: &Value) -> String {
 
 impl Input {
     fn matches(&self, b: &Board, o: &Order) -> bool {
-        b.enabled
+        !self.retired
+            && b.enabled
             && o.owner_verified
             && b.leader(&o.owner)
             && self.expires_ms > now_ms()
@@ -94,8 +97,28 @@ impl Input {
 }
 
 impl Board {
+    // A second edit can restore the original text or assignee. Retire the
+    // review on the first committed change, while keeping its release handle.
+    // Pauses and mechanical version bumps leave the reviewed step intact.
+    pub(in crate::store::work) fn retire_changed_inputs(&mut self) {
+        if self.required_inputs.is_empty() {
+            return;
+        }
+        for o in &self.orders {
+            if self
+                .required_inputs
+                .get(&o.id)
+                .is_some_and(|i| !i.retired && i.step != step(self, o))
+            {
+                if let Some(input) = self.required_inputs.get_mut(&o.id) {
+                    input.retired = true;
+                }
+            }
+        }
+    }
+
     pub(super) fn reviewed_binding(&self, o: &Order, id: &str) -> Result<bool> {
-        if !self.required_inputs.get(&o.id).is_some_and(|v| v.id == id) {
+        if self.required_inputs.get(&o.id).is_none_or(|v| v.id != id) {
             return Ok(false);
         }
         if self.input_blocked(o) {
@@ -246,6 +269,7 @@ fn review(
         step: step(b, o),
         proof: proof(scope, id, &saved, &link),
         expires_ms: positive(&saved, "expires_ms")?,
+        retired: false,
         verified: true,
     };
     let previous = b.required_inputs.get(&o.id);

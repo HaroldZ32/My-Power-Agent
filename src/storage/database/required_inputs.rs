@@ -56,6 +56,8 @@ pub(super) fn verify(db: &Connection, writer: i64) -> rusqlite::Result<()> {
     }
     // Only the latest explicit local set/release for the step may identify
     // today's lock. Missing either half of a restore must not unlock work.
+    // A live ordinary Run cannot change inputs. A missing claim pin would
+    // otherwise let it use the fast path for work with no prerequisite.
     if db
         .prepare(
             "WITH latest AS (
@@ -80,7 +82,14 @@ pub(super) fn verify(db: &Connection, writer: i64) -> rusqlite::Result<()> {
                 AND a.consumer=x.uid AND a.order_id=x.step AND a.kind='knowledge'
           WHERE l.seq IS NULL OR l.request_id IS NOT x.input->>'receipt' OR a.id IS NULL
              OR a.expires_ms IS NOT x.input->>'expires_ms'
-             OR length(x.input->>'proof') IS NOT 64 OR length(x.input->>'step') IS NOT 64",
+             OR length(x.input->>'proof') IS NOT 64 OR length(x.input->>'step') IS NOT 64
+        UNION ALL
+        SELECT 1 FROM work_runs w
+            LEFT JOIN run_environments e ON e.run=w.id
+            LEFT JOIN locks x ON x.project=w.project AND x.step=w.order_id
+          WHERE w.ended_ms IS NULL
+             AND NOT EXISTS(SELECT 1 FROM meeting_runs m WHERE m.run=w.id)
+             AND e.claim->>'required_input_pin' IS NOT x.input->>'proof'",
         )?
         .exists([current])?
     {

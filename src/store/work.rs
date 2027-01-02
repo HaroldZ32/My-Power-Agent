@@ -622,6 +622,7 @@ impl Board {
         }
         self.reconcile_questions(db, project)?;
         self.record_assignments(db)?;
+        self.retire_changed_inputs();
         resident::sync(db, project, self)?;
         if !self.enabled && !self.orders.is_empty() {
             self.meeting_wake = meetings::resident::sync(db, project, self)?;
@@ -2056,6 +2057,11 @@ impl Store {
         validate_project_name(project)?;
         let p = Self::query_project(tx, project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        // A local status subscription follows one durable adoption. Loading
+        // the whole board here would check unrelated upstream prerequisites.
+        if req["action"] == "relation.adoption.status" {
+            return relation::evidence::status(tx, &p, actor, req);
+        }
         let mut b = Board::load(tx, &p)?;
         if actor != "0" && !b.seats.contains_key(actor) {
             return invalid("agent_not_in_project");

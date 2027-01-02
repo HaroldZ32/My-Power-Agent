@@ -122,6 +122,40 @@ fn retire(db: &Connection, scope: &str, r: &Value, grant: bool) -> Result<String
     Ok(id.into())
 }
 
+pub(in crate::store::work) fn status(
+    db: &Connection,
+    p: &ProjectRecord,
+    actor: &str,
+    r: &Value,
+) -> Result<ControlOutcome> {
+    if actor != "0"
+        || !db
+            .prepare_cached("SELECT 1 FROM work_boards WHERE project=? AND body->>'enabled'=1")?
+            .exists([&p.name])?
+    {
+        return invalid("requires_work_project");
+    }
+    if p.status != "active" {
+        return conflict("project_not_active");
+    }
+    let scope = knowledge::uid(db, &p.name)?;
+    if r["expected_instance"] != scope {
+        return conflict("stale_project_instance");
+    }
+    if r.to_string().len() > 65536 {
+        return invalid("request_too_large");
+    }
+    only(r, &["action", "expected_instance", "id"])?;
+    if migration_pending(db, &p.name)? {
+        return Err(unavailable());
+    }
+    Ok(ControlOutcome::plain(binding::status(
+        db,
+        &scope,
+        field(r, "id")?,
+    )?))
+}
+
 pub(in crate::store::work) fn request(
     db: &Connection,
     p: &ProjectRecord,
@@ -138,13 +172,6 @@ pub(in crate::store::work) fn request(
     let action = field(r, "action")?;
     let mut args = vec!["action", "expected_instance", "version", "request_id"];
     match action {
-        "relation.adoption.status" => {
-            only(r, &["action", "expected_instance", "id"])?;
-            if migration_pending(db, &p.name)? {
-                return Err(unavailable());
-            }
-            return binding::status(db, scope, field(r, "id")?);
-        }
         "relation.adoption.check" => {
             only(
                 r,
