@@ -80,22 +80,31 @@ impl Tray {
         if self.manager_notice() {
             &self.detail["alert"]
         } else {
-            &self.detail["notices"]["items"][self.notice_index]
+            &self.detail["notices"]["items"][self.history_index()]
         }
     }
     fn manager_notice(&self) -> bool {
+        self.notice_index == 0 && self.manager_alert()
+    }
+    fn history_index(&self) -> usize {
+        self.notice_index
+            .saturating_sub(usize::from(self.manager_alert()))
+    }
+    pub fn notice_count(&self) -> usize {
+        items(&self.detail["notices"]["items"]).len() + usize::from(self.manager_alert())
+    }
+    fn manager_alert(&self) -> bool {
         let alert = &self.detail["alert"];
         matches!(
             alert["kind"].as_str(),
             Some("manager_attention" | "manager_offline")
         ) && alert["notice_id"].is_string()
-            && alert["revision"].is_number()
+            && alert["revision"].is_u64()
             && alert["operation_id"].is_string()
             && alert["assignment_ref"].is_string()
             && ["assignment_ref", "operation_id", "revision"]
                 .iter()
                 .all(|k| alert[*k] == self.detail[*k])
-            && items(&self.detail["notices"]["items"]).is_empty()
     }
     fn ack_request(&self, stage: &str) -> Result<Value> {
         let id = self.notice()["notice_id"].as_str().ok_or(STALE)?;
@@ -123,7 +132,8 @@ impl Tray {
             }
             &mut self.detail["alert"]
         } else {
-            &mut self.detail["notices"]["items"][self.notice_index]
+            let index = self.history_index();
+            &mut self.detail["notices"]["items"][index]
         };
         // Never replace the selected occurrence with a different response
         // shape or roll back a read when a display reply is replayed.
@@ -322,17 +332,14 @@ impl App {
                     true,
                 ),
                 Left | Right if tray.notice().is_object() => {
+                    let count = tray.notice_count();
                     if key.code == Right
-                        && tray.notice_index + 1 == items(&tray.detail["notices"]["items"]).len()
+                        && tray.notice_index + 1 == count
                         && tray.detail["notices"]["cursor"].is_string()
                     {
                         return action("more_notices");
                     }
-                    Tray::move_index(
-                        &mut tray.notice_index,
-                        items(&tray.detail["notices"]["items"]).len(),
-                        key.code == Right,
-                    );
+                    Tray::move_index(&mut tray.notice_index, count, key.code == Right);
                     tray.painted = false;
                 }
                 Up => tray.scroll = tray.scroll.saturating_sub(1),
@@ -426,6 +433,15 @@ impl App {
             req["after"] = json!(id);
         }
         let mut page = self.tray_read(client, req).await?;
+        if !tray.after.is_empty() && items(&page["items"]).is_empty() {
+            tray.after.clear();
+            page = self
+                .tray_read(
+                    client,
+                    json!({"action":"personal.matters","lane":LANES[tray.lane]}),
+                )
+                .await?;
+        }
         if command == "open" && items(&page["items"]).is_empty() {
             if let Some(i) = [2, 1, 3]
                 .into_iter()
@@ -479,14 +495,12 @@ impl App {
                     req["notice_after"] = tray.detail["notices"]["cursor"].clone()
                 }
                 let detail = self.tray_read(client, req).await?;
-                tray.reset_detail();
-                tray.detail = detail;
+                tray.install_detail(detail, command);
             }
             "go" | "pending" | "preview" | "confirm" | "result" => {
                 let fresh = self.tray_read(client, tray.detail_query()?).await?;
                 if !tray.matches(&fresh) {
-                    tray.reset_detail();
-                    tray.detail = fresh;
+                    tray.update_stale_detail(client, fresh).await?;
                     self.personal.tray = Some(tray);
                     return Err(STALE.into());
                 }

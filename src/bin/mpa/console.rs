@@ -1273,6 +1273,30 @@ async fn wait_for_action(
     }
 }
 
+fn discard_prepaint_input(
+    app: &mut App,
+    pending: &mut std::collections::VecDeque<(pointer::Focus, Event)>,
+) -> io::Result<()> {
+    app.pointer.reset();
+    // Clear both queues. Even if the old focus returns after a refresh,
+    // a key entered before it completed did not acknowledge the new view.
+    loop {
+        let event = if let Some((_, event)) = pending.pop_front() {
+            event
+        } else if event::poll(Duration::ZERO)? {
+            event::read()?
+        } else {
+            break;
+        };
+        if matches!(event,Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code==KeyCode::Char('c'))
+        {
+            app.quit = true;
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn session(
     app: &mut App,
     listener: &mut briefing::Listener,
@@ -1313,7 +1337,11 @@ async fn session(
         if let Err(error) = app.pump_outbox(jobs) {
             app.notice = error;
         }
+        let before_resume = app.focus();
         app.resume_tray().await;
+        if before_resume != app.focus() {
+            discard_prepaint_input(app, &mut pending)?;
+        }
         listener.prepare(app);
         terminal.draw(|f| app.draw(f))?;
         app.tray_drawn().await;
@@ -1368,7 +1396,11 @@ async fn session(
             }
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
+                let had_tray = app.personal.tray.is_some();
                 app.disconnect_views();
+                if had_tray {
+                    discard_prepaint_input(app, &mut pending)?;
+                }
                 if let Some(panel) = &mut app.staffing {
                     panel.failed(tr("Disconnected", "连接中断").into());
                 }
@@ -1486,28 +1518,8 @@ async fn session(
                     }
                 }
             };
-            // Events already buffered by the terminal predate any newly
-            // displayed request. They must not confirm a different revision.
-            if focus != app.focus()
-                && (had_tray
-                    || app.personal.tray.is_some()
-                    || closing_native
-                    || app.personal.panel.is_some()
-                    || matches!(app.dialog, Some(Dialog::Confirm(..))))
-            {
-                app.pointer.reset();
-                for _ in 0..128 {
-                    if !event::poll(Duration::ZERO)? {
-                        break;
-                    }
-                    let event = event::read()?;
-                    if matches!(event,Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code==KeyCode::Char('c'))
-                    {
-                        app.quit = true
-                    }
-                }
-            }
             app.composer.live.clear();
+            let failed = result.is_err();
             if let Err(e) = result {
                 app.composer.locating = false;
                 let e = if e == "service_unreachable_check_receipt" {
@@ -1531,6 +1543,17 @@ async fn session(
                     app.room.stream = None;
                 }
                 app.operation_failed(e);
+            }
+            // Check the final focus, including any error or disconnect.
+            let tray = had_tray || app.personal.tray.is_some();
+            if failed && tray
+                || focus != app.focus()
+                    && (tray
+                        || closing_native
+                        || app.personal.panel.is_some()
+                        || matches!(app.dialog, Some(Dialog::Confirm(..))))
+            {
+                discard_prepaint_input(app, &mut pending)?;
             }
         }
     }

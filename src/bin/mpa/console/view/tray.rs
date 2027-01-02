@@ -207,7 +207,7 @@ fn timeline(t: &Tray) -> (Vec<Line<'static>>, String) {
         if t.notice()["read_ms"].is_null() {
             hint.push_str(tr(" · M  Mark read", " · M  已读"))
         }
-        if items(&item["notices"]["items"]).len() > 1 {
+        if t.notice_count() > 1 || item["notices"]["cursor"].is_string() {
             hint.push_str(tr(" · ← → Notices", " · ← → 提醒"))
         }
     }

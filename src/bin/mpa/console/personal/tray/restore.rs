@@ -31,7 +31,84 @@ fn run(row: &Value) -> Value {
     json!([row["instance"], row["id"], row["run"]])
 }
 
+fn request(row: &Value) -> Value {
+    json!([row["id"], row["revision"]])
+}
+
 impl Tray {
+    fn restore_selection(&mut self, notice: &Value, pending: &Value) {
+        self.notice_index = items(&self.detail["notices"]["items"])
+            .iter()
+            .position(|n| n["notice_id"] == *notice)
+            .map(|i| i + usize::from(self.manager_alert()))
+            .unwrap_or_default();
+        self.request_index = items(&self.detail["pending"])
+            .iter()
+            .position(|r| request(r) == *pending)
+            .unwrap_or_default();
+    }
+
+    pub(super) fn install_detail(&mut self, fresh: Value, command: &str) {
+        let same = self.matches(&fresh);
+        let selected = request(self.pending());
+        let notice = self.notice()["notice_id"].clone();
+        let scroll = self.scroll;
+        self.reset_detail();
+        self.detail = fresh;
+        if same {
+            self.restore_selection(&notice, &selected);
+            if command == "more_notices" {
+                if !items(&self.detail["notices"]["items"]).is_empty() {
+                    self.notice_index = usize::from(self.manager_alert());
+                }
+                self.scroll = scroll;
+            }
+        }
+    }
+
+    // When an unrelated detail changed, keep the user's note only on
+    // the same, still actionable Run. Discard the old preview either way.
+    pub(super) async fn update_stale_detail(
+        &mut self,
+        client: &AdminClient,
+        fresh: Value,
+    ) -> Result<()> {
+        let same = ["assignment_ref", "operation_id", "revision", "target"]
+            .iter()
+            .all(|k| self.detail[*k] == fresh[*k]);
+        let active =
+            same && self.note.is_some() && items(&fresh["actions"]).contains(&json!("inspect_run"));
+        if active {
+            let target = &fresh["target"];
+            let board = client
+                .work(
+                    target["project"].as_str().ok_or(STALE)?,
+                    json!({"action":"list"}),
+                )
+                .await?;
+            if let Ok(rows) = destination::checks(&board, target) {
+                if self.refresh_check(&rows).is_ok() {
+                    self.detail = fresh;
+                    return Ok(());
+                }
+            }
+        }
+        self.install_detail(fresh, "detail");
+        Ok(())
+    }
+
+    pub(super) fn refresh_check(&mut self, live: &[Value]) -> Result<()> {
+        self.confirm = None;
+        let old = self.checks.get(self.checking).ok_or(STALE)?;
+        let index = live
+            .iter()
+            .position(|r| old["allowed"] == true && r["allowed"] == true && run(r) == run(old))
+            .ok_or(STALE)?;
+        self.checks = live.to_vec();
+        self.checking = index;
+        Ok(())
+    }
+
     pub fn refreshing(&self) -> bool {
         self.paused.is_some()
     }
@@ -55,7 +132,7 @@ impl Tray {
             expanded: self.detail.is_object(),
             lane: self.lane,
             notice: self.notice()["notice_id"].clone(),
-            request: self.pending()["id"].clone(),
+            request: request(self.pending()),
             root: root(&self.detail["target"]),
             run: self.checks.get(self.checking).map(run),
             note: self.note,
@@ -133,14 +210,7 @@ impl App {
         }
         if let Some(d) = detail.filter(|_| pos.expanded) {
             tray.detail = d;
-            tray.notice_index = items(&tray.detail["notices"]["items"])
-                .iter()
-                .position(|n| n["notice_id"] == pos.notice)
-                .unwrap_or_default();
-            tray.request_index = items(&tray.detail["pending"])
-                .iter()
-                .position(|r| r["id"] == pos.request)
-                .unwrap_or_default();
+            tray.restore_selection(&pos.notice, &pos.request);
             if pos.result || pos.run.is_some() {
                 if let Some(project) = tray.detail["target"]["project"].as_str() {
                     if let Ok(board) = client.work(project, json!({"action":"list"})).await {

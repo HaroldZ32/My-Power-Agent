@@ -108,6 +108,23 @@ fn label(kind: &str) -> &'static str {
     }
 }
 
+fn version_matches(scope: &Value, goal: &Value) -> bool {
+    goal["version"].is_u64()
+        && scope
+            .get("order_version")
+            .is_none_or(|v| v.is_u64() && *v == goal["version"])
+}
+
+#[test]
+fn tray_handoff_rejects_malformed_or_outdated_versions() {
+    let goal = json!({"version":7});
+    assert!(version_matches(&json!({}), &goal));
+    assert!(version_matches(&json!({"order_version":7}), &goal));
+    for value in [json!(null), json!("7"), json!(8), json!(-1)] {
+        assert!(!version_matches(&json!({"order_version":value}), &goal));
+    }
+}
+
 fn local_order(board: &Value, goal: &Value) -> Option<Value> {
     let project = board["project"].as_str()?;
     if project.is_empty() || project.contains(['/', '\\']) || project.contains(char::is_control) {
@@ -281,12 +298,12 @@ impl App {
                 return Ok(());
             }
         };
-        if scope["order_version"].is_number() && scope["order_version"] != goal["version"] {
+        if !version_matches(&scope, goal) {
             return Err(STALE.into());
         }
         let Some(review) = promotion::Review::new(&board, goal) else {
             // Non-versioned goals and other decision types use the normal inbox.
-            let req = json!({"view":"activity","kind":"order","id":goal["id"],"project":project,"instance":scope["instance"]});
+            let req = json!({"view":"activity","kind":"order","id":goal["id"],"order_version":goal["version"],"project":project,"instance":scope["instance"]});
             return self.project_decisions(client, &req.to_string()).await;
         };
         let mut request = review.request(tr("Accepted after review", "已核对并验收"));

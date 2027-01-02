@@ -65,10 +65,8 @@ impl Tray {
     }
 
     fn prepare_check(&mut self, live: &[Value]) -> Result<()> {
+        self.refresh_check(live)?;
         let pinned = self.checks.get(self.checking).ok_or(STALE)?;
-        if pinned["allowed"] != true || !live.contains(pinned) {
-            return Err(STALE.into());
-        }
         let note = self.note.as_ref().ok_or(STALE)?.text.trim();
         if note.is_empty() || note.len() > 2048 {
             return Err(tr(
@@ -299,13 +297,17 @@ mod tests {
         assert!(tray.prepare_check(&checks(&changed, &t).unwrap()).is_err());
         changed = board.clone();
         changed["version"] = json!(43);
-        assert!(tray.prepare_check(&checks(&changed, &t).unwrap()).is_err());
         assert!(tray.confirm.is_none());
         tray.prepare_check(&live).unwrap();
+        assert_eq!(tray.confirm.as_ref().unwrap()["version"], 42);
+        let prior = tray.confirm.take().unwrap();
+        tray.prepare_check(&checks(&changed, &t).unwrap()).unwrap();
         let req = tray.confirm.unwrap();
+        assert_ne!(req["request_id"], prior["request_id"]);
+        assert_eq!(req["note"], prior["note"]);
         assert_eq!(req["id"], child);
         assert_eq!(req["run"], run);
-        assert_eq!(req["version"], 42);
+        assert_eq!(req["version"], 43);
         assert_eq!(req["expected_instance"], t["instance"]);
         assert_eq!(req["no_effect"], true);
         board["orders"][1]["state"] = json!("CANCELLED");
@@ -401,6 +403,40 @@ mod tests {
         });
         assert!(app.install_page(&page(13), false));
         assert!(app.personal.tray.as_ref().unwrap().note.is_some());
+    }
+
+    #[test]
+    fn tray_selects_the_current_manager_alert_then_distinct_older_notices() {
+        let mut d = detail(&target());
+        d["target"] = Value::Null;
+        let old = opaque();
+        d["notices"] = json!({"items":[{"notice_id":old}]});
+        d["alert"] = json!({"kind":"manager_attention","notice_id":opaque(),
+            "assignment_ref":d["assignment_ref"],"operation_id":d["operation_id"],"revision":d["revision"]});
+        let mut app = home();
+        app.personal.tray = Some(Tray {
+            detail: d.clone(),
+            ..Tray::default()
+        });
+        let t = app.personal.tray.as_mut().unwrap();
+        assert_eq!(t.notice_count(), 2);
+        assert_eq!(t.notice(), &d["alert"]);
+        let mut ack = d["alert"].clone();
+        ack["displayed_ms"] = json!(12);
+        t.apply_ack(&ack).unwrap();
+        app.key(KeyCode::Right.into());
+        let t = app.personal.tray.as_mut().unwrap();
+        assert_eq!(t.notice()["notice_id"], old);
+        assert!(t
+            .ack_request("displayed")
+            .unwrap()
+            .get("operation_id")
+            .is_none());
+        t.apply_ack(&json!({"notice_id":old,"displayed_ms":24}))
+            .unwrap();
+        assert_eq!(t.notice()["displayed_ms"], 24);
+        app.key(KeyCode::Left.into());
+        assert_eq!(app.personal.tray.unwrap().notice()["displayed_ms"], 12);
     }
 
     #[test]
