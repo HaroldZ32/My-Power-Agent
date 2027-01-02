@@ -678,12 +678,15 @@ fn resident_meeting_tools() -> [Value; 2] {
     let positive = json!({"type":"integer","minimum":1});
     let id = json!({"type":"string","minLength":1,"maxLength":128});
     let text = json!({"type":"string","minLength":1});
+    let note = json!({"type":"string","minLength":1,"maxLength":1024});
+    let notes = json!({"description":"One note or an ordered list of notes. Up to 1024 characters total per field. An empty list means no notes.",
+        "anyOf":[note,{"type":"array","items":note,"maxItems":1024}]});
     let reply = json!({"type":"object","additionalProperties":false,"required":["action"],
         "properties":{"action":{"type":"string","enum":["ready","opinion","round","ask","conclude"]},
             "position":text,"fact":text,"basis":text,"assumption":text,"question":text,
             "impact":text,"reserved":{"type":"boolean"},"agent":id,"options":{"type":"array","items":text},
             "sources":{"type":"array","items":positive},"conclusion":text,"conditions":text,
-            "dissent":text,"unresolved":text,"kind":text,"decision_source":positive}});
+            "dissent":notes,"unresolved":notes,"kind":text,"decision_source":positive}});
     [
         tool("requirement_meeting_get",
             "Read your frozen seat and current meeting material using a notice_id from project_plan work list meeting_inbox. A read does not submit attendance.",
@@ -2396,6 +2399,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resident_meeting_review_notes_accept_text_and_lists_only() {
+        let submit = &resident_meeting_tools()[1];
+        let fields = &submit["inputSchema"]["properties"]["reply"]["properties"];
+        for field in ["dissent", "unresolved"] {
+            let choices = &fields[field]["anyOf"];
+            assert_eq!(choices[0]["type"], "string");
+            assert_eq!(choices[1]["type"], "array");
+            assert_eq!(choices[1]["items"], choices[0]);
+        }
+        assert_eq!(fields["conditions"]["type"], "string");
     }
 
     #[test]
