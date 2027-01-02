@@ -55,6 +55,15 @@ class Replay(unittest.TestCase):
         self.assertEqual(turns[4]["suggested"], "n")
         self.assertEqual(turns[4]["candidates"][0]["reason"], "three_yields")
 
+    def test_own_equal_or_ineligible_deadline_cannot_sustain_conflict(self):
+        sample = page(*(turn(i, head(str(i)), head("n")) for i in range(1, 4)))
+        for middle in ([], [fact("2", last_safe_ms=1)], [fact("2", last_safe_ms=0, available=False)]):
+            facts = [fact("n", last_safe_ms=1), fact("1", last_safe_ms=0),
+                     *middle, fact("3", last_safe_ms=0)]
+            last = replay(sample, observations=facts)["decisions"][-1]
+            self.assertEqual(last["third_yield"], ["n"])
+            self.assertEqual(last["deadline_conflict"], [])
+
     def test_longest_debt_first_when_two_heads_have_yielded_three_times(self):
         sample = page(turn(1, head("a"), head("old")),
                       *(turn(i, head(str(i)), head("new", 9), head("old")) for i in range(2, 6)))
@@ -106,6 +115,9 @@ class Replay(unittest.TestCase):
         self.assertEqual(turns[2]["candidates"][0]["reason"], "rate_limited")
         self.assertEqual(turns[2]["candidates"][0]["backoff_until_ms"], 4)
         self.assertEqual(turns[4]["not_adopted"], "no_eligible_head")
+        unknown = [dict(pool=None, from_ms=2, until_ms=3)]
+        decisions = replay(sample, observations=facts, pools=pools, limits=unknown)["decisions"]
+        self.assertEqual([t["suggested"] for t in decisions[1:3]], [None, "c"])
         expired = [fact("a", end=2, provider="provider"), *facts[1:]]
         self.assertIsNone(replay(sample, observations=expired, pools=pools)["decisions"][1]["suggested"])
         pools.append(dict(pools[2], pool=10))
@@ -121,6 +133,73 @@ class Replay(unittest.TestCase):
                 replay(sample, observations=facts)
         with self.assertRaises(ValueError):
             replay(page(turn(1, head("x")), turn(1, head("y"))))
+
+    def test_reject_contradictory_seat_identity_active_owner_and_invalid_limit(self):
+        old = head("n")
+        for field in ("instance", "project", "order", "version", "owner", "source"):
+            changed = dict(old, **{field: 2 if field == "version" else "other"})
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                replay(page(turn(1, head("a"), old), turn(2, changed)))
+        with self.assertRaises(ValueError):
+            replay(page(turn(1, old), turn(2, head("a"), dict(head("b"), owner="n"), active=["1"])))
+        with self.assertRaises(ValueError):
+            replay(page(turn(1, old)), limits=[dict(pool=0, from_ms=0, until_ms=2)])
+
+    def test_cross_project_contention_uses_actual_claims_and_fresh_seat_evidence(self):
+        pools, heads, facts = [], {}, []
+
+        def seat(project, owner, number, group, *keys, waits=0):
+            ref = dict(kind="pi", source_id=f"{number:032x}", revision=1)
+            pools.append(dict(source_ref=ref, provider="vendor", pool=group, from_ms=0, until_ms=20))
+            for key in keys:
+                heads[key] = dict(head(key, waits, _source_key(("pi", ref["source_id"], 1))),
+                                  project=project, instance=project, owner=owner)
+                facts.append(fact(key, provider="vendor"))
+
+        seat("software", "expert", 1, 7, "s1", "s2", "s3", waits=3)
+        seat("procurement", "buyer", 2, 7, "p")
+        seat("repair", "fixer", 3, 9, "r1", "r2", "r3", "r4", "r5", "r6")
+        for f in facts:
+            if f["key"] in ("r1", "r2", "r3"):
+                f["last_safe_ms"] = 1
+            if f["key"] == "p":
+                f["last_safe_ms"] = 7
+        p, s1, s2, unknown = heads["p"], heads["s1"], heads["s2"], head("u")
+        # A new appointment has no provider or deadline evidence of its own.
+        successor = dict(p, key="next", owner="replacement")
+        sample = page(*(turn(i, heads[f"r{i}"], p) for i in range(1, 4)),
+                      turn(4, s1, p, unknown),
+                      turn(5, heads["r4"], p, unknown, active=["4"]),
+                      turn(6, heads["r5"], s2, p, unknown),
+                      turn(7, s2, p, unknown),
+                      turn(8, unknown, successor, dict(heads["r6"], waits=1)),
+                      turn(9, heads["s3"], successor, active=["8"]))
+        evidence = dict(page=sample, observations=facts, pools=pools,
+                        limits=[dict(pool=7, from_ms=6, until_ms=7)])
+        before = copy.deepcopy(evidence)
+        result = replay(**evidence)
+        self.assertEqual(evidence, before)
+        self.assertEqual(result, replay(**evidence))
+        self.assertEqual(result["mode"], "offline")
+        self.assertIsNone(result["balance"])
+        turns = result["decisions"]
+        self.assertEqual([t["suggested"] for t in turns],
+                         ["r1", "r2", "r3", "p", "r4", "r5", "p", "r6", None])
+        self.assertEqual(turns[2]["deadline_conflict"], ["p"])
+        self.assertEqual(turns[3]["would_delay"], "s1")
+        self.assertEqual(turns[3]["candidates"][0]["reason"], "three_yields")
+        self.assertEqual([r["reason"] for r in turns[4]["candidates"]],
+                         [None, "shared_pool_busy", "unresolved_load"])
+        self.assertEqual([r["reason"] for r in turns[5]["candidates"]],
+                         [None, "rate_limited", "rate_limited", "rate_limited"])
+        self.assertEqual(turns[6]["candidates"][1]["skips_before"], 0)
+        new = turns[7]["candidates"][1]
+        self.assertEqual((new["skips_before"], new["observed_wait_ms"]), (0, 0))
+        self.assertIsNone(new["risk_ms"])
+        self.assertIsNone(new["pool"])
+        # The actual unknown pool, not hypothetical pool 9, blocks pool 7.
+        self.assertEqual(turns[7]["actual"], "u")
+        self.assertEqual([r["reason"] for r in turns[8]["candidates"]], ["unresolved_load"] * 2)
 
 
 if __name__ == "__main__":
