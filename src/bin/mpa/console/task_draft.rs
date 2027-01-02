@@ -49,6 +49,10 @@ impl Draft {
                 Dialog::Pick(ops, i) if *ops == row.ops && ops.contains(&Op::Rework) => {
                     Dialog::Pick(ops.clone(), *i)
                 }
+                Dialog::Confirm(Op::AcceptText, _) => {
+                    let i = row.ops.iter().position(|op| *op == Op::Accept)?;
+                    Dialog::Pick(row.ops.clone(), i)
+                }
                 Dialog::Write(
                     op @ (Op::Rework | Op::Answer | Op::Accept | Op::Promote),
                     editor,

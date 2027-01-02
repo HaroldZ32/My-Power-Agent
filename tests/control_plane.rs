@@ -2151,12 +2151,13 @@ async fn publication_preview_is_closed_by_default_even_on_the_local_socket() {
     }
 }
 
-const VERSION_EVIDENCE_ACTIONS: [&str; 5] = [
+const VERSION_EVIDENCE_ACTIONS: [&str; 6] = [
     "relation.version.publish",
     "relation.version.revoke",
     "relation.adoption.bind",
     "relation.adoption.cancel",
     "relation.adoption.check",
+    "relation.adoption.status",
 ];
 
 #[tokio::test]
@@ -2241,6 +2242,17 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
             .contains("version_evidence_disabled"));
     }
     assert!(queue.orders.is_empty());
+    let reviewed_text = json!({"action":"accept","text_acceptance":{"order_id":"x"}});
+    assert!(http
+        .work("proj-rest", reviewed_text.clone())
+        .await
+        .unwrap_err()
+        .contains("text_acceptance_local_only"));
+    assert!(!unix
+        .work("proj-rest", reviewed_text)
+        .await
+        .unwrap_err()
+        .contains("text_acceptance_local_only"));
     for action in ["relation.sources", "relation.adoption.preview"] {
         assert!(http
             .work("proj-rest", json!({"action":action}))

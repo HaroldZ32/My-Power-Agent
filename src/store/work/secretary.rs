@@ -807,6 +807,12 @@ impl Store {
         ) {
             api_dispatch::advance(&tx, &mut outcome)?;
         }
+        if matches!(
+            req["action"].as_str(),
+            Some("personal.revoke" | "recover_turns" | "configure" | "profile" | "access")
+        ) {
+            personal::reports::members::reconcile_access(&tx, &mut outcome)?;
+        }
         tx.commit()?;
         if matches!(
             req["action"].as_str(),
@@ -891,6 +897,7 @@ impl Store {
             "tick" => {
                 let now = req["now_ms"].as_i64().unwrap_or_else(now_ms);
                 let mut batch = events::tick(tx, now)?;
+                personal::reports::members::reconcile_access(tx, &mut outcome)?;
                 if personal::reports::consume(tx, req["reports"] == true)? {
                     batch["reports"] = json!(true);
                     batch["next_ms"] = json!(now);

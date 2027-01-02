@@ -1,6 +1,7 @@
 //! Opaque protocol fixtures. Keep the opt-in local to the transaction,
 //! without changing process-wide defaults for concurrent tests.
 use super::*;
+mod members;
 
 fn work(s: &mut Store) -> Vec<Value> {
     team(s, "delta");

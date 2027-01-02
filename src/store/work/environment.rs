@@ -75,6 +75,9 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
     if let Some(questions) = job.get("questions") {
         claim["questions"] = questions.clone();
     }
+    if let Some(observed) = job.get("member_question_refs") {
+        claim["member_question_refs"] = observed.clone();
+    }
     if let Some(m) = job.get("meeting") {
         claim["meeting"] = json!({"send_protocol":1,"meeting_id":m["meeting_id"],"round":m["round"],
             "cell":m["cell"],"stage":m["stage"],"role":m["role"],"material":m["material"],

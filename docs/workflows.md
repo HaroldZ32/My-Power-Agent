@@ -181,6 +181,8 @@ mpa_project apply --name demo --operation-id "$op" --status
 
 ## 工单操作
 
+在秘书首页按 F6 进入项目，选择已提交的普通文字根单和「验收通过」，核对原成果后按 Y 确认，按 E 可补写意见，Esc 取消。验收会解除等待该结果的依赖，已有调度可能计费。文件交付、正式版本和退回修改仍需按原流程核对并填写意见。
+
 `mpa_project work --name demo JSON` 等价于向 `/api/v1/projects/demo/work` 发 POST 请求。写入传入列表顶部的 `version` 和自己生成的唯一 `request_id`。领取和收尾也会变更版本。断线时原样重试，改动请求内容要换 ID。遇到 `stale_work_version` 时先刷新并核对目标。保留前缀 `internal:` 供守护进程使用。
 
 常驻宿主启动、项目恢复或丢失事件时，服务按当前任职补查可开始、需接续或待负责人处理的外置工单。提醒不包含任务正文。成员通过 `project_plan` 的 `work` 操作重新查看看板，接续自己的 `RUNNING` 工单时不要再次领取。换任后由现任负责人处理待审子单。
@@ -195,7 +197,7 @@ mpa_project apply --name demo --operation-id "$op" --status
 | `hold`、`release`、`approve` | 创建时可带 `hold:true` 和 `approval:true`。用工单 ID 解除手动锁或由用户通过审批。各锁独立 |
 | `move` | `id`、`position`，从 1 开始的项目内位置。调度时跳过锁定项，不打断当前执行 |
 | `start`、`wait`、`submit` | 负责人领取、等待答复或提交。等待需 `note`，提交需 `evidence`，代码交付应另附完整 `commit` |
-| `answer`、`accept`、`rework` | `id` 和 `note`。答复等待项、验收或退回。Leader 审成员，用户审 Leader。换任后不能自验，用户可接手复核 |
+| `answer`、`accept`、`rework` | `id` 和 `note`。答复等待项、验收或退回。Leader 审成员，用户审 Leader。换任后不能自验，用户可接手复核。仅本机收件箱提供 `text_acceptance` 的普通文字根单，明确验收时可原样带回该引用和 `expected_instance` 并省略 `note` |
 | `staffing.request` | 仅限当前 Leader 在运行中的主单回包里申请增员。主单退回返工后可在新一轮申请，前次交付仍可查。相同需求沿用原申请及决定 |
 | `revise` | `id`、新 `outcome` 和 `acceptance`。列出重新打开的工单及下游，历史保留。不覆盖正在执行的工单。修改范围和依赖请取消后重新发单 |
 | `retry`、`cancel`、`reassign` | 失败后确认工作区才重试。取消不解锁下游。Git 和快照复验单绑定复验人，换人须[重新发起复验](candidate-inspection.zh-CN.md#安排另一名成员复验)。改派其他未结子单用 `id` 和 `owner`，由用户或项目负责人指定在任的非负责人。旧单缺少可靠身份时可在核对后指定同号成员。需先等在途 Run 结束。改派会把子单转为 `READY`，已有执行授权可能立即生效 |
