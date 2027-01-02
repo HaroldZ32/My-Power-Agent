@@ -1496,6 +1496,11 @@ async fn director_request(
     device: Option<axum::Extension<Device>>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if request["action"] == "coordination.replay"
+        && (state.mode != "live-unix" || state.bearer_token.is_some())
+    {
+        return Err(ControlError::Invalid("schedule_replay_local_only".into()).into());
+    }
     let cp = require_control(&state)?;
     let digest = device.map(|axum::Extension(Device(digest))| digest);
     let result = cp.director_request(request, digest).await?;
