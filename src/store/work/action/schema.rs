@@ -34,7 +34,7 @@ fn item_schema(entry: Entry<'_>, technical: bool) -> Value {
         &["mode"],
     );
     scope["type"] = json!(["object", "null"]);
-    scope["description"] = json!("Limits on writes only. For read_only omit this field and preserve the inspection scope in outcome. Restricted requires an allow or exclude subtree. Exclusions are inherited.");
+    scope["description"] = json!("For read_only omit and keep inspection limits in the goal. Restricted requires allow or exclude. Each allow entry is a separate project-relative write limit. It neither specifies a deliverable nor proves a directory exists. Never add guessed alternatives. Exclusions are inherited.");
     let mut properties = json!({
         "item":number(),"after":{"type":["array","null"],"items":dep},
         "outcome":text(),"work_kind":WorkKind::schema(),

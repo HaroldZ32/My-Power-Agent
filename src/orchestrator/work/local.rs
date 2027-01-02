@@ -569,7 +569,12 @@ impl ControlPlaneHandle {
                 r#"{role}{rework} {planning} Preserve all user constraints and completed work. Use continue:true only for another batch after wait creates work or supplies an authorized plan. Read later board pages via project_work read with after=next_after. On a child with pending scope_request, check the exact request. Only within order.write_paths and when requires_user is false may you resolve it in actions via {{"action":"scope.decide","id":"child order","scope_id":"exact id","approve":true,"note":"reason"}}. Otherwise wait for the human. Child create actions must specify write_paths within this goal. Omission is read-only."#
             )
         } else {
-            format!("{role} Never write outside order.write_paths. The default empty list is read-only. If more access is needed, stop first and return action scope.request with reason, write_paths (relative files or subtrees, or a single dot for the project copy) and optional checkpoint. After refusal narrow the task or ask a question. Report staffing gaps to the Leader using wait and a note. Only the Leader can make a staffing request.")
+            let placement = if verification.is_some() || snapshot_verification {
+                brief::VERIFY_LOCATIONS
+            } else {
+                ""
+            };
+            format!("{role}{placement} Never write outside order.write_paths. The default empty list is read-only. If more access is needed, stop first and return action scope.request with reason, write_paths (relative files or subtrees, or a single dot for the project copy) and optional checkpoint. After refusal narrow the task or ask a question. Report staffing gaps to the Leader using wait and a note. Only the Leader can make a staffing request.")
         };
         let local_only = job["order"]["dispatch_scope"]["local_only"] == true;
         let role = if job["order"]["dispatch_scope"].is_object() {
