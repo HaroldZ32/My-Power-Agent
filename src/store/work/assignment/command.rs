@@ -643,9 +643,13 @@ pub(in crate::store::work) fn execute(
             approval::graph(tx, &replies[0])?;
         }
         let mut result = json!({"state":"registered","items":replies});
-        if let Some(call) = grouped {
-            result["arrangement"] =
-                coordinated::save(tx, &input, &call, &args["arrangement"], &replies)?;
+        if let Some(group) = grouped {
+            result["arrangement"] = match group {
+                coordinated::Registration::Replay(receipt) => receipt,
+                coordinated::Registration::New => {
+                    coordinated::save(tx, &input, input.call, &args["arrangement"], &replies)?
+                }
+            };
         }
         Ok(result)
     } else {

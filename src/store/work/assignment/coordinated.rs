@@ -34,28 +34,55 @@ struct Check {
     verifier_item: i64,
 }
 
+pub(super) enum Registration {
+    New,
+    Replay(Value),
+}
+
 // A grouped call seals the intake's complete set of slots, including
 // independent items outside the selection. A new transport ID can replay
 // exactly that call, never add an item or rebind an existing operation.
-pub(super) fn intake(db: &Connection, input: &Input<'_>, args: &Value) -> Result<Option<String>> {
+pub(super) fn intake(
+    db: &Connection,
+    input: &Input<'_>,
+    args: &Value,
+) -> Result<Option<Registration>> {
     let Some(source) = input.source else {
-        return Err(malformed());
+        return if args.get("arrangement").is_none() {
+            Ok(None)
+        } else {
+            Err(malformed())
+        };
     };
     let prior = db
         .query_row(
-            "SELECT c.id,c.args FROM assignments a
+            "SELECT c.result->'arrangement',c.args FROM assignments a
          JOIN assignment_revisions v ON v.assignment_id=a.id AND v.revision=1
          JOIN chat_calls c ON c.id=v.call_id AND c.turn=a.origin_turn AND c.tool='assignment_create'
-         WHERE a.source_id=? AND json_type(c.args,'$.arrangement')='object' LIMIT 1",
-            [source],
-            |row| Ok((row.get::<_, String>(0)?, stored_json(row.get(1)?)?)),
+         WHERE a.source_id=? AND c.session=? AND a.audience=? AND c.result->>'state'='registered'
+           AND json_type(c.args,'$.arrangement')='object' LIMIT 1",
+            params![
+                source,
+                field(input.turn, "session")?,
+                field(&input.turn["to"], "identity")?
+            ],
+            |row| Ok((stored_json(row.get(0)?)?, stored_json(row.get(1)?)?)),
         )
         .optional()?;
-    if let Some((call, original)) = prior {
+    if let Some((receipt, original)) = prior {
         if original != *args {
             return conflict("assignment_source_sealed");
         }
-        return Ok(Some(call));
+        // Never re-create a proposal from today's facts. Each entry still
+        // passes the ordinary replay visibility check in Input::command.
+        if receipt["state"] != "proposed"
+            || !receipt["assignment_ref"].is_string()
+            || !receipt["arrangement_revision"].is_i64()
+        {
+            return conflict("arrangement_unavailable");
+        }
+        return Ok(Some(Registration::Replay(json!({"state":"proposed",
+            "assignment_ref":receipt["assignment_ref"],"arrangement_revision":receipt["arrangement_revision"]}))));
     }
     if args.get("arrangement").is_none() {
         return Ok(None);
@@ -92,7 +119,7 @@ pub(super) fn intake(db: &Connection, input: &Input<'_>, args: &Value) -> Result
     {
         return conflict("appointment_changed");
     }
-    Ok(Some(input.call.to_owned()))
+    Ok(Some(Registration::New))
 }
 
 // Resolve typed item numbers through the actual registration receipts.
@@ -201,7 +228,19 @@ pub(in crate::store::work) fn linked(db: &Connection, id: &str) -> Result<Vec<St
            AND orig.revision=other.assignment_revision AND orig.call_id=c.id AND orig.turn=c.turn
          JOIN assignments b ON b.id=orig.assignment_id AND b.operation_id=other.operation_id
            AND b.source_id=a.source_id AND b.audience=a.audience
+         JOIN assignments anchor ON anchor.id=r.anchor_id AND anchor.audience=a.audience
          WHERE m.assignment_id=? AND m.assignment_revision=1
+           AND ((m.revision=1 AND anchor.source_id=a.source_id
+                 AND anchor.item=c.args->>'$.arrangement.anchor_item')
+             OR (anchor.source_id<>a.source_id
+                 AND anchor.id=c.args->>'$.arrangement.continue_from.assignment_ref'
+                 AND r.revision=(c.args->>'$.arrangement.continue_from.arrangement_revision')+1))
+           AND EXISTS(SELECT 1 FROM json_each(c.args,CASE WHEN anchor.source_id=a.source_id
+                        THEN '$.arrangement.members' ELSE '$.arrangement.additions' END) sel
+                       WHERE sel.value->>'item'=a.item)
+           AND EXISTS(SELECT 1 FROM json_each(c.args,CASE WHEN anchor.source_id=a.source_id
+                        THEN '$.arrangement.members' ELSE '$.arrangement.additions' END) sel
+                       WHERE sel.value->>'item'=b.item)
            AND other.assignment_revision=1 AND a.issuer='0' AND a.device='local'
            AND b.issuer=a.issuer AND b.device=a.device AND r.issuer=a.issuer AND r.device=a.device
          ORDER BY other.position LIMIT 16")?;

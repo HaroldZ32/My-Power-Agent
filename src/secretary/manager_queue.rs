@@ -8,10 +8,41 @@ mod planning;
 
 fn enabled(ticket: &Value) -> bool {
     !is_host_mode_off_env()
-        && (ticket["project_api"] == true
-            || personal::enabled("MPA_PERSONAL_CHAT")
+        && permitted(
+            ticket,
+            personal::enabled("MPA_PERSONAL_CHAT")
                 && personal::enabled("MPA_CHAT_TOOLS")
-                && personal::enabled("MPA_CHAT_PLANS"))
+                && personal::enabled("MPA_CHAT_PLANS"),
+        )
+}
+
+// Personal tools and plans default on. Explicitly disabling them must
+// stop both single and grouped chat assignments. The separate project
+// API exception belongs only to its original, non-batched tickets.
+fn permitted(ticket: &Value, chat_enabled: bool) -> bool {
+    if let Some(batch) = ticket["tickets"].as_array() {
+        return chat_enabled
+            && (2..=16).contains(&batch.len())
+            && batch.iter().all(|member| {
+                member["assignment_ref"].is_string() && member["project_api"] != true
+            });
+    }
+    ticket["project_api"] == true || chat_enabled
+}
+
+#[test]
+fn coordinated_personal_gate_follows_the_same_switch_as_each_assignment() {
+    let single = json!({"assignment_ref":"1"});
+    let batch = json!({"tickets":[single,{"assignment_ref":"2"}]});
+    for chat in [false, true] {
+        assert_eq!(permitted(&single, chat), chat);
+        assert_eq!(permitted(&batch, chat), chat);
+        assert!(permitted(&json!({"project_api":true}), chat));
+        assert!(!permitted(
+            &json!({"project_api":true,"tickets":[single,{"project_api":true}]}),
+            chat
+        ));
+    }
 }
 
 impl ControlPlaneHandle {
