@@ -193,13 +193,14 @@ pub(super) fn observe(db: &Connection, run: &str, signal: AttemptUpdate) -> Resu
             }
             tx.execute("UPDATE order_attempts SET waiting_for=CASE WHEN ? THEN 'active_command' END
                 WHERE run=? AND (waiting_for IS NULL OR waiting_for='active_command')",params![command,run])?;
-            response = tx
-                .query_row(
-                    "SELECT checkpoint FROM order_attempts WHERE run=?",
-                    [run],
-                    |r| r.get::<_, Option<String>>(0),
-                )?
-                .map_or(Value::Null, Value::String);
+            // Only a newly committed checkpoint writes progress_ms. Read the
+            // pair together, independently of the heartbeat just recorded.
+            response = tx.query_row(
+                "SELECT checkpoint,progress_ms FROM order_attempts WHERE run=?",
+                [run],
+                |r| Ok(json!({"checkpoint":r.get::<_,Option<String>>(0)?,
+                              "progress_ms":r.get::<_,Option<i64>>(1)?})),
+            )?;
         }
         AttemptUpdate::Evidence(key) => {
             dispatch::observe(

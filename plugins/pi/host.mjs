@@ -679,6 +679,7 @@ async function createAndBindSession({
     turnBuffer: "",
     turnActive: false,
     lastHeartbeatMs: 0,
+    lastModelActivityMs: -Infinity,
     unsubscribe: null,
   };
 
@@ -704,6 +705,18 @@ async function createAndBindSession({
     if (ev.type === "message_update") {
       emitHeartbeat(false);
       const ame = ev.assistantMessageEvent;
+      // Report only that this live turn received a model delta. Keep reasoning
+      // and partial tool arguments out of the bridge, logs and turn buffer.
+      if (entry.turnActive && sessions.get(sessionId) === entry &&
+          ev.message?.role === "assistant" &&
+          (ame?.type === "text_delta" || ame?.type === "thinking_delta" || ame?.type === "toolcall_delta") &&
+          typeof ame.delta === "string" && ame.delta.length > 0) {
+        const now = performance.now();
+        if (now - entry.lastModelActivityMs >= 1000) {
+          entry.lastModelActivityMs = now;
+          writeJsonLine({ type: "event", event: "model_activity", session_id: sessionId });
+        }
+      }
       if (ame?.type === "text_delta" && typeof ame.delta === "string" && ame.delta.length > 0) {
         entry.turnBuffer += ame.delta;
         writeJsonLine({
@@ -847,6 +860,7 @@ function dispatchPromptAsync(entry, promptText) {
     return;
   }
   entry.turnBuffer = "";
+  entry.lastModelActivityMs = -Infinity;
   entry.turnActive = true;
   const opts = {
     expandPromptTemplates: false,

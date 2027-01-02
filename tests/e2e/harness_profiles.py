@@ -54,6 +54,12 @@ def codex_events(name, text):
     return output + send_event(event + "completed", dict(type=event + "completed", response=res))
 
 
+def pi_chunk(delta, reason=None):
+    chunk = dict(id="chatcmpl-local", object="chat.completion.chunk", model="bench",
+                 created=1760000000, choices=[dict(index=0, delta=delta, finish_reason=reason)])
+    return f"data: {json.dumps(chunk)}\n\n"
+
+
 def pi_events(name, text):
     delta = dict(role="assistant")
     if name:
@@ -63,11 +69,7 @@ def pi_events(name, text):
     else:
         delta["content"] = text
 
-    def frame(d, reason=None):
-        chunk = dict(id="chatcmpl-local", object="chat.completion.chunk", model="bench",
-                     created=1760000000, choices=[dict(index=0, delta=d, finish_reason=reason)])
-        return f"data: {json.dumps(chunk)}\n\n"
-    return frame(delta) + frame({}, "tool_calls" if name else "stop") + "data: [DONE]\n\n"
+    return pi_chunk(delta) + pi_chunk({}, "tool_calls" if name else "stop") + "data: [DONE]\n\n"
 
 
 def dsh_events(name, text, model):

@@ -666,11 +666,12 @@ impl ControlPlaneHandle {
                         return Err(self.attempt_failure(run,AttemptFault::Lost).await);
                     }
                     let busy=commands.busy(host.pid()).await;
-                    if busy {window.active_command();}
-                    let Ok(checkpoint)=self.observe_attempt(run,AttemptUpdate::Probe(busy)).await else{
+                    let Ok(probe)=self.observe_attempt(run,AttemptUpdate::Probe(busy)).await else{
                         return Err(self.attempt_failure(run,AttemptFault::Probe).await);
                     };
-                    if let Err(reason)=window.checked(checkpoint.as_str()){
+                    // The store round trip can cross the stall threshold.
+                    let activity=host.last_model_activity(run);
+                    if let Err(reason)=window.checked_work(&probe,host::now_ms(),busy,activity){
                         return Err(self.attempt_failure(run,reason).await);
                     }
                     lease.renew()?;

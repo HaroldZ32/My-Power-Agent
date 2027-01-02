@@ -65,18 +65,32 @@ fn v20_many_distinct_checkpoints_and_no_stale_tool_or_heartbeat_after_completion
             "recorded"
         );
     }
-    assert!(internal(&mut s, observation(&job, U::Probe(false))).is_null());
+    assert_eq!(
+        internal(&mut s, observation(&job, U::Probe(false))),
+        json!({"checkpoint":null,"progress_ms":null})
+    );
     for n in 0..259 {
         internal(
             &mut s,
             observation(&job, U::Evidence(format!("sample-{n}"))),
         );
     }
-    let key = internal(&mut s, observation(&job, U::Probe(false)));
-    assert!(key.is_string());
+    let recorded = f
+        .db()
+        .query_row(
+            "SELECT checkpoint,progress_ms FROM order_attempts WHERE run=?",
+            [job["run"].as_str().unwrap()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )
+        .unwrap();
+    let probe = internal(&mut s, observation(&job, U::Probe(false)));
+    assert_eq!(
+        probe,
+        json!({"checkpoint":recorded.0,"progress_ms":recorded.1})
+    );
     internal(&mut s, observation(&job, U::Evidence("sample-1".into())));
     progress(&mut s, &job, 260, " batch     1 ").unwrap();
-    assert_eq!(internal(&mut s, observation(&job, U::Probe(false))), key);
+    assert_eq!(internal(&mut s, observation(&job, U::Probe(false))), probe);
     assert!(internal(&mut s, W::Next).is_null());
     let report = user(
         &mut s,
