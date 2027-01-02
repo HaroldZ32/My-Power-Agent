@@ -32,8 +32,8 @@ fn progress(member: &Value) -> &'static str {
     match phase {
         "submitted" => tr("Submitted", "已提交"),
         "blocked" if member["reason"].is_string() => label(member),
-        "queued" | "claimed" | "running" | "waiting" | "decision" | "blocked" | "reconcile"
-        | "rework" | "failed" | "accepted" | "cancelled" | "unverified" => {
+        "queued" | "claimed" | "running" | "meeting" | "waiting" | "decision" | "blocked"
+        | "reconcile" | "rework" | "failed" | "accepted" | "cancelled" | "unverified" => {
             matter_progress::execution(&serde_json::json!({"phase":phase}))
         }
         _ => label(member),
@@ -210,6 +210,7 @@ mod tests {
             "queued",
             "claimed",
             "running",
+            "meeting",
             "waiting",
             "decision",
             "blocked",

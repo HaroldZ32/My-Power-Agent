@@ -7,12 +7,14 @@ mod agenda;
 mod archive;
 pub(super) mod chat;
 mod execution;
+mod progress;
 mod questions;
 mod receipt;
 pub(in crate::store) mod resident;
 mod roster;
 pub(super) use agenda::migrate;
 pub(super) use execution::{active, candidate, claim, deadline, expire, finish, recover, stage};
+pub(super) use progress::{assignment_hold, Hold};
 pub(super) use roster::{manager_changed, reconcile};
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
