@@ -1,5 +1,6 @@
 use super::*;
 use crate::orchestrator::environment::RunUpdate;
+mod recovery;
 mod targets;
 
 fn open(s: &mut Store, req: &Value) -> Value {
