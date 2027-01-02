@@ -1,6 +1,7 @@
 //! Opaque transaction tests. Inject the opt-in at the tool boundary rather
 //! than mutating a process-wide environment shared by parallel tests.
 use super::*;
+mod continuation;
 
 fn example() -> (Store, Value, Value) {
     let mut s = appointment_store();
