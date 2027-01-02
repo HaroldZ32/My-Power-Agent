@@ -7,6 +7,7 @@ use crate::snapshot::{
     tree,
 };
 
+pub(in crate::store::work) mod member;
 #[cfg(test)]
 mod tests;
 
@@ -30,7 +31,12 @@ struct RequiredVerifier {
 }
 
 impl RequiredVerifier {
-    fn scope(&self, db: &Connection, c: &assignment::joint::Context) -> Result<Value> {
+    fn scope(
+        &self,
+        db: &Connection,
+        c: &assignment::joint::Context,
+        pin: Option<&member::Pin>,
+    ) -> Result<Value> {
         // Only the live, enabled manager resolver can supply this selection.
         // The regular resolver already checks both read-only orders, the two
         // appointments and independence from all contributing people.
@@ -44,16 +50,19 @@ impl RequiredVerifier {
         }
         // Local observations can ordinarily cover running or waiting steps.
         // This narrower check is only for a ready step before its claim.
-        let (project, board) = active(db, &c.uid)?;
+        let (project, mut board) = active(db, &c.uid)?;
+        if let Some(pin) = pin {
+            pin.bind(&c.uid, &mut board)?;
+        }
         let step = &board.orders[board.index(&c.step_id)?];
-        if step.state != "READY"
+        if pin.is_none() && (step.state != "READY"
             || step.run.is_some()
             || step.delivery_run.is_some()
             || db
                 .prepare_cached(
                     "SELECT 1 FROM work_runs WHERE project=? AND order_id=? AND ended_ms IS NULL",
                 )?
-                .exists(params![project.name, step.id])?
+                .exists(params![project.name, step.id])?)
         {
             return Err(unavailable());
         }
@@ -127,6 +136,16 @@ pub(in crate::store::work) fn approve(
     project: &str,
     request: &Value,
 ) -> Result<Value> {
+    authorize(db, project, request, false, None)
+}
+
+fn authorize(
+    db: &Connection,
+    project: &str,
+    request: &Value,
+    member_access: bool,
+    pin: Option<&member::Pin>,
+) -> Result<Value> {
     if db.is_autocommit() {
         return Err(unavailable());
     }
@@ -137,14 +156,26 @@ pub(in crate::store::work) fn approve(
     {
         return Err(unavailable());
     }
-    let c = assignment::joint::resolve(
-        db,
-        &effect.assignment_ref,
-        effect.revision,
-        &effect.operation_id,
-        effect.arrangement_revision,
-        effect.check_index,
-    )
+    let c = if let Some(pin) = pin {
+        let anchor = json!({"assignment_ref":effect.assignment_ref,
+                "revision":effect.revision,"operation_id":effect.operation_id});
+        assignment::joint::for_claim(
+            db,
+            &anchor,
+            effect.arrangement_revision,
+            effect.check_index,
+            pin,
+        )
+    } else {
+        assignment::joint::resolve(
+            db,
+            &effect.assignment_ref,
+            effect.revision,
+            &effect.operation_id,
+            effect.arrangement_revision,
+            effect.check_index,
+        )
+    }
     .map_err(hidden)?;
     if c.uid != effect.expected_instance
         || c.providers.len() != effect.inputs.len()
@@ -154,9 +185,16 @@ pub(in crate::store::work) fn approve(
     }
     // Both phases independently derive the complete check and review scope.
     // No preview data or plan supplied by the client is trusted on replay.
-    let purpose = "local_digest_comparison";
+    let purpose = if member_access {
+        if effect.required_verifier.is_none() {
+            return Err(unavailable());
+        }
+        "member_digest_comparison"
+    } else {
+        "local_digest_comparison"
+    };
     let scope = match &effect.required_verifier {
-        Some(required) => required.scope(db, &c).map_err(hidden)?,
+        Some(required) => required.scope(db, &c, pin).map_err(hidden)?,
         // Preserve the original digest and request shape for existing clients.
         None => json!(c.digest),
     };
@@ -182,27 +220,28 @@ pub(in crate::store::work) fn approve(
             .iter()
             .find(|p| p.assignment_ref == input.assignment_ref)
             .ok_or_else(unavailable)?;
-        let plan = material::read_plan(
-            db,
-            &material::ApprovedRead {
-                provider_uid: &p.uid,
-                consumer_uid: &c.uid,
-                relation_id: &p.relation_id,
-                grant_id: &p.grant_id,
-                adoption_id: &p.adoption_id,
-                order_id: &p.root_id,
-                order_version: p.root_version,
-                revision: p.revision,
-                snapshot_id: &p.snapshot_id,
-                step_id: &c.step_id,
-                step_version: c.step_version,
-                environment: &c.environment,
-                input_digest: &p.input_digest,
-                selections: &input.selections,
-                expires_ms: effect.expires_ms,
-                authorization_digest: &authorization_digest,
-            },
-        )?;
+        let read = material::ApprovedRead {
+            provider_uid: &p.uid,
+            consumer_uid: &c.uid,
+            relation_id: &p.relation_id,
+            grant_id: &p.grant_id,
+            adoption_id: &p.adoption_id,
+            order_id: &p.root_id,
+            order_version: p.root_version,
+            revision: p.revision,
+            snapshot_id: &p.snapshot_id,
+            step_id: &c.step_id,
+            step_version: c.step_version,
+            environment: &c.environment,
+            input_digest: &p.input_digest,
+            selections: &input.selections,
+            expires_ms: effect.expires_ms,
+            authorization_digest: &authorization_digest,
+        };
+        let plan = match pin {
+            Some(pin) => material::for_claim(db, &read, pin)?,
+            None => material::read_plan(db, &read)?,
+        };
         let approval = sha256_hex(
             &json!([
                 "joint-provider-v1",

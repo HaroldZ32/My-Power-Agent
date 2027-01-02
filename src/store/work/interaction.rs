@@ -249,6 +249,19 @@ pub(super) fn handle(
     }
     let project = p.name.clone();
     let o = &b.orders[b.index(&id)?];
+    // Check the durable run binding before replay or any checkpoint work.
+    // A stale client may still offer operations absent from discovery.
+    let joint = joint_member::bound(&tx, run)?;
+    // Questions arrive here as a wait with options, even without choices.
+    // Only a private pause and an observed submission can reach validation.
+    if joint
+        && (!matches!(
+            r["action"].as_str(),
+            Some("preview" | "confirm" | "read" | "receipt")
+        ) || r["result"].get("options").is_some())
+    {
+        return invalid("invalid_work_tool_action");
+    }
     let once = r["action"] == "submit_once";
     let action = if once {
         if p.snapshot_id.is_none()
@@ -422,6 +435,14 @@ pub(super) fn handle(
             return conflict("work_preview_changed");
         }
         receipt["status"] = json!("accepted");
+        // History exposes receipts to later runs. Keep the caller's untrusted
+        // idempotency key solely in the ledger for a sealed comparison.
+        if joint {
+            receipt
+                .as_object_mut()
+                .expect("receipt object")
+                .remove("request_id");
+        }
         if once {
             receipt["submission_mode"] = json!("submit_once");
         }

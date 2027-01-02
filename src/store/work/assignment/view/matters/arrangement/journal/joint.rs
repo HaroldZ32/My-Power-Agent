@@ -311,7 +311,20 @@ pub(in crate::store::work) fn resolve(
         return Err(missing());
     }
     let reference = json!({"assignment_ref":anchor, "revision":revision, "operation_id":operation});
-    checked(db, &reference, arrangement_revision, check_index).map_err(unavailable)
+    checked(db, &reference, arrangement_revision, check_index, None).map_err(unavailable)
+}
+
+pub(in crate::store::work) fn for_claim(
+    db: &Connection,
+    anchor: &Value,
+    arrangement_revision: i64,
+    check_index: usize,
+    pin: &relation::evidence::joint::access::member::Pin,
+) -> Result<Context> {
+    if db.is_autocommit() || arrangement_revision <= 0 {
+        return Err(missing());
+    }
+    checked(db, anchor, arrangement_revision, check_index, Some(pin)).map_err(unavailable)
 }
 
 fn checked(
@@ -319,6 +332,7 @@ fn checked(
     anchor: &Value,
     arrangement_revision: i64,
     check_index: usize,
+    pin: Option<&relation::evidence::joint::access::member::Pin>,
 ) -> Result<Context> {
     let audience = address::role(db, "0", "secretary", None)?.address.identity;
     let id = field(anchor, "assignment_ref")?;
@@ -377,7 +391,14 @@ fn checked(
         let (uid, _, board, order) = cache.root(key).ok_or_else(missing)?;
         Ok::<_, Error>(Root { uid, board, order })
     };
-    let target = root(verifier)?;
+    let mut target = root(verifier)?;
+    let mut reviewed;
+    if let Some(pin) = pin {
+        reviewed = target.board.clone();
+        pin.bind(target.uid, &mut reviewed)?;
+        target.board = &reviewed;
+        target.order = &reviewed.orders[reviewed.index(&target.order.id)?];
+    }
     let mut authors = Contributors::default();
     let mut sources = Vec::with_capacity(inputs.len());
     for value in inputs {
