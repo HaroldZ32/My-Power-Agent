@@ -3,6 +3,7 @@
 //! machine locations, loads the selected login and owns a running writer.
 use super::*;
 mod brief;
+mod rejection;
 
 /// Borrow the exact authorized context. Do not look up a new assignment,
 /// runtime profile, goal or input while preparing the host.
@@ -669,6 +670,7 @@ impl ControlPlaneHandle {
             .await?;
         lease.renew()?;
         let mut window = liveness::Window::new();
+        let mut may_correct = started.mode == host::HostExecutionMode::Multiplexed;
         loop {
             let event = tokio::select! {
                 biased;
@@ -723,6 +725,31 @@ impl ControlPlaneHandle {
                     if snapshot {
                         if crate::snapshot::reserved_fields(&reply) {
                             return Err("snapshot_result_contains_reserved_fields".into());
+                        }
+                        if may_correct && leader {
+                            if let Some(feedback) = self.leader_rejection(&lease, &reply).await {
+                                // Keep the same lease, host and liveness window. Never
+                                // replay this batch or start another attempt.
+                                may_correct = false;
+                                match timeout(
+                                    crate::secretary::PROBE_AFTER,
+                                    host.send_prompt(run, &feedback),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => continue,
+                                    Ok(Err(e)) => {
+                                        return Err(self
+                                            .attempt_failure(run, liveness::fault(&e.to_string()))
+                                            .await)
+                                    }
+                                    Err(_) => {
+                                        return Err(self
+                                            .attempt_failure(run, AttemptFault::Probe)
+                                            .await)
+                                    }
+                                }
+                            }
                         }
                         return Ok(reply);
                     }
