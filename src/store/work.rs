@@ -2107,6 +2107,11 @@ impl Store {
             {
                 return conflict("project_not_active");
             }
+            if matches!(action, "relation.sources" | "relation.adoption.preview") {
+                return Ok(ControlOutcome::plain(relation::adoption::inspect(
+                    tx, &scope, &b, req,
+                )?));
+            }
         }
         if action.starts_with("knowledge.") {
             if actor != "0" || !b.enabled {

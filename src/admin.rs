@@ -1752,6 +1752,17 @@ async fn work_request(
     }
     if matches!(
         request["action"].as_str(),
+        Some("relation.sources" | "relation.adoption.preview")
+    ) {
+        if state.mode != "live-unix" || state.bearer_token.is_some() {
+            return Err(ControlError::Invalid("publication_preview_local_only".into()).into());
+        }
+        if std::env::var("MPA_PUBLICATION_PREVIEW").as_deref() != Ok("on") {
+            return Err(ControlError::Invalid("publication_preview_disabled".into()).into());
+        }
+    }
+    if matches!(
+        request["action"].as_str(),
         Some("embedding.preview" | "embedding.rebuild")
     ) {
         if state.mode != "live-unix" || state.bearer_token.is_some() {
