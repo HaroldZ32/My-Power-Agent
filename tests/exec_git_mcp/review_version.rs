@@ -457,10 +457,18 @@ fn interactive_tools_commit_the_confirmed_result_only_after_shutdown_and_recheck
             assert "error" in work("preview",result=result)
             Path("elsewhere").unlink()
             assert "error" in work("checkpoint",request_id="forged",draft="outside")
+            Path("target").mkdir(exist_ok=True)
+            Path("target/cache").write_text("build")
+            Path("target/link").hardlink_to("target/cache")
             saved=work("checkpoint",request_id="draft")
             assert saved["status"]=="saved" and saved["file_checkpoint"]["changed"]==1,saved
+            assert saved["file_checkpoint"]["artifact_excluded"] is True
+            assert "error" in work("preview",result=result)
             assert work("receipt",ticket=saved["ticket"])==saved
             assert work("checkpoint",request_id="alias")["file_checkpoint"]==saved["file_checkpoint"]
+            Path("target/link").unlink()
+            Path("target/cache").unlink()
+            Path("target").rmdir()
             Path("src/data").write_text("second")
             assert work("checkpoint",request_id="draft")==saved
             fresh=work("checkpoint",request_id="changed")

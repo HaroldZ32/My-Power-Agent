@@ -66,6 +66,13 @@ impl ControlPlaneHandle {
                 return Ok(saved);
             }
         }
+        // Protect both the staged bytes and the transaction that takes the
+        // pin. An older, unpinned copy can already be eligible for GC.
+        let _draft = if action == "checkpoint" {
+            Some(self.snapshot_lock.read().await)
+        } else {
+            None
+        };
         let mut observed = Value::Null;
         if action == "checkpoint" {
             observed = self

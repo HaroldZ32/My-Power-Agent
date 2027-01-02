@@ -19,10 +19,20 @@ fn identity(path: &Path) -> io::Result<String> {
 struct Files {
     contents: Archive,
     artifact: Option<Archive>,
+    artifact_excluded: bool,
 }
 
 impl Files {
     fn scan(path: &Path, dir: &Path, expected: &str) -> io::Result<Self> {
+        Self::scan_mode(path, dir, expected, true)
+    }
+
+    fn scan_mode(
+        path: &Path,
+        dir: &Path,
+        expected: &str,
+        include_artifact: bool,
+    ) -> io::Result<Self> {
         if identity(path)? != expected {
             return Err(io::Error::other("run_directory_replaced"));
         }
@@ -31,7 +41,8 @@ impl Files {
             return Err(io::Error::other("unsupported_or_excluded_run_file"));
         }
         // The only implicit build output is an independent, restricted tree.
-        let artifact = if !data.excluded.is_empty() {
+        let artifact_excluded = !data.excluded.is_empty();
+        let artifact = if include_artifact && artifact_excluded {
             let target = path.join("target");
             let m = target.symlink_metadata()?;
             if !m.is_dir() || m.uid() != rustix::process::geteuid().as_raw() {
@@ -51,6 +62,7 @@ impl Files {
         Ok(Self {
             contents: data.archive,
             artifact,
+            artifact_excluded,
         })
     }
 
@@ -92,7 +104,12 @@ impl<'a> SnapshotStore<'a> {
         self.op(Op::Run(run.into(), action)).await
     }
 
-    async fn scan_run(&self, row: &Value, reply: &Value) -> Result<(Value, Files, Vec<String>)> {
+    async fn scan_run(
+        &self,
+        row: &Value,
+        reply: &Value,
+        include_artifact: bool,
+    ) -> Result<(Value, Files, Vec<String>)> {
         let claim = &row["claim"];
         let original = self.read(text(&claim["input"])?).await?;
         let base = if claim["base"] == claim["input"] {
@@ -109,7 +126,7 @@ impl<'a> SnapshotStore<'a> {
         let dir = self.dir.clone();
         let id = text(&row["identity"])?.to_owned();
         let (mut seal, data, changes) = blocking(move || {
-            let files = Files::scan(&path, &dir, &id)?;
+            let files = Files::scan_mode(&path, &dir, &id, include_artifact)?;
             let changed = original.diff(&files.contents);
             for path in &changed {
                 // A newly created directory can be an implicit parent of
@@ -140,7 +157,7 @@ impl<'a> SnapshotStore<'a> {
     }
 
     async fn seal(&self, row: &Value, reply: &Value) -> Result<(Value, Files)> {
-        let (seal, data, _) = self.scan_run(row, reply).await?;
+        let (seal, data, _) = self.scan_run(row, reply, true).await?;
         let decision = self
             .cp
             .work(crate::store::WorkCommand::InteractionDecision {
@@ -254,7 +271,7 @@ impl ControlPlaneHandle {
         if row["phase"] != "prepared" || row["claim"] != job["snapshot"] {
             return Err(invalid());
         }
-        let (seal, _, _) = store.scan_run(&row, reply).await?;
+        let (seal, _, _) = store.scan_run(&row, reply, true).await?;
         Ok(
             json!({"seal":sha256_hex(&seal.to_string()),"changed":seal["paths"].as_array().map(Vec::len)}),
         )
@@ -263,7 +280,6 @@ impl ControlPlaneHandle {
     // Read an immutable copy of the authorized files while the host is
     // running. Do not seal the Run, stage a work result or move any order.
     pub(crate) async fn stage_checkpoint(&self, job: &Value) -> Result<Value> {
-        let _reader = self.snapshot_lock.read().await;
         let store = SnapshotStore::for_job(self, job).await?;
         let run = text(&job["run"])?;
         let claim = &job["snapshot"];
@@ -275,7 +291,7 @@ impl ControlPlaneHandle {
         {
             return Err(invalid());
         }
-        let (scan, files, changes) = store.scan_run(&row, &Value::Null).await?;
+        let (scan, files, changes) = store.scan_run(&row, &Value::Null, false).await?;
         if changes.is_empty() {
             return Err(Error::Conflict("checkpoint_unchanged".into()));
         }
@@ -328,7 +344,7 @@ impl ControlPlaneHandle {
         repo.sync().await.map_err(io_err)?;
         repo.read(&snapshot).await.map_err(io_err)?;
         Ok(json!({"draft":snapshot.id,"uid":snapshot.uid,"root":root,
-            "artifact_excluded":files.artifact.is_some()}))
+            "artifact_excluded":files.artifact_excluded}))
     }
 
     pub(crate) async fn prepare_snapshot_run(&self, job: &Value) -> Result<PathBuf> {

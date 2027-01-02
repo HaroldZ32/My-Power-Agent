@@ -1,7 +1,8 @@
 """Real Pi, local protocol fixture. A draft never commits a work result."""
-from contextlib import ExitStack
+from contextlib import closing, ExitStack
 import json
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 
@@ -21,6 +22,41 @@ def receipt(turn):
     if isinstance(turn, dict):
         turn = turn["text"]
     return json.loads(turn)
+
+
+def collect_unpinned(lab, first, second):
+    def snapshots(action, **kw):
+        return lab.api("snapshots", project="a", action=action, **kw)
+
+    # Simulate a crash with a staged ref but no publication or receipt.
+    # Only the disposable retention timestamps move, never the host clock.
+    uid = snapshots("list")["uid"]
+    repo = lab.root / "data" / "snapshots" / (uid + ".git")
+    orphan = nonce()
+    ref = "refs/mpa/snapshots/"
+
+    def git(*args):
+        return subprocess.check_output(["git", "--git-dir", repo, *args], env=lab.env,
+                                       cwd=lab.home, timeout=10, text=True)
+
+    git("update-ref", ref + orphan, ref + first)
+    with closing(sqlite3.connect(lab.root / "state/mailbox.sqlite3")) as db:
+        with db:
+            db.execute("""INSERT INTO snapshot_operations
+                SELECT ?,uid,?,input,json_set(intent,'$.id',?),'writing',updated_ms
+                FROM snapshot_operations WHERE id=?""", (orphan, nonce(), orphan, first))
+        assert orphan in snapshots("reconcile")["completed"]
+        assert db.execute("SELECT state FROM snapshot_operations WHERE id=?", (orphan,)).fetchone() == ("quarantined",)
+        assert not db.execute("SELECT 1 FROM snapshots WHERE id=?", (orphan,)).fetchone()
+        assert not snapshots("preview_gc")["ids"]
+        with db:
+            db.execute("UPDATE snapshot_operations SET updated_ms=0 WHERE id IN (?,?,?)",
+                       (first, second, orphan))
+        plan = snapshots("preview_gc")
+        assert set(plan["ids"]) == {first, orphan}
+        assert snapshots("gc", uid=uid, token=plan["token"])["ids"] == plan["ids"]
+        refs = git("for-each-ref", "--format=%(refname)", ref).splitlines()
+        assert ref + first not in refs and ref + orphan not in refs and ref + second in refs
 
 
 def exercise():
@@ -54,13 +90,26 @@ def exercise():
                 return "project_work", dict(action="checkpoint", request_id="first")
             if n == 5:
                 assert receipt(turns[-1])["file_checkpoint"] == api.file
-                return "project_work", dict(action="preview", result=result)
+                return "project_work", dict(action="checkpoint", request_id="second")
             if n == 6:
+                second = receipt(turns[-1])["file_checkpoint"]
+                collect_unpinned(lab, api.file["draft"], second["draft"])
+                return "write", dict(path=path, content=draft)
+            if n == 7:
+                return "project_work", dict(action="checkpoint", request_id="again")
+            if n == 8:
+                new = receipt(turns[-1])["file_checkpoint"]
+                assert new["root"] == api.file["root"] and new["draft"] != api.file["draft"]
+                api.file = new
+                return "write", dict(path=path, content=final)
+            if n == 9:
+                return "project_work", dict(action="preview", result=result)
+            if n == 10:
                 preview = receipt(turns[-1])
                 assert preview["status"] == "preflight"
                 return "project_work", dict(action="confirm", request_id="end", result=result,
                                             review_id=preview["review_id"])
-            assert n == 7 and receipt(turns[-1])["status"] == "accepted"
+            assert n == 11 and receipt(turns[-1])["status"] == "accepted"
             return dict(action="wait", note=nonce())
 
         def leader(api, req, turns):
@@ -97,7 +146,7 @@ def exercise():
             view = lab.api("snapshots", action="restore", project="a", id=key, request_id=nonce())
             assert (Path(view["path"]) / path).read_text() == text
         assert (lab.home / "input-a" / path).read_text() == source
-        print("Scoped discovery, authenticated checkpoint, replay, independent restore and final result passed")
+        print("Scoped discovery, checkpoint replay, orphan GC, resave, restore and final result passed")
 
 
 if __name__ == "__main__":
