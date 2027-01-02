@@ -838,6 +838,13 @@ impl Store {
         if action.starts_with("briefing.") {
             return briefing::request(tx, req);
         }
+        if action == "personal.answer_order" {
+            return personal::reports::answers::answer(
+                tx,
+                req,
+                personal::reports::answers::enabled(),
+            );
+        }
         if action.starts_with("personal.") {
             return personal::handle(tx, req).map(ControlOutcome::plain);
         }

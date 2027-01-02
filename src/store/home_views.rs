@@ -107,6 +107,7 @@ impl HomeViews {
                     | "personal.matters"
                     | "personal.matter"
                     | "personal.receipt"
+                    | "personal.answer_order"
                     | "personal.send"
                     | "personal.legacy_receipt"
                     | "personal.contacts"
